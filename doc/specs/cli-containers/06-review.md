@@ -2,10 +2,10 @@
 
 [Overview](README.md)
 
-This is a review checklist, not an implementation plan or a report of passing
-end-to-end tests. Resolve the P0 questions before choosing a host process,
-transport, IDL or CLI spelling. Record the decision and its acceptance example
-in the relevant contract, not just in this checklist.
+Use this checklist alongside the [M1–M5 technical roadmap](07-technical-roadmap.md).
+Neither document reports passing end-to-end tests. Resolve the P0 questions
+before choosing a host process, transport, IDL or CLI spelling. Record each
+decision and its acceptance example in the relevant contract.
 
 ## First review: does the terminal need its view?
 

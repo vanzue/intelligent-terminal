@@ -21,6 +21,10 @@ Start with [the terminal and its view](attachable-terminals.md) and
 [agent interaction and scheduling](00-agent-interaction.md). A user showing
 or hiding a worker must not change who receives its result or wake the model.
 
+**[Technical roadmap: M1–M5](07-technical-roadmap.md)** — prove a live grid
+without layout, attach it to a view, then expose the round trip through
+`wtcli`. Application and ecosystem integrations build on that platform.
+
 ## Two examples
 
 1. **Fire-and-forget.** A build tool starts a test runner headless, receives
