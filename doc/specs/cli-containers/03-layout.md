@@ -1,0 +1,69 @@
+# P1: layout, titles and focus
+
+[Overview](README.md) · [Identity](02-identity-and-lifecycle.md)
+
+**Goal:** keep a usable main terminal while workers appear, move and disappear.
+A user typing in another pane must not submit their command to a new worker.
+The focus rules below apply to [P0 launch](01-launch.md) even without layout APIs.
+
+## The four targets are not interchangeable
+
+The originating pane, the requested split anchor, the selected tab in each
+window and the keyboard focus owner can all differ. Anchor placement to the
+explicit target. A background operation must not activate a window, switch a
+tab, move keyboard focus, change which leaf will receive input when a tab is
+revisited, or redirect an in-progress text composition. Do not save a stale
+focus snapshot and restore it over a newer user selection.
+
+A foreground request may select the new leaf only after it is installed.
+Report creation separately from any failure to activate the window. A title
+change must never be interpreted as a focus request. Keep keyboard navigation
+and accessible pane names usable; do not announce streaming text as repeated
+focus changes. Status cannot depend on color alone.
+
+## Proposed operations
+
+| Operation | Contract |
+| --- | --- |
+| Layout snapshot | Return a consistent snapshot of one authorized tab: owning window, stable tab context, layout revision, grid bounds, selected tab/leaf state, and each visible eligible leaf's handle, generation, rectangle and display title. Distinguish keyboard focus from selection. |
+| Split | Support right, left, down or up relative to an exact leaf. Fraction describes the new leaf. Absolute row/column sizes require advertised support. Preserve minimum sizes and dividers. |
+| Resize | Target a specific leaf. Specify one axis and one unit: cells or fraction of the available parent split. Return actual geometry after rounding, or reject an unsatisfiable request. No unrelated layout changes. |
+| Rename | Set or clear a pane-local display override without renaming the tab, changing the process command or sending input. Treat labels as text. Clearing reveals the application's title. |
+| Arrange | Optional preset for a caller-owned group, e.g. a leader at left and workers stacked at right. Never rearrange unrelated user panes. Fail if ownership, available space or requested layout cannot be established. |
+
+Use zero-based cell coordinates, with the top-left at `(0,0)`. A rectangle
+covers `[left, left + width)` and `[top, top + height)`. Report divider gaps
+explicitly in the layout or leave them outside all leaf rectangles. Do not use
+pixel coordinates as columns. Distinguish unavailable measurements from zero.
+If zoom, mixed font scales or an unmeasured tab prevent a reliable common grid,
+report geometry unavailable rather than inventing an 80-by-24 terminal.
+
+## Example: three leaves, one tab
+
+```text
+201 columns x 41 rows, one-cell dividers
++-----------------------+---------------+
+|                       | A (121,0)     |
+| Lead (0,0)            | 80 x 20       |
+| 120 x 41              +---------------+
+|                       | B (121,21)    |
+|                       | 80 x 20       |
++-----------------------+---------------+
+```
+
+The caller can split Lead to the right, then **A** downward. Both requests
+can originate in Lead without selecting A. A repeated split of Lead is not an
+implicit instruction to stack under A; that policy belongs to an explicit
+layout preset or adapter.
+
+## Review examples
+
+- Submit two changes against the same layout revision. If the first changes
+  the layout, the second must replan or return a conflict, not resize the
+  pane now occupying an old index.
+- While a delayed background split targets A, select B in another window.
+  Finish typing in B. The text, active tab and focus remain in B. Returning to
+  A's tab restores its prior selection, not the new worker.
+- A hidden prewarmed helper, a stashed assistant or an unrelated user leaf does
+  not become a managed worker. Do not split, replace or close the assistant.
+  A layout that cannot be represented without moving it is rejected.
