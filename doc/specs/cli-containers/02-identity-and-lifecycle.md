@@ -21,6 +21,12 @@ The new handle belongs to a versioned contract. Do not silently change existing
 A process can discover its own logical address by resolving its connection in
 its authorized scope. Impersonating an environment value must not grant access.
 
+[Agent endpoints](00-agent-interaction.md) have their own lifetime. The
+relationship between a view and an endpoint is a binding, not identity:
+closing a view need not stop the session, and a CLI may switch conversations
+without replacing its process. In either direction, invalidate the old view's
+pending controls before binding it to another conversation.
+
 ## Operations and transitions
 
 ```text

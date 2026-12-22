@@ -79,6 +79,14 @@ return unsupported; do not fall back to typing a command into another shell.
   may exit without cancelling the child. An address is still subject to the
   pane's close policy. Receipt metadata travels separately from worker output.
 
+### Separate launch from session readiness
+
+For a cooperating agent, establish the return route before assigning work.
+A process receipt identifies the pane, not a conversation. Require the
+[session binding and advertised actions](00-agent-interaction.md) before
+sending a structured prompt. If a native framework already dispatched the
+assignment, attach only; never send it a second time during registration.
+
 ## Caller decisions after a reply
 
 | Outcome | What the caller can do next |

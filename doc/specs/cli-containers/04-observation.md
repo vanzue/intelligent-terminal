@@ -55,9 +55,11 @@ A delivery acknowledgement only confirms acceptance by the terminal, not that
 the CLI executed it. Avoid input broadcast and never use automated keystrokes
 to approve a permission prompt.
 
-A user steering a native TUI types directly in that TUI. A program asking to
-steer an application over RPC must use the application's protocol through the
-appropriate adapter. Unstructured keys are not a substitute for a missing API.
+A user steering a native TUI types directly in that TUI. A structured action
+from a human or an agent goes to the [recipient scheduler](00-agent-interaction.md),
+not through the terminal input stream. A rendered status, visible prompt or
+successful keystroke is not evidence that guidance was consumed. A viewer
+cannot turn an observation into a message just by replaying it.
 
 ## Review examples
 

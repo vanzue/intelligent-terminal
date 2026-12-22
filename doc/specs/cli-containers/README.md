@@ -11,6 +11,11 @@ A **container** here is a logical terminal pane with a replaceable process. It i
 not a sandbox, VM, background service, or agent session. A tab is a placement
 choice: a new tab initially contains one addressable pane.
 
+**Start with [agent interaction and scheduling](00-agent-interaction.md).**
+When a worker asks its waiting parent a question and a person intervenes,
+what does the worker do next? This is a first-review question even when the
+answer uses an existing provider protocol and needs no new Terminal transport.
+
 ## Two examples
 
 1. **Fire-and-forget.** A build tool starts a test runner to the right of its
@@ -29,11 +34,13 @@ same prompt. The pane owns the client, not the remote execution.
 ## Architecture at a glance
 
 ```text
-Caller / adapter -> wtcli -> WT Protocol -> owning window and tab -> logical pane
-                                                                        |
-Human <-------------------- Terminal UI / ConPTY ----------------> interactive CLI
-                                                                        |
-Parent application <----- application protocol or private channel -------+
+Presentation    Human <-> pane / native TUI or structured controls
+                                       | input and state
+Communication   Parent <-> scoped session endpoint / inbox <-> human controls
+                                       | typed intents and receipts
+Scheduling      Recipient runtime: answer a wait, steer, queue, start or stop
+
+Pane control    Authorized caller -> wtcli -> WT Protocol -> owning window/tab
 ```
 
 This diagram shows responsibilities, not a required process tree. In the
@@ -41,12 +48,13 @@ stdio-only case an adapter owns the worker's pipes and provides the human UI.
 There is no requirement for a new broker or for application data to pass
 through the Terminal UI thread.
 
-- **Terminal** owns placement, identity, launch, process evidence, presentation,
-  routing, and the lifetime of any transport it provides.
-- **The caller or framework** owns delegation, models, prompts, task state,
-  messages, permissions within its own tools, and the definition of completion.
-- **Adapters** translate a particular CLI, RPC protocol or tmux dialect. They
-  may use fewer capabilities than a full connected host. A pane handle alone
+- **Terminal** owns placement, process evidence and the human surface. Pane
+  commands target a slot and generation. Session messages do not.
+- **The agent framework** owns delegation, task state and completion. The
+  recipient runtime orders human and agent actions for each session. Steer is
+  one possible scheduling action, not the transport or the default for results.
+- **Adapters** bind authorized endpoints to views, report supported actions and
+  translate them into a particular provider protocol. A pane handle alone
   grants no read, write or process-control authority.
 
 Three choices are independent: who owns execution (the pane or an application
@@ -58,16 +66,19 @@ In particular, a detached CLI can still communicate through its own mailbox.
 
 | Priority | Contract | Question for review |
 | --- | --- | --- |
+| P0 | [Agent interaction and scheduling](00-agent-interaction.md) | What is shown, what is sent, and when does the receiving agent act? |
 | P0 | [Launch and receipts](01-launch.md) | What exactly may the caller conclude when creation returns? |
 | P0 | [Identity and lifecycle](02-identity-and-lifecycle.md) | What survives a move, exit, restart or replacement? |
 | P1 | [Layout and focus](03-layout.md) | Can a second caller arrange workers without stealing input? |
 | P1 / P2 | [Observation and input](04-observation.md) | Which snapshots, events and streams are safe to consume? |
-| P2 | [Connected I/O](05-connected-io.md) | How do the human and parent communicate concurrently? |
+| P0 design / P2 optional transport | [Connected I/O](05-connected-io.md) | Which interface carries each interaction, and who owns the streams? |
 | Review | [Evidence and decision gates](06-review.md) | What must be decided or demonstrated before each step? |
 
-P0 must stand alone: no tmux shim, agent plugin, stream reader or connected
-parent is required to launch, inspect and replace a process. P1 adds richer
-presentation and observation. P2 is optional and needs a concrete consumer.
+P0 reviews both the pane contract and the agent interaction contract. A plain
+CLI needs no agent support to launch, inspect or replace a process. An agent
+integration must say how it receives, schedules and displays messages before
+claiming interactive support. P1 adds richer layout and observation. A new
+transport is a separate P2 decision, not a prerequisite for that discussion.
 Priorities are discussion order, not a release commitment. Contract examples
 use proposed operation names and illustrative values, **not** runnable flags.
 

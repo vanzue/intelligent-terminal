@@ -7,6 +7,23 @@ end-to-end tests. Resolve the P0 questions before choosing a host process,
 transport, IDL or CLI spelling. Record the decision and its acceptance example
 in the relevant contract, not just in this checklist.
 
+## First review: can a human and a parent work with one agent?
+
+Start with [agent interaction](00-agent-interaction.md) and the available
+[I/O paths](05-connected-io.md), not the spelling of a launch command. For each
+integration, identify its session authority, its notification mechanism and
+who can run the model next. Review these scenarios before choosing a transport.
+
+| Case | Expected evidence |
+| --- | --- |
+| Worker asks while the parent awaits completion | The question releases the wait or reaches another authorized responder. No recursive model call, indefinite cycle or automatic permission grant. |
+| Human and parent steer the same busy worker | The two senders and the exact run are visible. Human guidance goes first at a shared safe point; deferred agent guidance expires with that run. No input is echoed twice. |
+| Human and parent both answer one question | One committed answer and one resume. The losing sender sees that the question is closed. A generic steer does not resolve it. |
+| Two views, one underlying session | Opening a view does not duplicate assignment, transcript input or model calls. Switching sessions while keeping the pane rejects stale actions. |
+| Three workers finish while the parent is idle | Progress wakes no model. Observe-only stores results. One authorized wait-all continuation consumes three outcomes once even after a duplicate notification. |
+| Result races Stop or Take over | A preserved result is visible, but cannot restart stopped work or restore a revoked writer. A draft or private user message is not forwarded. |
+| TTY-only, or runtime lacks steering | No false delivery receipt. A human may use the native TUI; start a new turn only by an explicit supported action. |
+
 ## Baseline: do not confuse CLI syntax with guarantees
 
 The two working baselines differ. The source links below pin the fork at
@@ -62,13 +79,16 @@ provider name or a successful version probe is not evidence of a working team.
 
 | ID | Decision | Proposed starting point | Evidence needed to close it |
 | --- | --- | --- | --- |
+| P0.A | Which provider interface actually orders native input, agent messages and controls? | One authority per session. Advertise reply, steer, follow-up, cancellation and wake independently. | Trace a native submission and an agent message to the same run, or document the reduced guarantee. |
+| P0.B | Who can authorize another model invocation? | Explicit assignment, follow-up or scoped continuation; no automatic wake for progress. | Specify expiry, budgets and timeout handling. Exercise observe, await and resume-once, including reconnect and duplicate results. |
+| P0.C | How are competing human and automated actions resolved? | Human guidance first at a shared boundary, single committed answer, explicit takeover, separate approvals. | Demonstrate all first-review races above, including a non-yielding parent tool and unsupported input paths. |
 | P0.1 | Which operations can an external caller request, and how is a grant issued and revoked? | Explicit opt-in with separate launch, read, input, replace and close scopes. No implicit access to sibling panes. | Trace a grant through approval, a move and revocation. A stale or unrelated request has no effect. |
 | P0.2 | How long should a request outcome remain queryable? | Bounded per-owner retention, no automatic retry across owner restart. | Specify wait timeout, retention limit and expired-request response. Cover lost reply, crash and fast exit. |
 | P0.3 | Which targets can the first launch contract support faithfully? | Start with native executables. Require explicit support for scripts, WSL distributions and shell syntax. | Round-trip argv/cwd/env examples on each supported backend; unsupported combinations fail before mutation. |
 | P0.4 | What survives replacement, including history and descendants? | Keep slot and label, clear old input and private channels, make the generation boundary visible. | Decide scrollback retention, graceful-stop timeout, descendant ownership, restart eligibility and fail-after-retirement UX. |
 | P1.1 | Which measurements can we represent across mixed fonts, DPI and zoom? | Return unavailable rather than approximate authoritative geometry. | Define rounding and verify resize/reorder across two windows with different scales. |
 | P1.2 | Which output sources and replay limits are appropriate? | Start with scoped snapshot plus lifecycle, not a continuous broadcast. | Define byte/time budgets, overflow behavior, privacy controls and reconnect semantics. |
-| P2.1 | Does a concrete caller need raw stdio, an extra private channel, or neither? | Prefer application-native communication. Require a cooperating endpoint for sideband. | Demonstrate a real interaction that cannot be met by launching an existing client or using a mailbox. |
+| P2.1 | Which missing capability, if any, requires a *new Terminal transport*? | Keep the P0 interaction contract independent of its transport. Prefer an existing application protocol. | Demonstrate a concrete delivery requirement that cannot be met by the existing client, mailbox or RPC interface. |
 | P2.2 | When can ownership pass to the user? | Explicit consent and acknowledgement; no silent handoff on disconnect. | Specify grace period, unsupported handoff, late ACK and cancellation ordering. |
 
 A phase is ready for implementation review when its decisions have owners and
