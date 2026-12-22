@@ -37,9 +37,10 @@ without implementing this interaction profile.
 
 ## Address a session, not a rectangle
 
-- An **endpoint** represents an authorized live conversation. It may have no
-  visible pane or several views. Binding the same server session to a second
-  view must not create another worker, inbox or model turn.
+- An **endpoint** represents an authorized live conversation. A server-backed
+  conversation can have multiple clients or none. This is distinct from
+  [one terminal's optional view](attachable-terminals.md). Showing an existing
+  conversation must not create another worker, inbox or model turn.
 - A **delegation** links the parent and worker for one assignment. It can span
   several runs. A **run** is one active invocation, possibly with many model
   steps and tools. A **request** is one unresolved question or wait. None of
@@ -63,7 +64,11 @@ terminal input handle. It can inspect B's status and supported actions, then
 address an intent to B. B gets a return route for D7's reports and questions,
 not a list of the parent's other sessions. Install the return route before
 dispatch so even a fast worker can reply. A server or extension may already
-supply these references. Without a live endpoint, return only a pane receipt.
+supply these references. Without a live endpoint, return only a terminal receipt.
+
+Detaching B's terminal view leaves this route intact. A question can still
+reach the parent. If human input is needed, indicate which terminal needs
+attention and offer to show it; never attach, approve or submit automatically.
 
 The person sees B's own application plus optional session controls. The agent
 sees typed operations and compact events, not a screenshot or the person's
@@ -161,7 +166,7 @@ Choose the return policy per delegation, before sending work:
 
 | Parent policy | When the child responds |
 | --- | --- |
-| Observe only | Store and show the outcome. Do not invoke a model. Default for a detached job with no registered continuation. |
+| Observe only | Store and show the outcome. Do not invoke a model. Default for independent work with no registered continuation. |
 | Await | Complete the waiting tool with the matching event. The existing parent run continues from the tool result. |
 | Resume once | The parent may finish its current run. Reserve one authorized continuation for the selected condition. If still busy at delivery, defer until idle; never interrupt unrelated work. |
 

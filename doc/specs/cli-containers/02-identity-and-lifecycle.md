@@ -1,82 +1,102 @@
-# P0: pane identity and process lifecycle
+# P0: terminal identity and lifecycle
 
-[Overview](README.md) · [Launch contract](01-launch.md)
+[Overview](README.md) · [Attachable terminals](attachable-terminals.md) · [Launch](01-launch.md)
 
-**Goal:** a caller can find the same pane after tab reorder, move or process
-replacement. A delayed operation must never affect a different process.
+**Goal:** address the same terminal before it has a view, through repeated
+attach/detach and across a tab move. Never deliver a delayed operation to a
+replacement process. Do this without a second public ID for execution.
 
-## Address versus instance
+## Which identity answers which question?
 
-| Identifier | Meaning and lifetime |
-| --- | --- |
-| Logical `pane_id` | Opaque, server-assigned address of a terminal leaf. Stable across supported moves and replacements. Never reused for another leaf within a server lifetime. |
-| `generation` | Monotonically increasing incarnation of the process binding in that pane. Use the pair `(pane_id, generation)` for process operations. |
-| `connection_id` | Current Terminal connection GUID. Existing `wtcli` creation JSON calls this `session_id`. Existing `WT_SESSION`, event fields and GUID targets retain their original meaning. |
-| Location | Owning window and tab, reported as a snapshot. Tab indices may change. Keep the trusted stable tab and window routing context internally. |
-| `root_pid` | Evidence for the launched process, not a permanent ID. PIDs can be reused. Unknown is not zero, and absence of evidence is not an exit. |
-| `parent_pane_id` | Optional historical source, not OS parentage, an authorization grant or a cascade-close rule. The parent may be gone. |
+| Question | Reuse | Scope |
+| --- | --- | --- |
+| What should a caller address? | `session_id`, the connection GUID used by `wtcli` and `WT_SESSION` | The current connection in the authorized live Terminal instance, including its retained outcome. Unchanged by view changes. |
+| Which content should the UI rebind? | `ContentId` | Internal, process-local key in `ContentManager`. Identifies the retained core across controls and can survive connection replacement. Not a persistent public handle. |
+| Where is it displayed? | Window, tab and pane location | Optional snapshot. A tab index can change; a new split can have a different leaf. Do not route by a remembered position. |
+| What program started? | Root process handle and PID | Evidence for that launch, not identity. A shell may have many children; PIDs can be reused. |
+| Which conversation receives a message? | [Application endpoint](00-agent-interaction.md) | Provider-owned. One process can switch conversations; a server conversation can outlive a local client. |
 
-The new handle belongs to a versioned contract. Do not silently change existing
-`pane_id` event payloads or reuse an application conversation ID as a target.
-A process can discover its own logical address by resolving its connection in
-its authorized scope. Impersonating an environment value must not grant access.
+The fork already distinguishes [moving live content from persisting a session][move].
+[Content IDs][id] are local counters. A [connection GUID][guid] can be supplied
+by settings, so it is not proof of continuity across restore. Resolve a target
+inside the caller's authorized owner, check the actual connection binding at
+commit and invalidate outstanding operations on replacement or owner loss.
+An internal generation check may be necessary; callers need not manage one.
+Never authorize a request using an ID alone. Existing GUID arguments and
+`pane_id` event meanings do not change.
 
-[Agent endpoints](00-agent-interaction.md) have their own lifetime. The
-relationship between a view and an endpoint is a binding, not identity:
-closing a view need not stop the session, and a CLI may switch conversations
-without replacing its process. In either direction, invalidate the old view's
-pending controls before binding it to another conversation.
+## Two independent dimensions
 
-## Operations and transitions
+| Connection outcome | View attached | No view attached |
+| --- | --- | --- |
+| Running | Interactive terminal in a pane | Headless terminal, still processing I/O |
+| Exited, retained | Final output visible | Final output available for later inspection |
+| Failed, retained | Diagnostics visible | Diagnostics available without a view |
 
-```text
-create -> starting -> running -> exited (retained) -> close
-                |          |                  |
-                v          +---- replace -----+--> starting (next generation)
-              failed (retained or removed according to policy)
-```
+Use the existing connection state and process evidence; these rows are not a
+new state enum. A starting process is not ready for input. Retention is subject
+to policy. When content is released, the address no longer resolves. Never
+recreate a process merely because its history is available.
 
-- **Inspect** returns the current binding, location, process state and exit
-  code if known. **Focus** addresses the logical pane. Neither reparents the
-  process. Process-directed input, termination, replacement and automatic
-  cleanup must include the expected generation and current authority.
-- **Wait** binds to one generation. It reports exit, replacement, removal,
-  timeout or loss of evidence. It does not start waiting for a successor.
-- **Terminate and retain** stops the owned execution but keeps its pane for
-  diagnostics. **Close** removes that pane. The initial contract must say which
-  process tree can be stopped; it must never terminate unrelated executables
-  by name. Root exit alone need not imply the console has no clients.
-- **Respawn** installs a new launch in the same slot. **Restart** is respawn
-  using a still-valid authorized launch recipe, not a captured command line.
-  Reject a running target unless explicit replacement was authorized. Preserve
-  layout, title override and focus policy. Never emulate with close plus split.
-- **Move** updates the route, not the handle. A move or ownership transfer in
-  progress must serialize with mutations or reject them. If a move cannot
-  preserve a verified binding, invalidate it. A closed or restored pane never
-  inherits stale control rights from a previous server instance.
+## What each operation changes
 
-## Replacement boundary
+| Operation | Content | Connection | View |
+| --- | --- | --- | --- |
+| Start headless | Create and retain | Start once | None |
+| Attach | Reuse | Same | Bind to a new tab or split |
+| Detach | Retain | Same | Remove only the binding |
+| Move | Reuse | Same | Update location and event routing |
+| Restart / respawn | Reuse | Replace; return the new `session_id` | Preserve current placement or stay headless |
+| Terminate and retain | Keep for inspection | Stop the authorized target | Preserve current presentation, read-only |
+| Close terminal | Release | Shut down if still owned | Remove any attached view |
 
-1. Validate scope, expected generation, launch spec and current target. If
-   validation fails, leave the old process and binding unchanged.
-2. Serialize replacement with close and input. Once the old binding is retired,
-   invalidate its writers and generation-bound readers, then advance the
-   generation. Pane-level lifecycle observers can see the change. Reject
-   requests aimed at the old generation even while the new one is starting.
-3. Publish the new connection and actual launch result. If startup fails after
-   retirement, keep a visible failed slot with no live PID. Do not claim that
-   the old process is still running or silently relaunch it.
-4. Attribute late exit or output only to the retired generation. A successful
-   replacement does not transfer application identity, approvals, environment
-   overrides or private channels unless separately authorized.
+**Inspect** reports connection and presentation separately. **Focus** selects
+an existing view; it does not invent a destination for a headless terminal.
+**Wait** follows the original connection through view changes. It returns exit,
+replacement, removal, timeout or loss of evidence, never a successor's result.
+Root exit alone does not prove that the console has no remaining clients.
+Only stop an owned process tree, never unrelated executables by name. Existing
+tab close, pane close and whole-tab retention keep their own policies. Detach
+is a distinct, explicit operation, not a new interpretation of Close.
+
+### Attaching without duplicating
+
+Reserve the retained content for one destination, verify the layout anchor and
+permission, then commit the binding. A second attach reports already attached
+or busy; it never steals the view. A failed attach releases the reservation
+and leaves the terminal available. Do not use a fallback launch. Serialize
+close, move and replacement with that claim. Update the trusted owning tab
+and window route at commit. Stop input and resize callbacks
+from the old view before a new one can write. Losing a view does not revoke a
+separately authorized programmatic observer.
+
+### Replacing without retargeting
+
+Restart reuses a valid authorized launch recipe; respawn supplies a new one.
+Reject a running target unless explicit replacement was authorized.
+Use the existing [connection replacement path][restart] as a starting point,
+not close plus split. Check the expected connection before retiring it. If
+validation fails, leave it alone. Once retired, reject its queued input,
+close requests and late exit events against the successor. Require a fresh
+binding and fresh authority for the new process. If startup fails after
+retirement, report failure, not a live predecessor. Never transfer private
+channels or assume application identity survived.
+
+A tmux adapter may keep a stable `%42` alias for content whose connection
+changes from S1 to S2. Update that scoped mapping only on confirmed replacement.
+A native caller targeting S1 must not silently operate on S2. Retain no control
+rights across Terminal process exit, even if restored content uses the same GUID.
 
 ## Review examples
 
-- Close the first of three siblings and move the last one to another window.
-  The middle pane remains independently addressable; no lookup uses position.
-- A caller replaces `P2/1` with `P2/2`, then receives a late `P2/1` exit and
-  a queued `P2/1` close. Neither changes `P2/2`. A concurrent second replacement
-  using generation 1 loses without launching another process.
-- Close the launcher of a detached worker. The worker stays open. Close a
-  viewer of server-owned work. Report the viewer exit, not application success
-  or cancellation; remote semantics belong to the application.
+- Reorder tabs and move a split to another window. Reattach the original
+  content by its connection address, never by the old tab index.
+- Race two replacements for S1. Only one launches S2. A delayed close or exit
+  for S1 cannot stop S2, change its status, or redirect input to it.
+- Detach while a user is typing, then attach in another window. A queued
+  resize or input callback from the first view must not affect the second.
+
+[move]: https://github.com/vanzue/intelligent-terminal/blob/06cb0284ea25f754f6ec655d20b9a81fe09add2a/src/cascadia/TerminalApp/TerminalPaneContent.cpp#L129-L145
+[id]: https://github.com/vanzue/intelligent-terminal/blob/06cb0284ea25f754f6ec655d20b9a81fe09add2a/src/cascadia/TerminalControl/ControlInteractivity.cpp#L28-L47
+[guid]: https://github.com/vanzue/intelligent-terminal/blob/06cb0284ea25f754f6ec655d20b9a81fe09add2a/src/cascadia/TerminalConnection/ConptyConnection.cpp#L294-L359
+[restart]: https://github.com/vanzue/intelligent-terminal/blob/06cb0284ea25f754f6ec655d20b9a81fe09add2a/src/cascadia/TerminalApp/TerminalPage.cpp#L8167-L8184

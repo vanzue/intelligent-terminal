@@ -1,27 +1,32 @@
-# CLI containers in Intelligent Terminal
+# Attachable terminals in Intelligent Terminal
 
 **Draft for discussion. No implementation or new public API is included.**
 
-A caller should be able to open a terminal for a program, get a reliable address
-back, and exit. The user can see the program, switch to it and work with it.
-If the caller stays connected, it can exchange messages with the program without
-competing with the user's keyboard or parsing the screen for a final answer.
+**A terminal is independent of its presentation.** Start a shell, a build or
+an agent once. Show it in a pane now, later, or never. Detach the view and
+the program continues. Reattach to the same screen, not a replay of its log.
 
-A **container** here is a logical terminal pane with a replaceable process. It is
-not a sandbox, VM, background service, or agent session. A tab is a placement
-choice: a new tab initially contains one addressable pane.
+```text
+Application  <---->  Terminal  <---->  View (optional)
+TUI behavior         VT and grid       pane in a tab
+```
 
-**Start with [agent interaction and scheduling](00-agent-interaction.md).**
-When a worker asks its waiting parent a question and a person intervenes,
-what does the worker do next? This is a first-review question even when the
-answer uses an existing provider protocol and needs no new Terminal transport.
+Here, “container” means an interactive terminal, not a sandbox or an agent
+runtime. Headless is the same terminal with **zero attached views**, not a
+second execution engine. The initial scope is one Terminal process and at most
+one attached view per terminal. No new daemon is required. A live terminal
+does not survive the exit of the Terminal process.
+
+Start with [the terminal and its view](attachable-terminals.md) and
+[agent interaction and scheduling](00-agent-interaction.md). A user showing
+or hiding a worker must not change who receives its result or wake the model.
 
 ## Two examples
 
-1. **Fire-and-forget.** A build tool starts a test runner to the right of its
-   own pane while the user types in another window. It receives a pane handle
-   and exits. The runner remains visible. A later authorized invocation of
-   `wtcli` can locate the pane even after the user moves its tab.
+1. **Fire-and-forget.** A build tool starts a test runner headless, receives
+   its `session_id` and exits. The user opens the running tests in a split,
+   detaches, then checks the same terminal's final output in a new tab if
+   retained. No new test run is started.
 2. **Connected.** A coding agent starts a worker. The user can steer it from
    its pane while the worker can ask the parent a question. The parent receives
    the result through the application protocol. Finishing a task does not have
@@ -29,7 +34,7 @@ answer uses an existing provider protocol and needs no new Terminal transport.
 
 A server-backed application may already have created the worker. In that case
 start **one client attached to that session**, not another worker with the
-same prompt. The pane owns the client, not the remote execution.
+same prompt. The local terminal hosts the client, not the remote execution.
 
 ## Architecture at a glance
 
@@ -40,7 +45,8 @@ Communication   Parent <-> scoped session endpoint / inbox <-> human controls
                                        | typed intents and receipts
 Scheduling      Recipient runtime: answer a wait, steer, queue, start or stop
 
-Pane control    Authorized caller -> wtcli -> WT Protocol -> owning window/tab
+Control         Authorized caller -> wtcli -> WT Protocol -> terminal content
+View binding    Terminal content <-> TermControl in a window/tab, if attached
 ```
 
 This diagram shows responsibilities, not a required process tree. In the
@@ -48,33 +54,34 @@ stdio-only case an adapter owns the worker's pipes and provides the human UI.
 There is no requirement for a new broker or for application data to pass
 through the Terminal UI thread.
 
-- **Terminal** owns placement, process evidence and the human surface. Pane
-  commands target a slot and generation. Session messages do not.
+- **Terminal** owns the logical screen, process evidence and optional view.
+  Terminal operations address a connection; agent messages address a conversation.
 - **The agent framework** owns delegation, task state and completion. The
   recipient runtime orders human and agent actions for each session. Steer is
   one possible scheduling action, not the transport or the default for results.
 - **Adapters** bind authorized endpoints to views, report supported actions and
-  translate them into a particular provider protocol. A pane handle alone
+  translate them into a particular provider protocol. A terminal address alone
   grants no read, write or process-control authority.
 
-Three choices are independent: who owns execution (the pane or an application
-server), how long the launch caller stays (detached or connected), and who
-owns I/O (TTY, TTY plus private channel, or redirected stdio plus frontend).
-In particular, a detached CLI can still communicate through its own mailbox.
+Do not conflate a background tab (attached but not selected), a headless
+terminal (no attached view), and a fire-and-forget launch (no ongoing caller
+required). A connected parent can exchange application messages while the
+terminal has no view. A fire-and-forget CLI can still use its own mailbox.
 
 ## Reading order and scope
 
 | Priority | Contract | Question for review |
 | --- | --- | --- |
+| P0 | [Attachable terminals](attachable-terminals.md) | How does a full-screen application keep working without a view? |
 | P0 | [Agent interaction and scheduling](00-agent-interaction.md) | What is shown, what is sent, and when does the receiving agent act? |
 | P0 | [Launch and receipts](01-launch.md) | What exactly may the caller conclude when creation returns? |
 | P0 | [Identity and lifecycle](02-identity-and-lifecycle.md) | What survives a move, exit, restart or replacement? |
 | P1 | [Layout and focus](03-layout.md) | Can a second caller arrange workers without stealing input? |
-| P1 / P2 | [Observation and input](04-observation.md) | Which snapshots, events and streams are safe to consume? |
+| P0–P2 | [Observation and input](04-observation.md) | Which snapshots, events and streams are safe to consume? |
 | P0 design / P2 optional transport | [Connected I/O](05-connected-io.md) | Which interface carries each interaction, and who owns the streams? |
 | Review | [Evidence and decision gates](06-review.md) | What must be decided or demonstrated before each step? |
 
-P0 reviews both the pane contract and the agent interaction contract. A plain
+P0 reviews both the terminal contract and the agent interaction contract. A plain
 CLI needs no agent support to launch, inspect or replace a process. An agent
 integration must say how it receives, schedules and displays messages before
 claiming interactive support. P1 adds richer layout and observation. A new

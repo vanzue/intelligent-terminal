@@ -12,10 +12,16 @@ wire protocol.
 
 | Mode | Who owns stdin/stdout/stderr? | Human interface | Parent interface |
 | --- | --- | --- | --- |
-| Detached TTY | Interactive CLI on ConPTY | Native TUI | Launch receipt and separately authorized pane operations. The application may have a mailbox or server. |
-| Attached client | A local TUI client on ConPTY | Native client for an existing session | Existing application's server protocol. Terminal does not launch another copy of the work. |
+| Independent TTY | Interactive CLI on ConPTY | Native TUI, view optional | Launch receipt and separately authorized terminal operations. The application may have a mailbox or server. |
+| Application client | A local TUI client on ConPTY | Native client for an existing server session | Existing application's server protocol. Terminal does not launch another copy of the work. |
 | Connected TTY | Interactive CLI on ConPTY | Native TUI | Extra private bidirectional channel, requiring CLI or extension cooperation. |
 | Connected stdio | One driver owns the worker's three redirected streams | Adapter-provided frontend on ConPTY, if available | Worker protocol on pipes, preserving stdout and stderr separately. |
+
+A [headless terminal](attachable-terminals.md) still presents a terminal to
+the program. It is not a request to switch that program to JSON or print mode.
+Showing or detaching its view must not rewire the parent's streams or change
+the session scheduler. An application client connecting to its server is a
+different operation from a view attaching to existing terminal content.
 
 An unmodified TTY-only application cannot also provide machine-readable
 progress just because Terminal copies its output. A one-shot JSON producer is
@@ -58,9 +64,9 @@ this draft does not mandate a daemon, a transport encoding or a new WTA role.
 
 ### Native UI with a private channel
 
-1. The owner authorizes a specific parent, pane generation and endpoint pair.
-   Establish the channel before declaring it ready. The pane receipt, OS PID
-   and connection GUID are not channel credentials.
+1. The owner authorizes a specific parent, terminal connection and endpoint
+   pair. Establish the channel before declaring it ready. A launch receipt,
+   OS PID or connection GUID is not a channel credential.
 2. Parent and worker can initiate messages independently. While waiting for a
    final answer the parent must still be able to receive and answer a worker's
    question. The application or its adapter implements correlation, retries
@@ -88,7 +94,8 @@ this draft does not mandate a daemon, a transport encoding or a new WTA role.
 
 | Event | Proposed result |
 | --- | --- |
-| Detached launcher exits | No cancellation. The container follows its own close policy. |
+| Independent launcher exits | No cancellation. The terminal follows its own close policy. |
+| User detaches a view | Keep the same connection and communication path. Do not cancel the worker or release the parent. |
 | Connected owner disappears | Apply the agreed loss policy. Proposed default: cancel only the owned execution after a bounded grace period. Never close an unrelated pane or remote session. |
 | User transfers process ownership | Separate from a one-off steer or holding automated session input. Require an explicit supported handoff and acknowledgement before ending the parent's control. Revoke previous writers. Reject if no autonomous owner can take over, as with many stdio-only workers. |
 | User closes a viewer | Close its local client. Do not infer remote cancellation or task success. Verify the application's disconnect semantics separately. |

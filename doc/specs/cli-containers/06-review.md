@@ -7,6 +7,15 @@ end-to-end tests. Resolve the P0 questions before choosing a host process,
 transport, IDL or CLI spelling. Record the decision and its acceptance example
 in the relevant contract, not just in this checklist.
 
+## First review: does the terminal need its view?
+
+Use the [headless round trip](attachable-terminals.md) as the platform test.
+Start a full-screen fixture before any UI layout, query and change its grid,
+attach, detach, and attach elsewhere. The same program must keep processing
+I/O between views. Count process starts and check terminal state, not just
+screenshots. A background tab, a log viewer or a new client reconnecting to
+an application server would not prove this property.
+
 ## First review: can a human and a parent work with one agent?
 
 Start with [agent interaction](00-agent-interaction.md) and the available
@@ -19,7 +28,7 @@ who can run the model next. Review these scenarios before choosing a transport.
 | Worker asks while the parent awaits completion | The question releases the wait or reaches another authorized responder. No recursive model call, indefinite cycle or automatic permission grant. |
 | Human and parent steer the same busy worker | The two senders and the exact run are visible. Human guidance goes first at a shared safe point; deferred agent guidance expires with that run. No input is echoed twice. |
 | Human and parent both answer one question | One committed answer and one resume. The losing sender sees that the question is closed. A generic steer does not resolve it. |
-| Two views, one underlying session | Opening a view does not duplicate assignment, transcript input or model calls. Switching sessions while keeping the pane rejects stale actions. |
+| Two application clients, one server conversation | Opening a client does not duplicate assignment, transcript input or model calls. Switching conversations within one terminal rejects stale session actions. |
 | Three workers finish while the parent is idle | Progress wakes no model. Observe-only stores results. One authorized wait-all continuation consumes three outcomes once even after a duplicate notification. |
 | Result races Stop or Take over | A preserved result is visible, but cannot restart stopped work or restore a revoked writer. A draft or private user message is not forwarded. |
 | TTY-only, or runtime lacks steering | No false delivery receipt. A human may use the native TUI; start a new turn only by an explicit supported action. |
@@ -52,7 +61,7 @@ source observations, not a claim about the version installed on a user's PATH.
 These examples motivate capabilities; none is a compatibility promise. A
 provider name or a successful version probe is not evidence of a working team.
 
-- **Process-owned pane.** [Claude Teams](https://code.claude.com/docs/en/agent-teams)
+- **Terminal-hosted worker.** [Claude Teams](https://code.claude.com/docs/en/agent-teams)
   coordinates through its own mailbox. [An older Herdr observation][legacy]
   describes split followed by text and Enter. [PSMux's later notes][probe]
   describe a shell probe and replacement in the same pane. Test these as
@@ -79,13 +88,16 @@ provider name or a successful version probe is not evidence of a working team.
 
 | ID | Decision | Proposed starting point | Evidence needed to close it |
 | --- | --- | --- | --- |
+| P0.T1 | What supplies the grid before the first view? | Use explicit cells or trusted defaults, retain the last valid size on detach and resize on successful attach. | Agree on size limits and test query replies, resize, alternate screen and Unicode without a measured panel. |
+| P0.T2 | What keeps an unbound terminal alive and discoverable? | Retain content in the current Terminal process. Keep an explicit user path to show or close it, including after the last window closes. No crash recovery guarantee. | Decide the zero-window lifetime, retention budgets, exit policy and discoverability for live and exited content. Test bounded cleanup. |
+| P0.T3 | What is the unit of attachment? | One interactive view per terminal. A whole retained tab keeps exclusive ownership of its members. | Race attach, detach, close and replacement. Confirm stale control callbacks cannot affect the new view and rollback never launches a duplicate. |
 | P0.A | Which provider interface actually orders native input, agent messages and controls? | One authority per session. Advertise reply, steer, follow-up, cancellation and wake independently. | Trace a native submission and an agent message to the same run, or document the reduced guarantee. |
 | P0.B | Who can authorize another model invocation? | Explicit assignment, follow-up or scoped continuation; no automatic wake for progress. | Specify expiry, budgets and timeout handling. Exercise observe, await and resume-once, including reconnect and duplicate results. |
 | P0.C | How are competing human and automated actions resolved? | Human guidance first at a shared boundary, single committed answer, explicit takeover, separate approvals. | Demonstrate all first-review races above, including a non-yielding parent tool and unsupported input paths. |
 | P0.1 | Which operations can an external caller request, and how is a grant issued and revoked? | Explicit opt-in with separate launch, read, input, replace and close scopes. No implicit access to sibling panes. | Trace a grant through approval, a move and revocation. A stale or unrelated request has no effect. |
 | P0.2 | How long should a request outcome remain queryable? | Bounded per-owner retention, no automatic retry across owner restart. | Specify wait timeout, retention limit and expired-request response. Cover lost reply, crash and fast exit. |
 | P0.3 | Which targets can the first launch contract support faithfully? | Start with native executables. Require explicit support for scripts, WSL distributions and shell syntax. | Round-trip argv/cwd/env examples on each supported backend; unsupported combinations fail before mutation. |
-| P0.4 | What survives replacement, including history and descendants? | Keep slot and label, clear old input and private channels, make the generation boundary visible. | Decide scrollback retention, graceful-stop timeout, descendant ownership, restart eligibility and fail-after-retirement UX. |
+| P0.4 | What survives replacement, including history and descendants? | Keep the content and its placement, clear old input and private channels, and return the replacement connection's address. | Decide scrollback retention, graceful-stop timeout, descendant ownership, restart eligibility and fail-after-retirement UX. |
 | P1.1 | Which measurements can we represent across mixed fonts, DPI and zoom? | Return unavailable rather than approximate authoritative geometry. | Define rounding and verify resize/reorder across two windows with different scales. |
 | P1.2 | Which output sources and replay limits are appropriate? | Start with scoped snapshot plus lifecycle, not a continuous broadcast. | Define byte/time budgets, overflow behavior, privacy controls and reconnect semantics. |
 | P2.1 | Which missing capability, if any, requires a *new Terminal transport*? | Keep the P0 interaction contract independent of its transport. Prefer an existing application protocol. | Demonstrate a concrete delivery requirement that cannot be met by the existing client, mailbox or RPC interface. |

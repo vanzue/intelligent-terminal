@@ -4,7 +4,8 @@
 
 **Goal:** keep a usable main terminal while workers appear, move and disappear.
 A user typing in another pane must not submit their command to a new worker.
-The focus rules below apply to [P0 launch](01-launch.md) even without layout APIs.
+The focus rules below apply to [P0 launch](01-launch.md) and [attaching a
+view](attachable-terminals.md) even without layout APIs.
 
 ## The four targets are not interchangeable
 
@@ -21,11 +22,18 @@ change must never be interpreted as a focus request. Keep keyboard navigation
 and accessible pane names usable; do not announce streaming text as repeated
 focus changes. Status cannot depend on color alone.
 
+A headless terminal has a grid size, not a rectangle in this layout. It does
+not occupy a hidden split. Attach names **both** the terminal to show and a
+separate destination (a window for a new tab, or an anchor for a split).
+Validate both at commit. A failed placement leaves the terminal headless.
+Detaching a leaf lets its neighbors reclaim the space; reattaching elsewhere
+does not restore an obsolete rectangle or undo a user's intervening resize.
+
 ## Proposed operations
 
 | Operation | Contract |
 | --- | --- |
-| Layout snapshot | Return a consistent snapshot of one authorized tab: owning window, stable tab context, layout revision, grid bounds, selected tab/leaf state, and each visible eligible leaf's handle, generation, rectangle and display title. Distinguish keyboard focus from selection. |
+| Layout snapshot | Return a consistent snapshot of one authorized tab: owning window, stable tab context, layout revision, grid bounds, selected tab/leaf state, and each attached eligible leaf's `session_id`, rectangle and display title. Distinguish keyboard focus from selection. |
 | Split | Support right, left, down or up relative to an exact leaf. Fraction describes the new leaf. Absolute row/column sizes require advertised support. Preserve minimum sizes and dividers. |
 | Resize | Target a specific leaf. Specify one axis and one unit: cells or fraction of the available parent split. Return actual geometry after rounding, or reject an unsatisfiable request. No unrelated layout changes. |
 | Rename | Set or clear a pane-local display override without renaming the tab, changing the process command or sending input. Treat labels as text. Clearing reveals the application's title. |
