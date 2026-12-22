@@ -1,0 +1,322 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1520" height="1080" viewBox="0 0 1520 1080" role="img" aria-labelledby="title desc">
+  <title id="title">Attachable terminals: architecture and P0 gaps</title>
+  <desc id="desc">Today, first connection start depends on UI layout. The proposal starts the cell grid and ConPTY without a view, retains and locates the content by its live session ID, then binds a view on demand. Application messages travel separately from terminal I/O. Status labels indicate reusable code, partial support, and missing behavior, not delivery estimates.</desc>
+  <defs>
+    <style>
+      text { font-family: 'Segoe UI', 'Microsoft YaHei', 'PingFang SC', 'Noto Sans CJK SC', sans-serif; fill: #132d46; font-size: 21px; }
+      .mono { font-family: Consolas, 'SFMono-Regular', 'Liberation Mono', monospace; }
+      .overline { font-size: 17px; font-weight: 700; letter-spacing: 2px; }
+      .headline { font-size: 38px; font-weight: 700; }
+      .heading { font-size: 27px; font-weight: 700; }
+      .sub { font-size: 20px; fill: #41566b; }
+      .label { font-size: 18px; font-weight: 600; }
+      .white { fill: #ffffff; }
+      .pale { fill: #ccdeee; }
+      .muted { fill: #50667d; }
+      .teal { fill: #006957; }
+      .gold { fill: #884b00; }
+      .red { fill: #ac2640; }
+      .blue { fill: #2856ac; }
+      .center { text-anchor: middle; }
+      .right { text-anchor: end; }
+      .card { fill: #ffffff; stroke: #c6d5e1; stroke-width: 2; }
+      .wire { fill: none; stroke: #4a667f; stroke-width: 2.6; marker-start: url(#from); marker-end: url(#to); }
+      .bus { fill: none; stroke: #4367af; stroke-width: 2.6; stroke-dasharray: 7 6; marker-start: url(#busFrom); marker-end: url(#busTo); }
+    </style>
+    <marker id="to" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto"><path fill="#4a667f" d="M0 0L10 5 0 10Z"/></marker>
+    <marker id="from" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto"><path fill="#4a667f" d="M10 0L0 5 10 10Z"/></marker>
+    <marker id="busTo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto"><path fill="#4367af" d="M0 0L10 5 0 10Z"/></marker>
+    <marker id="busFrom" viewBox="0 0 10 10" refX="1" refY="5" markerWidth="4.8" markerHeight="4.8" orient="auto"><path fill="#4367af" d="M10 0L0 5 10 10Z"/></marker>
+    <g id="reuse"><circle r="11" fill="#087c67"/><path d="M-5 0l3.5 3.5L5 -4" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+    <g id="extend"><circle r="10" fill="#fff6dc" stroke="#be7209" stroke-width="2.4"/><path fill="#be7209" d="M0 -10a10 10 0 0 0 0 20Z"/></g>
+    <g id="gap"><rect x="-11" y="-11" width="22" height="22" rx="5" fill="#c43a55"/><path d="M-5 0H5M0 -5V5" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/></g>
+    <g id="chevron"><path d="M0 0h29m-8 -8 8 8-8 8" fill="none" stroke="#899bae" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></g>
+  </defs>
+  <rect width="1520" height="1080" fill="#f1f5f9"/>
+  <rect width="1520" height="140" fill="#10283f"/>
+  <rect x="48" y="27" width="37" height="28" rx="6" fill="#62dfc6"/>
+  <path d="M56 34l7 7-7 7m10 -1h10" fill="none" stroke="#10283f" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="100" y="48" class="overline pale">INTELLIGENT TERMINAL   /   P0 ARCHITECTURE</text>
+  <switch>
+    <text systemLanguage="zh" x="48" y="108" class="headline white">终端只启动一次，视图按需挂载</text>
+    <text x="48" y="108" class="headline white">Start once. Attach a view on demand.</text>
+  </switch>
+  <use xlink:href="#reuse" x="1021" y="42"/>
+  <switch>
+    <text systemLanguage="zh" x="1044" y="49" class="label white">已有，可复用</text>
+    <text x="1044" y="49" class="label white">Reuse</text>
+  </switch>
+  <use xlink:href="#extend" x="1207" y="42"/>
+  <switch>
+    <text systemLanguage="zh" x="1230" y="49" class="label white">需扩展</text>
+    <text x="1230" y="49" class="label white">Extend</text>
+  </switch>
+  <use xlink:href="#gap" x="1367" y="42"/>
+  <switch>
+    <text systemLanguage="zh" x="1390" y="49" class="label white">待新增</text>
+    <text x="1390" y="49" class="label white">Missing</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="1472" y="103" class="sub pale right">同一 Terminal 进程内  ·  每个终端 0 或 1 个交互视图</text>
+    <text x="1472" y="103" class="sub pale right">One Terminal process   /   0 or 1 view per terminal</text>
+  </switch>
+
+  <!-- Current cold-start path. -->
+  <rect x="0" y="140" width="1520" height="86" fill="#ffffff"/>
+  <path d="M0 225H1520" stroke="#d5e0e9"/>
+  <switch>
+    <text systemLanguage="zh" class="label muted" x="48" y="189">当前启动顺序</text>
+    <text class="label muted" x="48" y="189">TODAY</text>
+  </switch>
+  <rect x="225" y="160" width="305" height="45" rx="8" fill="#ffe9ed"/>
+  <switch>
+    <text systemLanguage="zh" x="377" y="190" class="red center">等 TermControl 完成布局</text>
+    <text x="377" y="190" class="red center">Wait for TermControl layout</text>
+  </switch>
+  <use xlink:href="#chevron" x="557" y="182"/>
+  <switch>
+    <text systemLanguage="zh" x="741" y="190" class="center">按像素和字体计算行列</text>
+    <text x="741" y="190" class="center">Derive cells from pixels</text>
+  </switch>
+  <use xlink:href="#chevron" x="897" y="182"/>
+  <switch>
+    <text systemLanguage="zh" x="1052" y="190" class="center">初始化逻辑屏幕</text>
+    <text x="1052" y="190" class="center">Initialize the grid</text>
+  </switch>
+  <use xlink:href="#chevron" x="1170" y="182"/>
+  <text x="1333" y="190" class="mono center">Connection.Start()</text>
+
+  <!-- Control path and TUI path. Only the right column is optional presentation. -->
+  <switch>
+    <text systemLanguage="zh" x="48" y="270" class="label muted">调用方与应用</text>
+    <text x="48" y="270" class="label muted">CALLER AND APPLICATION</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="542" y="270" class="label muted">目标架构  /  终端运行时</text>
+    <text x="542" y="270" class="label muted">TARGET  /  TERMINAL RUNTIME</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="1082" y="270" class="label muted">用户与视图  /  可选</text>
+    <text x="1082" y="270" class="label muted">USER AND VIEW  /  OPTIONAL</text>
+  </switch>
+  <rect x="48" y="291" width="390" height="152" rx="16" class="card"/>
+  <switch>
+    <text systemLanguage="zh" x="73" y="335" class="heading">父 Agent 或脚本</text>
+    <text x="73" y="335" class="heading">Parent agent or script</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="73" y="378" class="sub">请求启动，保存 session_id</text>
+    <text x="73" y="378" class="sub">Request a launch, keep session_id</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="73" y="413" class="sub">可退出，也可继续通信</text>
+    <text x="73" y="413" class="sub">Exit or stay connected</text>
+  </switch>
+
+  <rect x="542" y="291" width="436" height="152" rx="16" class="card"/>
+  <text x="566" y="335" class="heading">wtcli / WT Protocol</text>
+  <use xlink:href="#reuse" x="570" y="371"/>
+  <switch>
+    <text systemLanguage="zh" x="593" y="378" class="sub">创建、查询、输入和关闭</text>
+    <text x="593" y="378" class="sub">Create, inspect, send input, close</text>
+  </switch>
+  <use xlink:href="#extend" x="570" y="407"/>
+  <switch>
+    <text systemLanguage="zh" x="593" y="414" class="gold">②  按 session_id 定位无视图终端</text>
+    <text x="593" y="414" class="gold">②  Find terminals without views</text>
+  </switch>
+
+  <rect x="1082" y="291" width="390" height="152" rx="16" class="card"/>
+  <switch>
+    <text systemLanguage="zh" x="1107" y="335" class="heading">用户</text>
+    <text x="1107" y="335" class="heading">User</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="1107" y="378" class="sub">选择何时查看、在哪里显示</text>
+    <text x="1107" y="378" class="sub">Choose when and where to view</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="1107" y="413" class="sub">输入直接交给原生 TUI</text>
+    <text x="1107" y="413" class="sub">Type into the native TUI</text>
+  </switch>
+
+  <path d="M444 368H536" class="wire"/>
+  <switch>
+    <text systemLanguage="zh" x="490" y="348" class="label muted center">控制</text>
+    <text x="490" y="348" class="label muted center">Control</text>
+  </switch>
+  <path d="M984 368H1076" class="wire"/>
+  <switch>
+    <text systemLanguage="zh" x="1030" y="348" class="label muted center">管理</text>
+    <text x="1030" y="348" class="label muted center">Manage</text>
+  </switch>
+  <path d="M100 449V525" class="bus"/>
+  <switch>
+    <text systemLanguage="zh" x="119" y="481" class="label blue">应用协议（可选）</text>
+    <text x="119" y="481" class="label blue">App protocol (optional)</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="119" y="508" class="label blue">提问、引导和结果独立于视图</text>
+    <text x="119" y="508" class="label blue">Questions, steering, results</text>
+  </switch>
+  <path d="M585 449V525" class="wire"/>
+  <switch>
+    <text systemLanguage="zh" x="606" y="495" class="label muted">按授权查找、保留和挂载</text>
+    <text x="606" y="495" class="label muted">Authorized lookup and binding</text>
+  </switch>
+  <path d="M1124 449V525" class="wire"/>
+  <switch>
+    <text systemLanguage="zh" x="1146" y="495" class="label muted">键盘、鼠标与画面</text>
+    <text x="1146" y="495" class="label muted">Keyboard, mouse and display</text>
+  </switch>
+
+  <rect x="48" y="531" width="390" height="217" rx="16" class="card"/>
+  <switch>
+    <text systemLanguage="zh" x="73" y="575" class="heading">应用进程  /  CLI 或 Agent</text>
+    <text x="73" y="575" class="heading">CLI or agent process</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="73" y="614" class="sub">应用决定 TUI 内容与按键语义</text>
+    <text x="73" y="614" class="sub">The app defines its UI and actions</text>
+  </switch>
+  <rect x="72" y="638" width="342" height="86" rx="10" fill="#132c43"/>
+  <text x="90" y="670" class="mono white">&gt; cargo test</text>
+  <text x="90" y="705" class="mono" style="fill:#7de3cd">test render_grid ... ok</text>
+
+  <rect x="542" y="531" width="436" height="217" rx="16" fill="#fff" stroke="#87b7bb" stroke-width="2"/>
+  <use xlink:href="#extend" x="570" y="566"/>
+  <text x="593" y="574" class="heading">ContentManager</text>
+  <switch>
+    <text systemLanguage="zh" x="593" y="606" class="sub">保留内容  ·  内部复用 ContentId</text>
+    <text x="593" y="606" class="sub">Retain content by ContentId</text>
+  </switch>
+  <use xlink:href="#reuse" x="570" y="640"/>
+  <text x="593" y="648" class="heading">ControlCore</text>
+  <switch>
+    <text systemLanguage="zh" x="593" y="679" class="sub">VT 解析、网格、光标、模式和历史</text>
+    <text x="593" y="679" class="sub">VT, grid, cursor, modes, history</text>
+  </switch>
+  <rect x="554" y="693" width="412" height="44" rx="9" fill="#ffe9ed"/>
+  <use xlink:href="#gap" x="573" y="715"/>
+  <switch>
+    <text systemLanguage="zh" x="595" y="722" class="red">①  按行列初始化，无需 UI 布局</text>
+    <text x="595" y="722" class="red">①  Initialize grid without a view</text>
+  </switch>
+
+  <rect x="1082" y="531" width="390" height="217" rx="16" class="card"/>
+  <use xlink:href="#reuse" x="1110" y="567"/>
+  <text x="1133" y="575" class="heading">TermControl</text>
+  <switch>
+    <text systemLanguage="zh" x="1107" y="610" class="sub">Tab / Pane 中的渲染与交互</text>
+    <text x="1107" y="610" class="sub">Rendering and input in a pane</text>
+  </switch>
+  <rect x="1107" y="633" width="340" height="91" rx="8" fill="#e6edf5"/>
+  <rect x="1115" y="641" width="149" height="75" rx="5" fill="#fff"/>
+  <path d="M1130 660h108m-108 14h68m-68 14h97" stroke="#b9c9d8" stroke-width="6" stroke-linecap="round"/>
+  <rect x="1272" y="641" width="167" height="75" rx="5" fill="#fff5de" stroke="#bd7414" stroke-dasharray="6 4" stroke-width="2"/>
+  <switch>
+    <text systemLanguage="zh" x="1356" y="673" class="center gold label">③  按需挂载</text>
+    <text x="1356" y="673" class="center gold label">③  Attach</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="1356" y="699" class="center gold label">或解绑</text>
+    <text x="1356" y="699" class="center gold label">or detach</text>
+  </switch>
+
+  <path d="M444 638H536" class="wire"/>
+  <text x="490" y="617" class="center label teal">ConPTY</text>
+  <switch>
+    <text systemLanguage="zh" x="490" y="668" class="center label muted">输入 / VT</text>
+    <text x="490" y="668" class="center label muted">I/O</text>
+  </switch>
+  <path d="M984 638H1076" class="wire"/>
+  <switch>
+    <text systemLanguage="zh" x="1030" y="617" class="center label muted">视图绑定</text>
+    <text x="1030" y="617" class="center label muted">Bind</text>
+  </switch>
+  <text x="1030" y="668" class="center label muted">0 / 1</text>
+
+  <!-- Work remaining, not a percentage estimate. -->
+  <path d="M48 782H1472" stroke="#c8d5e0" stroke-width="2"/>
+  <switch>
+    <text systemLanguage="zh" x="48" y="825" class="heading">到第一个可用原型，还差三步</text>
+    <text x="48" y="825" class="heading">Three gaps to close for a working prototype</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="1472" y="823" class="sub right muted">源码评估  ·  尚未端到端验证</text>
+    <text x="1472" y="823" class="sub right muted">Source review  /  Not tested end to end</text>
+  </switch>
+  <use xlink:href="#gap" x="60" y="868"/>
+  <switch>
+    <text systemLanguage="zh" x="83" y="875" class="heading red">①  无视图冷启动</text>
+    <text x="83" y="875" class="heading red">①  Headless startup</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="48" y="913" class="sub">指定 120 × 40，先建网格再启动连接。</text>
+    <text x="48" y="913" class="sub">Initialize a 120 × 40 grid before start.</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="48" y="945" class="sub">无视图时也持续处理输出和终端查询。</text>
+    <text x="48" y="945" class="sub">Drain output and answer VT queries.</text>
+  </switch>
+  <path d="M510 853V953M1009 853V953" stroke="#c8d5e0" stroke-width="2"/>
+  <use xlink:href="#extend" x="555" y="868"/>
+  <switch>
+    <text systemLanguage="zh" x="578" y="875" class="heading gold">②  保留与寻址</text>
+    <text x="578" y="875" class="heading gold">②  Retention and routing</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="543" y="913" class="sub">查找终端不再依赖可见 Pane 树。</text>
+    <text x="543" y="913" class="sub">Look up content outside the pane tree.</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="543" y="945" class="sub">明确最后一个窗口关闭后的保留策略。</text>
+    <text x="543" y="945" class="sub">Define lifetime after the last window closes.</text>
+  </switch>
+  <use xlink:href="#extend" x="1052" y="868"/>
+  <switch>
+    <text systemLanguage="zh" x="1075" y="875" class="heading gold">③  单终端挂载</text>
+    <text x="1075" y="875" class="heading gold">③  Per-terminal binding</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="1040" y="913" class="sub">复用内容迁移，挂载失败时回滚。</text>
+    <text x="1040" y="913" class="sub">Reuse content transfer with rollback.</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="1040" y="945" class="sub">解绑不终止进程，再挂载不重复启动。</text>
+    <text x="1040" y="945" class="sub">Detach and reattach without restart.</text>
+  </switch>
+  <rect x="0" y="988" width="1520" height="92" fill="#10283f"/>
+  <switch>
+    <text systemLanguage="zh" x="48" y="1042" class="label" style="fill:#79dfcb">验收路径</text>
+    <text x="48" y="1042" class="label" style="fill:#79dfcb">ACCEPTANCE</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="250" y="1044" class="white">无视图启动</text>
+    <text x="250" y="1044" class="white">Start headless</text>
+  </switch>
+  <use xlink:href="#chevron" x="413" y="1035"/>
+  <switch>
+    <text systemLanguage="zh" x="484" y="1044" class="white">读屏</text>
+    <text x="484" y="1044" class="white">Capture</text>
+  </switch>
+  <use xlink:href="#chevron" x="586" y="1035"/>
+  <switch>
+    <text systemLanguage="zh" x="651" y="1044" class="white">挂到分屏</text>
+    <text x="651" y="1044" class="white">Attach</text>
+  </switch>
+  <use xlink:href="#chevron" x="779" y="1035"/>
+  <switch>
+    <text systemLanguage="zh" x="844" y="1044" class="white">解绑</text>
+    <text x="844" y="1044" class="white">Detach</text>
+  </switch>
+  <use xlink:href="#chevron" x="951" y="1035"/>
+  <switch>
+    <text systemLanguage="zh" x="1015" y="1044" class="white">挂到新 Tab</text>
+    <text x="1015" y="1044" class="white">Reattach</text>
+  </switch>
+  <switch>
+    <text systemLanguage="zh" x="1472" y="1044" class="right" style="fill:#79dfcb;font-weight:600">同一 session_id，进程只启动一次</text>
+    <text x="1472" y="1044" class="right" style="fill:#79dfcb;font-weight:600">Same session_id, one launch</text>
+  </switch>
+</svg>

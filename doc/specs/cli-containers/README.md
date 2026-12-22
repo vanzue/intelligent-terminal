@@ -38,6 +38,14 @@ same prompt. The local terminal hosts the client, not the remote execution.
 
 ## Architecture at a glance
 
+![Current layout-dependent startup and three gaps: headless grid initialization, lookup without a pane and attaching one terminal at a time](architecture.svg)
+
+[Open the vector diagram](architecture.svg) · [中文大图 (PNG)](architecture.zh-CN.png)
+
+The top strip shows today's startup dependency. The diagram below it maps the
+[reviewed baselines](06-review.md) to the proposed first round trip. Reuse
+means a building block exists, not that the end-to-end behavior is working.
+
 ```text
 Presentation    Human <-> pane / native TUI or structured controls
                                        | input and state
