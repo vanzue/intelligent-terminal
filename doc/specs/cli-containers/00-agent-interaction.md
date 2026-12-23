@@ -2,7 +2,7 @@
 
 [Overview](README.md) · [Process identity](02-identity-and-lifecycle.md) · [I/O paths](05-connected-io.md)
 
-**First design review, not a new mandatory agent protocol.** Suppose a parent
+**M0 interaction contract, not a new mandatory agent protocol.** Suppose a parent
 asks a worker to investigate a failure. The worker asks, "Should the report
 include a proposed fix?" The parent is waiting for a result. At the same time
 the user tells the worker, "No edits. Report the cause only." Who receives each
@@ -54,8 +54,9 @@ without implementing this interaction profile.
   without any process change. A transport reconnect alone does not prove identity.
 - Bind operations to the recipient's current endpoint incarnation. Replacing
   a local worker invalidates its old route. Moving its pane does not retarget
-  a message. Closing an attached client only removes that view; a verified
-  server endpoint can survive it. Do not replay into a new conversation.
+  a message. Detaching the terminal view leaves the client running. Closing
+  the client is a disconnect; a verified server endpoint may survive it under
+  its own policy. Do not replay into a new conversation.
 
 ### What each side sees
 
@@ -64,7 +65,10 @@ terminal input handle. It can inspect B's status and supported actions, then
 address an intent to B. B gets a return route for D7's reports and questions,
 not a list of the parent's other sessions. Install the return route before
 dispatch so even a fast worker can reply. A server or extension may already
-supply these references. Without a live endpoint, return only a terminal receipt.
+supply these references. Negotiate [who keeps the result](05-connected-io.md#who-keeps-the-result)
+separately from the terminal lifetime. If required delivery cannot survive helper
+loss, reject that requirement before dispatch. Without a live endpoint, return
+only a terminal receipt, never a successful assignment.
 
 Detaching B's terminal view leaves this route intact. A question can still
 reach the parent. If human input is needed, indicate which terminal needs
@@ -191,6 +195,50 @@ deadlock: the worker needs the parent's answer in order to finish.
   ends a wait, not the worker. If no responder can run, surface the question to
   an eligible human or return unavailable instead of creating a wait cycle.
 
+### Waiting for a group
+
+For `all`, freeze the set of delegation IDs and their expected endpoint epochs
+before dispatch. Reserve the return routes and result capacity first. If that
+fails, issue no assignments. This is not an atomic launch of several workers:
+a refusal **after** dispatch starts must not hide or repeat earlier work.
+
+- Keep one final disposition per member, not a count of notifications. A
+  verified result, definitive assignment failure, refusal to dispatch or confirmed
+  cancellation settles that member. A question, progress, cancellation request,
+  uncertain dispatch, process exit or missing connection does not. Ignore duplicate delivery;
+  reconcile conflicting final reports rather than overwriting the first.
+- `all` means every member has settled, not every member succeeded. Return each
+  disposition. At the deadline identify unresolved members explicitly. Do not
+  invent outcomes, retry assignments or spend an `all` wake on a partial set.
+- An interactive `await` may yield a question before the group settles. Keep
+  the member set and prior outcomes when the parent waits again. An idle
+  `resume once` parent authorized **only** for `all` cannot spend that wake on
+  a question. Require a separate eligible responder or independently authorized
+  question policy before dispatch; otherwise reject that combination. Recheck
+  eligibility on delivery and expire stranded questions.
+
+See the [five-worker trace](15-scenario-walkthroughs.md#s4-five-workers) and
+[question race](15-scenario-walkthroughs.md#s6-a-worker-asks-while-the-parent-waits).
+
+### Ordering rules for a cooperating runtime
+
+The [ordering checks](13-interleavings.md) assume that the recipient can
+serialize the following decisions. If it cannot, withdraw that action rather
+than inserting a second scheduler in Terminal.
+
+| Decision | Required ordering | Losing event |
+| --- | --- | --- |
+| Register a wait | Store an event before signaling. Register and recheck retained events as one ordered action; reconcile missed notifications by cursor. | An already recorded question returns immediately. A timeout removes only that wait. |
+| Answer a question | Validate the eligible responder, endpoint epoch, request and deadline at `open → resolved`. Save the answer and the single resume intent together. | A duplicate gets its recorded disposition; another answer sees resolved, expired or cancelled. |
+| Resume once | Before dispatch, bind a continuation to the delegation set, condition, endpoint epoch, expiry and a budget of one. At the last reversible scheduling point, recheck authority, idle state and Stop, then consume that budget atomically. | A duplicate signal cannot start another run. A busy parent defers; expiry or Stop retains the result without a wake. |
+| Stop or take over | Fence automated submissions at the recipient. Acknowledge separately whether an already issued run or tool actually stopped. | A late receipt cannot reopen a consumed continuation or give a former writer control. |
+
+Retain a result separately from its notification. A child question that
+releases a waiting tool is not a second `resume once` authorization. If a
+provider fails between committing a resume intent and acknowledging delivery,
+reconcile by the original ID or report unknown. Never blindly invoke the model
+again. These rules do not require a TTY-only application to expose its inbox.
+
 ## Human control and presentation
 
 A human can intervene without taking permanent ownership. Distinguish
@@ -221,11 +269,17 @@ transcript. Announce actionable state changes accessibly, without moving focus.
 - For one question, the first valid committed answer wins. A later correction
   is new guidance, not a rewrite of history. A runtime that cannot arbitrate
   between native and external answers must designate one responder instead.
-- Taking over suspends automated writes only after the runtime acknowledges
-  the change. Show pending items for explicit review before handback. Retain
-  the agreed result route unless the user revokes it. Do not forward the user's
-  private side conversation to the parent. This is distinct from transferring
-  [process ownership](05-connected-io.md).
+- Taking over is a recipient decision, not a focus event. Show `pending` until
+  the runtime acknowledges the change. On commitment, advance the automation
+  generation, hold automated submissions and keep Stop available. Previously
+  dispatched work may still run. Detaching or reconnecting does not hand back
+  control. On lost acknowledgment reconcile ownership before resuming writes.
+- Explicit handback advances the generation again. Even if the endpoint and
+  run did not change, pre-takeover messages cannot become eligible again.
+  Present held items for review; resubmission is a new authorized decision,
+  never an automatic replay. Retain the agreed result route unless revoked.
+  Do not forward private drafts or side conversations. This is distinct from
+  transferring [process ownership](05-connected-io.md).
 
 ## Walk the opening example
 

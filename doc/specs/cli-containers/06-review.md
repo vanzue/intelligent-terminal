@@ -1,11 +1,15 @@
-# Evidence and decision gates
+# Evidence and decision register
 
-[Overview](README.md)
+[Overview](README.md) · [Final review and scope](16-architecture-review.md)
 
-Use this checklist alongside the [M1–M5 technical roadmap](07-technical-roadmap.md).
-Neither document reports passing end-to-end tests. Resolve the P0 questions
-before choosing a host process, transport, IDL or CLI spelling. Record each
-decision and its acceptance example in the relevant contract.
+Use this checklist alongside the [M0–M5 roadmap](07-technical-roadmap.md).
+The [register](#decision-register) records proposed answers, not approvals or
+passing end-to-end tests. The linked contracts define behavior; the
+[verification plan](12-validation-and-proof.md) identifies the required evidence.
+The [reverse review](14-design-resolutions.md) maps DC-01 through DC-12 to
+invariants and tests that would disprove each proposed resolution. The
+[scenario walkthroughs](15-scenario-walkthroughs.md) trace S1–S10 across
+contracts, including the cases where refusing an operation is correct.
 
 ## First review: does the terminal need its view?
 
@@ -35,9 +39,18 @@ who can run the model next. Review these scenarios before choosing a transport.
 
 ## Baseline: do not confuse CLI syntax with guarantees
 
-The two working baselines differ. The source links below pin the fork at
-`06cb0284`; the comparison is the local checkout at `f6c55387`. These are
-source observations, not a claim about the version installed on a user's PATH.
+M0 reviewed the branch at `983da8d85` (code from `e81b04d2e`). Current
+[content retention](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1074),
+[owner shutdown](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1171)
+and [control transfer](../../../src/cascadia/TerminalControl/TermControl.cpp#L515)
+are reusable, but none proves a cold headless start. In particular, the
+[current split caller](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L849)
+focuses the anchor, reads the PID before layout and does not check the split
+result. A UI creation result is not the proposed process receipt.
+
+The following **historical comparison** pins the fork at `06cb0284` and a
+local checkout at `f6c55387`. It explains the original requirements, not the
+current feature list or the version installed on a user's PATH.
 
 | Surface | Evidence on the fork | Difference or remaining question |
 | --- | --- | --- |
@@ -84,25 +97,44 @@ provider name or a successful version probe is not evidence of a working team.
 [omx]: https://github.com/Yeachan-Heo/oh-my-codex/blob/ab87da6adb1635561dc30ab56dc4d3023b22e1b9/src/team/tmux-session.ts#L369-L440
 [cmux]: https://github.com/manaflow-ai/cmux/blob/1a7cc9caa9a49a8ca273b4f190adceb18d2122f7/CLI/cmux.swift#L30440-L30462
 
-## Decisions still open
+## Decision register
 
-| ID | Decision | Proposed starting point | Evidence needed to close it |
+**Core** is required by the first profile. **Conditional** needs an identified
+mechanism and review before the named capability is enabled. **Deferred** means
+reject the operation, not guess at its semantics. G1–G6 refer to the
+[verification plan](12-validation-and-proof.md). The responsible component owns
+the evidence; its presence in the table is not sign-off.
+
+| ID | Scope | Decision and reason | Owner / evidence |
 | --- | --- | --- | --- |
-| P0.T1 | What supplies the grid before the first view? | Use explicit cells or trusted defaults, retain the last valid size on detach and resize on successful attach. | Agree on size limits and test query replies, resize, alternate screen and Unicode without a measured panel. |
-| P0.T2 | What keeps an unbound terminal alive and discoverable? | Retain content in the current Terminal process. Keep an explicit user path to show or close it, including after the last window closes. No crash recovery guarantee. | Decide the zero-window lifetime, retention budgets, exit policy and discoverability for live and exited content. Test bounded cleanup. |
-| P0.T3 | What is the unit of attachment? | One interactive view per terminal. A whole retained tab keeps exclusive ownership of its members. | Race attach, detach, close and replacement. Confirm stale control callbacks cannot affect the new view and rollback never launches a duplicate. |
-| P0.A | Which provider interface actually orders native input, agent messages and controls? | One authority per session. Advertise reply, steer, follow-up, cancellation and wake independently. | Trace a native submission and an agent message to the same run, or document the reduced guarantee. |
-| P0.B | Who can authorize another model invocation? | Explicit assignment, follow-up or scoped continuation; no automatic wake for progress. | Specify expiry, budgets and timeout handling. Exercise observe, await and resume-once, including reconnect and duplicate results. |
-| P0.C | How are competing human and automated actions resolved? | Human guidance first at a shared boundary, single committed answer, explicit takeover, separate approvals. | Demonstrate all first-review races above, including a non-yielding parent tool and unsupported input paths. |
-| P0.1 | Which operations can an external caller request, and how is a grant issued and revoked? | Explicit opt-in with separate launch, read, input, replace and close scopes. No implicit access to sibling panes. | Trace a grant through approval, a move and revocation. A stale or unrelated request has no effect. |
-| P0.2 | How long should a request outcome remain queryable? | Bounded per-owner retention, no automatic retry across owner restart. | Specify wait timeout, retention limit and expired-request response. Cover lost reply, crash and fast exit. |
-| P0.3 | Which targets can the first launch contract support faithfully? | Start with native executables. Require explicit support for scripts, WSL distributions and shell syntax. | Round-trip argv/cwd/env examples on each supported backend; unsupported combinations fail before mutation. |
-| P0.4 | What survives replacement, including history and descendants? | Keep the content and its placement, clear old input and private channels, and return the replacement connection's address. | Decide scrollback retention, graceful-stop timeout, descendant ownership, restart eligibility and fail-after-retirement UX. |
-| P1.1 | Which measurements can we represent across mixed fonts, DPI and zoom? | Return unavailable rather than approximate authoritative geometry. | Define rounding and verify resize/reorder across two windows with different scales. |
-| P1.2 | Which output sources and replay limits are appropriate? | Start with scoped snapshot plus lifecycle, not a continuous broadcast. | Define byte/time budgets, overflow behavior, privacy controls and reconnect semantics. |
-| P2.1 | Which missing capability, if any, requires a *new Terminal transport*? | Keep the P0 interaction contract independent of its transport. Prefer an existing application protocol. | Demonstrate a concrete delivery requirement that cannot be met by the existing client, mailbox or RPC interface. |
-| P2.2 | When can ownership pass to the user? | Explicit consent and acknowledgement; no silent handoff on disconnect. | Specify grace period, unsupported handoff, late ACK and cancellation ordering. |
+| P0.T1 | Core | [Initialize cells independently](10-headless-rendering.md). Preserve protocol deadlines, presentation definitions and last-chunk ordering without a paint cycle. | ControlCore and ConPTY / G1, G2 |
+| P0.T2 | Core | [Retain independent content](08-system-architecture.md) with a tray-independent recovery path and account for buffers until actual release. | ContentManager and WindowEmperor / G2 |
+| P0.T3 | Core | [One claim and one committed view](09-state-machines.md). Prepare without side effects, verify the exact destination incarnation and fence stale callbacks. | TerminalApp / G3 |
+| P0.A | Conditional | One [recipient scheduler](00-agent-interaction.md) must arbitrate native and structured actions; otherwise offer only verified actions. | Provider adapter / G5 |
+| P0.B | Conditional | Register a bounded continuation before dispatch. For [group waits](00-agent-interaction.md#waiting-for-a-group), count final dispositions of distinct members, not messages. | Recipient runtime / G5 |
+| P0.C | Conditional | Human guidance first at a shared safe point; first committed answer wins. [Handback](00-agent-interaction.md#human-control-and-presentation) never revives old automated actions. | Recipient runtime / G5 |
+| P0.1 | Conditional | [Local approval per verified channel](11-protocol-and-authorization.md). No ambient rights or implicit grant for another invocation. Block M3 until the binding and legacy projections are qualified. | WT Protocol and approval UI / G4 |
+| P0.2 | Core | [Issue to the logical caller before execution](11-protocol-and-authorization.md#the-logical-caller-keeps-the-reference). Retain outcomes separately from the screen. Expiry never makes the same reference executable again. | Owner operations / G2, G4 |
+| P0.3 | Core | [Independent native launch](01-launch.md) with explicit argument convention. Reject direct attached launch, scripts, WSL and connected lifetime in this profile. | ConPTY and WT Protocol / G2, G4 |
+| P0.4 | Deferred | [Replacement](02-identity-and-lifecycle.md) requires proven process ownership, fresh binding, cleared history and a defined retirement failure path. | TerminalApp / additional replacement tests |
+| P1.1 | Core | [Exact placement](03-layout.md) only. Reject an unmeasurable split; common geometry is unavailable when cell metrics differ. | TerminalApp / G3 |
+| P1.2 | Core | [Bounded screen and wait](04-observation.md), not a broadcast. Streaming and replay need separate capacity and privacy qualification. | ControlCore and WT Protocol / G1, G4 |
+| P2.1 | Deferred | Prefer a [provider-owned protocol](05-connected-io.md). No new transport until a specific unmet requirement is demonstrated. | Integration owner / G5, G6 |
+| P2.2 | Deferred | No implicit transfer on disconnect. Handoff requires an autonomous recipient and committed acknowledgment ordered against expiry. | Integration owner / additional handoff tests |
 
-A phase is ready for implementation review when its decisions have owners and
-recorded outcomes, the examples in its contract have unambiguous expected
-results, and rejection behavior is defined for older clients and servers.
+### Scope of the decision
+
+The [M0 review](16-architecture-review.md) selects the grid, parser, reply and
+lifetime boundaries for an internal test. It does not approve the full profile.
+
+- **M1.1:** demonstrate the cell-first path, early reply ordering, active-grid
+  snapshots and visible initialization regression tests. No new user launch.
+- **M1.2:** verify real ConPTY behavior, no-tray recovery and measured resource
+  costs. Review retention and close policy before independent admission.
+- **M2:** demonstrate same-dispatcher placement, group exclusion, exact rollback
+  before commit and recovery after a failed first frame.
+- **M3:** identify and review the actual caller binding and demonstrate that
+  every managed projection honors it. Unattended delegation is not included.
+- **M4–M5:** identify a versioned interface and [result owner](05-connected-io.md#who-keeps-the-result).
+  Verify ordering, cancellation and delivery after helper loss separately.
+  Do not mark a provider supported by design.

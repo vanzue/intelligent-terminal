@@ -25,9 +25,34 @@ focus changes. Status cannot depend on color alone.
 A headless terminal has a grid size, not a rectangle in this layout. It does
 not occupy a hidden split. Attach names **both** the terminal to show and a
 separate destination (a window for a new tab, or an anchor for a split).
-Validate both at commit. A failed placement leaves the terminal headless.
+Validate both at commit. A rejected placement leaves the terminal headless.
+Stage the destination without changing live size or focus. After publication,
+report a display or resize error separately; never claim that an already
+observed resize was undone. See the [binding transaction](09-state-machines.md).
 Detaching a leaf lets its neighbors reclaim the space; reattaching elsewhere
 does not restore an obsolete rectangle or undo a user's intervening resize.
+
+## Destination identity
+
+[Window creation](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L304)
+can reuse an ID: close window 2 while 1 remains and the next window can be 2.
+A fresh lookup of `2` after approval is **not** revalidation.
+
+- At target selection, resolve the current owner and window to a non-reused
+  incarnation or a weak reference to that exact registered object. Carry it
+  through approval, claim, layout and publication. Do not keep a closing window
+  eligible by retaining an object reference. If the user selected a target in
+  an earlier snapshot, carry its owner-bound selection reference, not just an
+  integer. A bare number identifies a candidate for fresh selection only.
+- For a new tab, verify the installed tab belongs to that window. For a split,
+  also capture the stable tab ID, anchor connection and binding generation,
+  requested side and fraction, and layout revision. Verify the new leaf is at
+  that anchor in the staged tree, not merely somewhere under the right window.
+- Compare the observed destination to the immutable selection **before**
+  publishing it. A destroyed or replaced window, moved anchor, changed layout
+  or inconsistent insertion aborts the claim. Require a new selection; no
+  fallback to the current window. Keep the committed binding distinct from
+  a later location snapshot.
 
 ## Proposed operations
 
@@ -45,6 +70,14 @@ explicitly in the layout or leave them outside all leaf rectangles. Do not use
 pixel coordinates as columns. Distinguish unavailable measurements from zero.
 If zoom, mixed font scales or an unmeasured tab prevent a reliable common grid,
 report geometry unavailable rather than inventing an 80-by-24 terminal.
+
+The first profile requires exact tab or split placement, not the full layout
+editor. Validate the anchor's binding and the layout revision again after any
+wait. The [existing protocol split path](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L849)
+can focus an anchor before splitting. A new background operation must instead
+address the leaf without selecting it and verify the insertion result. Refuse
+unmeasured or incompatible destinations rather than guessing a target. A new
+tab may defer painting, but it must already be installed in the exact window.
 
 ## Example: three leaves, one tab
 

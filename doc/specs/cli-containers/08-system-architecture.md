@@ -1,0 +1,190 @@
+# M0: system boundary, ownership and lifetime
+
+[Overview](README.md) · [Decisions](06-review.md) · [Transitions](09-state-machines.md) · [Evidence](12-validation-and-proof.md)
+
+**Design contract, not current behavior.** The first profile is one already
+running Intelligent Terminal process, one native Windows program on a fresh
+ConPTY connection, and zero or one interactive view. A build launcher can exit,
+a human can show the build, and a later authorized caller can collect its
+outcome. None of those steps needs an agent runtime.
+
+## What is in the first round trip?
+
+| Available in the proposed first profile | Not implied by it |
+| --- | --- |
+| Independent headless launch with explicit cells or trusted defaults | Booting an absent owner, a daemon, cross-process moves or crash recovery |
+| Inspect, active grid, bounded wait and explicit close | Replaying raw output, resurrecting a PID or guaranteeing descendant termination |
+| Show in a new tab or an exact split, detach and show again | Simultaneous interactive views, arbitrary layout editing or adopting an existing shell command |
+| Separately authorized input while detached | Mixing automated input with a user's partially typed command or approving prompts |
+| Native executable with a specified argument convention | Direct attached launch, shell parsing, scripts, WSL, replacement or connected transports |
+
+An implementation advertises a row only after its [exit tests](12-validation-and-proof.md)
+pass. The wider contracts in 00–05 describe extensions, not fallback behavior.
+For example, callers can explicitly request launch and then attach. A server
+that cannot launch directly into a split must reject that combined request,
+not silently perform the two operations and leave a program running.
+
+## Who owns what?
+
+```text
+Application <--> ConPTY <--> terminal core (screen, modes, history, replies)
+                               |                        |
+                   content record and lifetime     optional presentation
+                               |                        |
+                  authorized owner operations      one tab / pane / control
+
+Parent <--> provider endpoint and scheduler <--> worker application
+```
+
+| Owner | Responsibility | Must not depend on |
+| --- | --- | --- |
+| Terminal process / `WindowEmperor` | Order admission against shutdown, hold the process alive and provide user access with zero windows | A launcher process staying alive |
+| `ContentManager` | Retain content, account for reservations, resolve the exact connection, serialize claims, publish binding and final disposition | A search through `TerminalPage` or the focused tab |
+| `ControlCore` and Terminal Core | One parser and grid per connection, application of decoded output, generation of replies and coherent reads | A `TermControl`, a measured panel or a paint callback |
+| `ConptyConnection` | Start and stream-end evidence, decoder, single ordered writer, I/O completion and shutdown | Whether the user can see the application |
+| WT Protocol at the owner (M3) | Caller binding, scoped decisions and operation records; recheck at handoff and delivery | A disposable CLI as the only record of an operation |
+| Destination page and control | Verify placement, present the grid, own human input and measured size while bound | Owning the only reference to a managed terminal |
+| Provider runtime or its adapter | Conversation identity and model scheduling | A pane or terminal process as the identity of a conversation |
+| Delegating framework | [Return route](05-connected-io.md#who-keeps-the-result), wait, result retention and authorized continuation | A view, original helper or output stream as a reliable result store |
+
+Here **managed** means explicitly created under this profile. Reuse the
+[content table](../../../src/cascadia/TerminalApp/ContentManager.h) and its
+[creation and close paths](../../../src/cascadia/TerminalApp/ContentManager.cpp).
+Do not put an independent execution manager beside it. The content record is
+the owner of the live core even while a view borrows it. The view may request
+close; releasing a view is not by itself a close request.
+
+Index an authorized live `session_id` to the exact content and connection
+incarnation. Make insertion, retirement and lookup consistent with the
+[owner transitions](09-state-machines.md). Assign fresh GUIDs to managed
+connections; do not accept a caller or restore setting's GUID as the identity
+of a fresh launch. A collision with live or retained content is a conflict,
+not a new route. Keep final evidence by original connection, not by a mutable
+pointer to the current pane. Neither the internal `ContentId` nor a PID is a
+second public execution address.
+
+### Three different retention rules
+
+1. Ordinary terminals retain existing close, restore and assistant behavior.
+2. A kept tab owns a tree. Its members can only move through the existing group
+   restore transaction. A kept or keep-running destination is ineligible for an
+   independent attachment in this profile. Conversely, reject enabling group
+   retention for a tab containing independent content until a transfer of
+   ownership is specified. Never claim a helper, stashed assistant or group leaf.
+3. Independent content owns a single terminal, not its page, tab, source HWND,
+   helper or parent. It remains independently owned while shown. Explicit pane
+   close requests terminal close, not detach. Closing the containing tab or
+   window follows its normal close confirmation and closes its attached leaves.
+   **Detach first** to keep an independent leaf alive. Detaching the last leaf
+   may remove its empty tab and window; that cleanup must not issue a second close.
+
+Normal split, drag, restart, close, persistence and restore paths must respect
+this distinction too. If an operation cannot preserve it, refuse that operation
+for managed content. Never save a launch recipe as a layout placeholder that
+would silently execute again on restore.
+
+## Last window and explicit quit
+
+[WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp) already
+checks kept groups and `AllowHeadless` before quitting. `HasKeptSessions()`
+counts groups, not arbitrary entries in the content table. Extend the **quit
+condition**, not the definition of a kept tab. Do not enable `AllowHeadless`
+globally or create an invisible XAML window per terminal.
+
+- Serialize taking an owner lifetime reference with the last-window quit
+  decision. Acquire it before admitting a launch and keep it through setup,
+  running, attachment, cleanup and bounded final-content retention. If shutdown
+  won, reject admission. There must be no interval between owners on detach.
+  An unused issue or finished receipt is not a lifetime reference. Admission
+  of a launch can keep the process alive but cannot keep a required source
+  or approval valid. On pre-handoff rejection release that reservation too.
+- With zero windows, keep the owner dispatcher and authorized lookup alive.
+  Require a [local recovery route](#recoverability-without-a-tray-icon) before
+  admitting independent work. A new instance must not adopt the record.
+- Explicit Quit stops admission, reports outstanding work for confirmation,
+  invalidates claims and writers, and closes owned connections. A cancelled quit
+  before confirmation leaves them intact. Do not report process-tree termination
+  without evidence. On owner loss, end grants and waits; no automatic replay.
+- On the last release, re-evaluate normal quit conditions. Operation summaries
+  alone do not keep the host alive. The retention interval is an upper bound
+  within a living owner, not a promise that a later invocation can revive it.
+
+### Recoverability without a tray icon
+
+An owner can be alive but unreachable. The [tray path](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L2026)
+records desired visibility, not proof of successful icon registration. The
+[protocol page list](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1201)
+can be empty even with live independent content.
+
+Make the local management list accessible from a normal window opened through
+[existing single-instance activation](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L609)
+in the same instance scope. Resolve it from the receiving owner's registry,
+not the focused pane or launcher. This path needs neither an existing page nor
+a working agent. If activation reaches another owner, report that the original
+owner is unavailable; do not transfer records. Show independent records with
+state and Close; M2 adds Show. Opening the list never auto-attaches or restarts
+a worker. A tray action is a shortcut to this list. Check registration results
+and retry after Explorer restarts. An authorized external query is optional,
+not the only escape hatch.
+
+Qualify a no-icon round trip before allowing zero-window operation. If the
+fallback cannot be established, reject independent admission. If it is lost
+while running, stop new admissions, preserve the records and keep a local
+management window available or restore it without stealing focus. Do not
+silently abandon work or reinterpret window close as consent to terminate it.
+OS shutdown and owner crash remain outside the availability guarantee.
+
+## Resource policy for qualification
+
+These are **proposed test limits**, not measured safe defaults or new settings.
+Use a monotonic clock. Advertise effective limits before accepting work. Choose
+smaller limits on constrained hosts; qualify them before release.
+
+| Resource | Proposed bound and action at the boundary |
+| --- | --- |
+| Managed content | 16 records per owner, counting starting, claimed, closing and retained content as well as running terminals. Reserve before launch; if capacity is unavailable, reject. A rejected request cannot evict another terminal. |
+| Grid and history | Positive dimensions representable by both backends. Check `rows + history <= 32767` and use the [reservation ledger](#buffer-reservations) with checked arithmetic. Initial target: 16,777,216 charged cells across the owner. |
+| Final content | Detached final content expires 10 minutes after finalization or earlier under independent owner memory pressure, oldest eligible first. Pin while attached or claimed. On unpin use the original deadline. Only the owner's retention sweep can reclaim content for pressure; never evict running content. |
+| Operations | At most 1,024 outstanding or retained records per owner. Unused issues expire after 2 minutes; retain finished receipts for 10 minutes unless the owner exits. Reject new operations on exhaustion; reserve a separate path for close, quit and revocation. Never forget an in-flight claim to free a slot. |
+| Waiting callers | Use a finite deadline per call (target: default 5 seconds, maximum 30 seconds, zero to poll). Return `pending` for an unfinished operation or timeout for a connection wait. Neither cancels the work. |
+| Observers | Per subscriber: 256 queued notifications or 1 MiB, whichever comes first. Mark a gap and require resync or disconnect a slow subscriber; never drop terminal parser input to maintain a preview. |
+
+A cell count is **not** a bound on committed memory. Measure long grapheme
+clusters, links, images, reflow workspace, parser buffers, per-core threads and
+render resources separately. Reserve temporary space for growth; retain the old
+size or report explicit degradation if a resize cannot be admitted. Require
+byte limits for variable data and a measured host budget before enabling broad
+admission. Reclaiming content removes the screen, not the separate, bounded
+operation outcome. Explicit close removes access to the screen without waiting
+for expiry. Removal from lookup is not proof of disposal:
+[`ControlInteractivity::Close`](../../../src/cascadia/TerminalControl/ControlInteractivity.cpp#L131)
+raises `Closed` before closing the core, and the [current handler](../../../src/cascadia/TerminalApp/ContentManager.cpp#L879)
+can remove the table entry then. For managed content keep the lifetime reference
+and charges until callbacks, I/O and presentation resources are released.
+
+### Buffer reservations
+
+`columns × (history + 2 × rows)` is the **initial** cost only: main capacity
+plus space for one alternate screen. Never recompute the owner's outstanding
+charge from the visible dimensions. [UserResize](../../../src/cascadia/TerminalCore/Terminal.cpp#L322)
+can leave the old main buffer alive until [return to the main screen](../../../src/cascadia/TerminalCore/TerminalApi.cpp#L447).
+[TextBuffer](../../../src/buffer/out/textBuffer.cpp#L92) reserves capacity and
+commits memory separately.
+
+1. Give each allocation or promised future allocation one reservation. Transfer
+   it when that allocation materializes; never double charge it. Serialize
+   admissions and refunds across all managed terminals in the owner.
+2. Before changing either side, reserve the peak overlap of old and new buffers,
+   including a deferred main reflow. Reject if the peak cannot fit. When a new
+   resize supersedes a pending one, exchange unused reservations atomically;
+   a failed exchange leaves the previous plan intact.
+3. Refund only discarded plans or genuinely released allocations, including
+   temporary buffers. A smaller viewport, `Closed` event or failed resize is
+   not a release. Retiring records remain charged until cleanup completes.
+
+**DC-03 example.** At 40 rows and 10,000 history lines, shrink from 1,000 to
+100 columns in the alternate screen. The peak is 10,080,000 old cells plus
+1,008,000 new. After freeing the old alternate, 10,040,000 old main cells plus
+1,008,000 new cells are still charged. Refuse a second 1,000-column terminal.
+After main reflow releases the old main, the same request fits. This is a
+capacity test, not a prediction of working set.

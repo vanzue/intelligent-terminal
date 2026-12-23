@@ -1,6 +1,8 @@
 # Attachable terminals in Intelligent Terminal
 
-**Draft for discussion. No implementation or new public API is included.**
+**[M0 review decision](16-architecture-review.md): proceed with the internal
+M1.1 grid experiment only.** No runtime gate has passed. These documents do
+not implement a feature or define a released public API.
 
 **A terminal is independent of its presentation.** Start a shell, a build or
 an agent once. Show it in a pane now, later, or never. Detach the view and
@@ -21,17 +23,38 @@ Start with [the terminal and its view](attachable-terminals.md) and
 [agent interaction and scheduling](00-agent-interaction.md). A user showing
 or hiding a worker must not change who receives its result or wake the model.
 
-**[Technical roadmap: M1–M5](07-technical-roadmap.md)** — prove a live grid
-without layout, attach it to a view, then expose the round trip through
-`wtcli`. Application and ecosystem integrations build on that platform.
+## M0: what must be true before implementation?
+
+Start with the [ten end-to-end scenarios](15-scenario-walkthroughs.md) for the
+user-visible outcomes. The [decision register](06-review.md#decision-register)
+and [reverse review](14-design-resolutions.md) explain their constraints.
+
+The first profile is deliberately narrow: a native Windows program starts
+independently in an existing Terminal process. An authorized caller can inspect the live
+grid, show it, detach it and wait for the original connection. Provider support
+is optional. A hidden tab, replayed log or second launch does not qualify.
+
+| Design question | Authoritative contract |
+| --- | --- |
+| Who owns a terminal with no window? What is bounded? | [System boundary, ownership and lifetime](08-system-architecture.md) |
+| Which operation wins a race? What may be rolled back? | [State transitions and transactions](09-state-machines.md) |
+| How can the first query and the first frame work without prior layout? | [The grid before first paint](10-headless-rendering.md) |
+| How does a later caller get authority without launching twice? | [Authorization and reconciliation](11-protocol-and-authorization.md) |
+| What follows from the design, and what still needs runtime evidence? | [Verification gates](12-validation-and-proof.md) and [reproducible ordering checks](13-interleavings.md) |
+| What can the first change do, and where must it stop? | [M1.1 handoff](16-architecture-review.md#m11-handoff) |
+
+The [M0–M5 roadmap](07-technical-roadmap.md) separates design review from
+native, UI, protocol and provider qualification. Sections 00–05 also describe
+optional extensions. When in doubt, the [first profile](08-system-architecture.md)
+limits what may be advertised.
 
 ## Two examples
 
-1. **Fire-and-forget.** A build tool starts a test runner headless, receives
-   its `session_id` and exits. The user opens the running tests in a split,
-   detaches, then checks the same terminal's final output in a new tab if
+1. **Fire-and-forget.** A build tool saves a [request reference](11-protocol-and-authorization.md#the-logical-caller-keeps-the-reference),
+   starts the test runner headless, receives its `session_id` and exits. The user
+   opens the running tests in a split, detaches, then checks final output if
    retained. No new test run is started.
-2. **Connected.** A coding agent starts a worker. The user can steer it from
+2. **Connected (extension).** A coding agent starts a worker. The user can steer it from
    its pane while the worker can ask the parent a question. The parent receives
    the result through the application protocol. Finishing a task does not have
    to end the conversation, exit the CLI, or close the pane.
@@ -91,22 +114,24 @@ terminal has no view. A fire-and-forget CLI can still use its own mailbox.
 | P1 | [Layout and focus](03-layout.md) | Can a second caller arrange workers without stealing input? |
 | P0–P2 | [Observation and input](04-observation.md) | Which snapshots, events and streams are safe to consume? |
 | P0 design / P2 optional transport | [Connected I/O](05-connected-io.md) | Which interface carries each interaction, and who owns the streams? |
-| Review | [Evidence and decision gates](06-review.md) | What must be decided or demonstrated before each step? |
+| Review | [Evidence and decision register](06-review.md) | Which decisions have a proposed answer, and what must still be demonstrated? |
 
 P0 reviews both the terminal contract and the agent interaction contract. A plain
-CLI needs no agent support to launch, inspect or replace a process. An agent
-integration must say how it receives, schedules and displays messages before
-claiming interactive support. P1 adds richer layout and observation. A new
+CLI needs no agent support to launch or inspect a process. Replacement is a
+separate extension. An agent integration must say how it receives, schedules
+and displays messages before claiming interactive support. P1 adds richer layout and observation. A new
 transport is a separate P2 decision, not a prerequisite for that discussion.
 Priorities are discussion order, not a release commitment. Contract examples
 use proposed operation names and illustrative values, **not** runnable flags.
 
 ## Compatibility and authority
 
-Keep [existing wtcli behavior](../../wtcli-commands.md) and connection-based
-identifiers intact. New contracts must be discoverable through capabilities;
-reject unsupported semantics before mutation rather than ignoring fields or
-silently changing a split into a tab. No global replacement of tmux, implicit
+Keep [existing wtcli behavior](../../wtcli-commands.md) for ordinary panes and
+preserve connection-based identifiers. Managed content must also satisfy the
+[legacy compatibility gate](11-protocol-and-authorization.md#authorization-lifecycle).
+New contracts must be discoverable through capabilities. Reject unsupported
+semantics before mutation rather than ignoring fields or silently changing a
+split into a tab. No global replacement of tmux, implicit
 agent routing or changes to normal shell and assistant-pane behavior.
 
 Follow the [Terminal security model](../../security-model.md). A request from a

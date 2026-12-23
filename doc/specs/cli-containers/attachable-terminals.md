@@ -25,8 +25,10 @@ Application  <---- ConPTY ---->  Terminal content  <---->  View (0 or 1)
   answers supported terminal queries and carries input back to the application.
   This work continues even if nobody is watching.
 - **View:** presents that screen using a window's font, DPI and renderer and
-  routes human input. Removing the view must not destroy the terminal. A
-  programmatic observer is not a second interactive view or a resize owner.
+  routes human input. Detaching the view must not destroy the terminal.
+  [Explicit close](08-system-architecture.md#three-different-retention-rules)
+  is a different operation. A programmatic observer is not a second
+  interactive view or a resize owner.
 
 Think of a browser's live page and its tab, not an HTML file and a screenshot.
 The visible control is replaceable; the state that determines the next frame
@@ -84,10 +86,18 @@ opening a view. A shell command inside an existing shell does not automatically
 get its own terminal. Independently attachable work must be hosted that way
 from the start.
 
+The [first profile](08-system-architecture.md) starts headless and treats
+placement as a separate request. A failed attach must not change the launch
+outcome. [Grid initialization](10-headless-rendering.md) and the [view
+transaction](09-state-machines.md) describe what happens before and after
+commit, including first attach without a previous swap chain.
+
 For example, these are logical operations, not existing CLI flags:
 
 ```text
-S = start(program, placement=headless, grid=120x40)
+R = issue(program, placement=headless, grid=120x40)
+save(R)                          -> retained by the logical caller
+S = execute(R)                   -> started, session_id=S
 inspect(S)                       -> running, attached=false
 attach(S, splitRightOf=anchor)   -> same S, attached=true
 detach(S)                        -> same S, attached=false
@@ -121,11 +131,11 @@ grid or start the connection twice. Lookups must also work without walking a
 [visible pane tree][wt-query]. These are design requirements, not claims that
 the existing reparenting path supports a permanently absent control.
 
-The newer local baseline (`f6c55387`) also supports keeping a **whole tab**
-running. That retains its tree after a visible launch; it is not a cold
-headless start. Reuse its ownership and rollback lessons where available.
-Do not separately claim a member of a retained group or assume this feature
-exists on the fork baseline (`06cb0284`) linked here.
+The [current baseline](06-review.md#baseline-do-not-confuse-cli-syntax-with-guarantees)
+supports keeping a **whole tab** running. That retains its tree after a visible
+launch; it is not a cold headless start. Reuse its ownership and rollback rules,
+not the tree itself. Never separately claim a member of a retained group. The
+historical fork links below predate the current baseline.
 
 ## Review cases
 
@@ -140,8 +150,10 @@ exists on the fork baseline (`06cb0284`) linked here.
 - Race two attaches, fail a split during layout and close the destination
   window mid-attach. At most one view wins. Failed requests must not lose the
   content, launch another program or steal focus.
-- With no view, a request needing human approval remains pending or expires.
-  Detaching is not consent, cancellation, task completion or an agent wake-up.
+- Detach does not answer an existing application question. It stays pending
+  until resolved, cancelled or expired. A new external operation with no
+  [trusted approval surface](11-protocol-and-authorization.md#authorization-lifecycle)
+  is unavailable, not queued for execution on the next attach.
 
 [tm-create]: https://github.com/tmux/tmux/blob/24721d98e6f292a1d28fcf4818139cb7869d1cd4/cmd-new-session.c#L254-L348
 [tm-pane]: https://github.com/tmux/tmux/blob/24721d98e6f292a1d28fcf4818139cb7869d1cd4/window.c#L1623-L1625

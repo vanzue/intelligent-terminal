@@ -1,0 +1,201 @@
+# M0: the grid before first paint
+
+[Terminal and view](attachable-terminals.md) · [Lifetime](08-system-architecture.md) · [Transactions](09-state-machines.md)
+
+**Question:** can the first frame be derived from terminal state even if the
+application never writes another byte? Only if the retained state includes
+what gives the cells their appearance and what governs protocol timing. The
+grid alone is insufficient. The following contract is proposed, not a claim
+that today's cold-start path already works.
+
+## Existing seams and dependencies
+
+| Source at the reviewed baseline | Consequence for the design |
+| --- | --- |
+| [Terminal::Create](../../../src/cascadia/TerminalCore/Terminal.cpp#L43) takes cells, history and a `Renderer&` and creates the buffer and VT state machine. | Reuse that path. Headless means no presentation requirement, **not** a null renderer. A logical renderer may still receive invalidations. |
+| [ControlCore construction](../../../src/cascadia/TerminalControl/ControlCore.cpp#L230) sets up a dispatcher, connection, callbacks and renderer. [Initialize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L675) creates the Atlas engine and derives cells from pixels. | Separate grid readiness from engine readiness. Audit [settings updates](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1276), DPI, appearance, timers and error recovery for a missing engine. A true `_initializedTerminal` alone is not sufficient. |
+| [TermControl startup](../../../src/cascadia/TerminalControl/TermControl.cpp#L1462) waits for layout. [Reattach](../../../src/cascadia/TerminalControl/TermControl.cpp#L592) tries to use a previous swap chain. | Neither path is a cold first attach. Prepare presentation without creating a second grid or starting another connection. |
+| [Core output handling](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2660) parses and collects replies. [Conhost](../../../src/host/outputStream.cpp#L50) explicitly leaves replies to the terminal in VT I/O mode. | Application queries must work without a page, view event handler, user input grant or paint. |
+
+## What survives without an engine
+
+| State | Owner and restoration rule |
+| --- | --- |
+| Main and alternate buffers, scrollback, cursor, parser continuation, margins, modes, character sets, palette, links and supported image content | Terminal content. Preserve across view changes. Include retained payloads in the [resource budget](08-system-architecture.md#buffer-reservations). |
+| Downloaded glyphs and other data needed to interpret cells | Keep the current definitions and revision, including resets. Initialize every new engine from these definitions before its first frame. |
+| Observable protocol deadlines | The live connection, not the render thread. A view change never restarts a timer. |
+| Font rasterization, DPI, swap chain, blink animation, input composition and automation peer | Presentation. Rebuild for the destination; do not bind to the live content during preparation. |
+
+**Downloaded glyphs.** [DRCS parsing](../../../src/terminal/adapter/adaptDispatch.cpp#L4046)
+updates [currently registered engines](../../../src/renderer/base/renderer.cpp#L923).
+[Adding an engine](../../../src/renderer/base/renderer.cpp#L1887) alone does not
+send the previous bitmap. Retain the last completed definition, not a partially
+received replacement. Apply it with the grid revision and reconcile changes
+that race engine creation before showing a frame. Test a definition, a glyph,
+a silent attach, a reset and engine recreation. Do not recover by replaying VT
+bytes with side effects. If a feature cannot be retained, exclude it from the
+qualified profile and report the limitation rather than promising parity.
+
+**Synchronized output.** Today the [paint path](../../../src/renderer/base/renderer.cpp#L392)
+can [expire synchronization](../../../src/renderer/base/renderer.cpp#L531).
+For managed terminals, give the protocol state one clock regardless of painting.
+On entering mode 2026, set a monotonic deadline (qualification target: 100 ms).
+Repeated set while active does not extend it. Reset, timeout or stream end
+releases the hold. Serialize expiry with parsing; compare the deadline before
+answering mode queries or sampling state even if timer delivery is delayed.
+Fence callbacks by connection and synchronization interval so an old timer
+cannot end a newer hold. A painter may wait for the remaining interval but is
+not a second authority. Continue parsing and replying during the hold. Mark a
+live grid sample as in progress; defer presentation until release. Compare
+mode replies before and after expiry with and without an engine, including an
+attach halfway through the interval. Leave unmanaged rendering unchanged.
+
+## Start and drain in this order
+
+1. Reserve the owner record, operation and resource budget. Resolve explicit
+   `columns, rows`, or the trusted settings' `InitialCols, InitialRows` if both
+   are absent. Reject partial, zero, negative, overflowing or over-budget
+   requests. Resolve history before allocation. Never derive cells from a fake
+   panel or swap the arguments to `Resize(rows, columns)`.
+2. Create the logical renderer, grid and parser exactly once. Apply terminal
+   settings, install the output consumer, connection-state observer and reply
+   path. Set the final cell dimensions on the connection **after** any constructor
+   defaults, before launch. Keep an owner dispatcher for nonessential events;
+   it must not be a prerequisite for parsing bytes or returning protocol replies.
+3. Start the connection once. Capture root creation evidence at process creation,
+   not by looking up a handle after layout. Begin draining even if the initiating
+   caller disappears. A launch receipt requires both creation and initialized
+   I/O; failure after creation must disclose that the program may have run.
+4. Continue parsing, bounded history, mode changes and replies while unbound.
+   Coalesce paint invalidations. A slow sink must not block the reader. Serialize
+   outgoing writes outside the reader and grid lock. Reserve bounded capacity
+   for protocol replies; throttle external input first. If a required reply
+   cannot be delivered, fail the I/O path explicitly rather than silently losing
+   it or waiting forever for a view.
+5. On natural end, consume the last decoded data and record whether the stream
+   drained completely. Distinguish EOF, read error, cancellation and incomplete
+   decoding. Only then seal the final grid. Keep host exit diagnostics distinct
+   from application output. Do not append an interactive restart prompt to a
+   read-only final screen.
+
+### The first reply can precede `Connected`
+
+[Start](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L471)
+creates an output thread before publishing `Connected`, while
+[WriteInput](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L632)
+checks for that state. This permits the ordering `parse → reply → connected`;
+it is a source-level possibility, not a measured failure rate. Registering a
+callback before start is necessary but not sufficient.
+
+Give each connection incarnation one ordered writer. ControlCore extracts the
+replies under the grid lock and submits them after unlocking, before dispatching
+optional notifications. The [current handler](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2660)
+raises events before sending replies; moving a slow callback outside the lock
+alone does not free the reader. Queue observer deliveries independently. While
+unbound, suppress presentation-only effects such as [blocking MIDI playback](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2072);
+do not stall parsing or play them later on attach.
+
+The writer owns readiness, buffered replies and retirement. Opening the pipe is
+not readiness. Make the queued prefix available to the writer and admit later
+submissions in one ordered transition. Do not hold that ordering lock over a
+pipe write. A late ready callback cannot reopen a retired writer. Fail unissued
+replies explicitly on retirement; never redirect them to the current connection.
+External input still requires a live, writable, authorized target.
+
+**Ordering test:** generate distinguishable cursor replies for `(3,5)` before
+opening and `(4,10)` during opening. Withhold readiness until both are queued.
+Expect no early write, then exactly `ESC[3;5R` followed by `ESC[4;10R`, even
+with a stalled observer. Repeat with retirement before readiness: expect zero
+handoffs and explicit disposal of both pending replies. See the [ordering
+model](13-interleavings.md). Verify with a recording connection in G1 and real
+pipes in G2.
+
+## Finalization barrier
+
+[The output loop](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L841)
+can issue the next read while a decoded chunk still awaits delivery. An
+immediate read failure can take a different exit path from an asynchronous
+completion. [Disconnect handling](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L616)
+also changes connection state before emitting a host status line. Neither a
+state notification nor a signaled root process is a parser barrier.
+
+```text
+last read settles → stop new reads and external input → consume staged data
+→ finish decoder and parser work → seal grid revision + drain status → notify
+```
+
+- Track the contiguous prefix of accepted chunks applied to this connection.
+  On every terminal read path, drain that data once in order, including any
+  chunk waiting **before** the failing read. Keep the output consumer alive
+  through the barrier. If forced shutdown prevents draining, report incomplete;
+  an explicit discard cannot claim a clean drain without evidence.
+- `complete` requires a confirmed normal stream end, no lost data, no pending
+  decode or parse work and no incomplete final character or VT sequence. Report
+  `incomplete` with a reason on error, forced cancellation, truncation or drain
+  deadline. For qualification use a 5-second drain deadline **after stream end
+  or forced shutdown**, never from root exit or a caller's wait timeout. A
+  deadline stops admitting work; it does not prove an executing callback has
+  returned. If a coherent prefix cannot be sealed, report `incomplete` with
+  screen unavailable. Do not publish a mutable buffer as final, free resources
+  still in use or wait indefinitely on the owner dispatcher. Quarantine the
+  retiring record and retain its charges until cleanup actually completes.
+- For a coherent prefix, release any presentation hold, seal once, then publish
+  the immutable final revision. Do not put host banners in that grid. [Managed exit policy](02-identity-and-lifecycle.md#final-content-is-not-a-restart-prompt)
+  applies whether a view existed at disconnect or was attached later.
+
+## Three presentation paths
+
+| Situation | Required work | Forbidden work |
+| --- | --- | --- |
+| Normal visible launch | Measure font and panel, derive cells, use shared grid setup, start and paint as today | Changing ordinary profile, restore or assistant startup semantics |
+| First attach after headless start | Prepare destination-local resources. After commit, bind graphics, interactivity and automation, restore retained definitions and invalidate the entire screen | Assuming a previous swap chain, clearing the grid, replaying text or calling `Start` |
+| Attach after detach or device loss | Reuse valid resources or recreate them, rebind the destination dispatcher, key bindings, HWND and view callbacks | Sending queued old-view input or restoring a stale location |
+
+A prepared view cannot resize the grid. On commit use the last valid cell size
+until the destination has a valid measurement. At equal size request a complete
+redraw without a synthetic resize. With unchanged settings, active screen and
+scroll position, a silent fixture must show the same cells and cursor state;
+this is not pixel equality across fonts. A hidden but bound tab may paint later.
+
+At a different size, serialize resize with parsing, reserve growth, apply the
+new dimensions to the terminal and ConPTY and report the effective size.
+[UserResize](../../../src/cascadia/TerminalCore/Terminal.cpp#L322) can reflow
+history or resize the alternate screen destructively. Never promise rollback
+by resizing twice. If only one side changes, mark size inconsistent, suspend
+size-dependent input and observations, reconcile to one known size or report
+an explicit I/O failure. Do not publish the requested size as synchronized
+until both sides agree. A retained final screen has no application to redraw
+it: present its original cells with scrolling or clipping, not a destructive
+resize of the saved grid.
+
+On detach, fence input, resize and automation callbacks, end focus reporting
+as appropriate, release page-bound resources and preserve the last valid size.
+While unbound, application output cannot cause a clipboard write, focus
+request, window creation, permission decision or replay of deferred UI effects
+on attach. Keep logical title and mode updates. Cell queries use the live grid;
+report protocol-defined virtual metrics where specified, otherwise use real
+metrics or a documented unsupported response. Do not invent DPI.
+
+## Deterministic oracle
+
+Start at **120 × 40** with default origin and margins. Send the following VT
+bytes from a fixture with VT processing enabled and input echo and line mode
+disabled. `ESC` denotes a single escape character.
+
+```text
+ESC[2J ESC[3;5H ABCDE ESC[3;7H xy ESC[6n
+```
+
+Spaces above separate tokens and are not sent. Expect row 3, columns 5–9 to
+read `ABxyE`, the cursor at row 3, column 9, and exactly one `ESC[3;9R`
+response (VT coordinates are one-based). Stop at the boundary for the gate:
+
+- **G1:** assert cells and replies against a recording connection **before**
+  any layout. Also exercise alternate-screen entry/exit, wide and combining
+  characters, split parser input and a scrolled viewport. No UI attach here.
+- **G2:** repeat with the native fixture. It confirms the reply over a separate
+  test channel and stays silent. Also split UTF-8 across reads and send a burst
+  larger than the pipe buffer with a final marker. No presentation required.
+- **G3:** attach that silent fixture at identical dimensions. Compare the first
+  presented grid without asking the fixture to redraw. Only this gate requires
+  a working first attach.

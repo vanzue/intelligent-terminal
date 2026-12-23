@@ -1,16 +1,18 @@
 # Technical roadmap: from a live grid to agent integrations
 
-[Overview](README.md) · [Architecture diagram](architecture.svg) · [Open decisions](06-review.md)
+[Overview](README.md) · [Architecture diagram](architecture.svg) · [Decisions](06-review.md) · [Verification gates](12-validation-and-proof.md)
 
-**Proposed sequence, not implementation status.** The first deliverable is a
-terminal that starts without a view and can acquire one later. Prove this with
+**Proposed sequence, not implementation status.** The [final M0 review](16-architecture-review.md)
+recommends starting with an internal grid test. Prove the full round trip with
 a local TUI before involving an agent, a new service or a tmux adapter.
 
 ## Dependencies and scope
 
 | Milestone | Deliverable | Depends on |
 | --- | --- | --- |
-| M1 — Headless terminal | A live, queryable grid before the first UI layout | Cell sizing and content ownership decisions |
+| M0 — Architecture and feasibility | Defined first profile, decisions, failure semantics and evidence plan | Source review and explicit assumptions |
+| M1.1 — Internal grid | A queryable grid and ordered replies with a recording connection, no layout | M0 grid and lifetime boundaries |
+| M1.2 — Native headless terminal | The same grid on real ConPTY, retained by its owner | G1 and a reviewed recovery plan |
 | M2 — Attachable terminal | The same running program can move between zero and one views | M1 and exclusive attachment with rollback |
 | M3 — Programmable terminal | An authorized external caller can perform the round trip via `wtcli` | M1 lookup and M2 binding semantics |
 | M4 — Application integration | A cooperating application advertises state and supported actions | M3 and a provider with a verifiable session endpoint |
@@ -24,6 +26,32 @@ agent plugin or a new transport. Resolve the applicable [decision gates](06-revi
 before implementing each part. The milestones below describe the evidence
 needed to advance, not a percentage complete or a schedule.
 
+## M0 — Architecture and feasibility
+
+M0 is a design review, not a requirement to build the entire platform before
+starting M1. Review the following in order:
+
+1. **Boundary and ownership:** [scope, record owner, last window and budgets](08-system-architecture.md).
+2. **Engine and concurrency:** [cold grid and first frame](10-headless-rendering.md),
+   [state transitions, commit points and rollback](09-state-machines.md).
+3. **Control:** [grants, receipts and lifetime of evidence](11-protocol-and-authorization.md).
+4. **Applications:** [recipient arbitration](00-agent-interaction.md) and
+   [independent capability profiles](05-connected-io.md).
+5. **Failure review:** [counterexamples and proposed resolutions](14-design-resolutions.md),
+   [bounded checks](13-interleavings.md) and [verification gates](12-validation-and-proof.md).
+   Challenge the assumptions behind each guarantee, not only the happy path.
+6. **End-to-end review:** walk [S1–S10](15-scenario-walkthroughs.md) through
+   success, partial failure, races and recovery. Separate the independent
+   terminal from actions that require an application runtime or a versioned
+   adapter. A required but unavailable action must have a safe rejection path.
+
+**Exit criterion:** each applicable [decision](06-review.md#decision-register)
+has an agreed scope, responsible component, rejection behavior and a testable
+outcome. A missing mechanism is either a blocker for that capability or an
+explicitly unsupported extension. Record review sign-off separately from
+runtime evidence. The [decision](16-architecture-review.md) is scoped to
+M1.1; the product and integration gates below remain open.
+
 ## M1 — Break the UI startup dependency
 
 Today, [TermControl](../../../src/cascadia/TerminalControl/TermControl.cpp)
@@ -31,34 +59,33 @@ waits for nonzero panel dimensions. [ControlCore](../../../src/cascadia/Terminal
 uses the renderer and font to derive a grid. Only then does the normal creation
 path start the connection. Hiding a tab after this sequence does not solve cold start.
 
-1. Separate **grid initialization in cells** from **view binding and painting**.
-   The existing visible path can derive rows and columns from layout; the
-   headless path takes validated dimensions or an agreed default. Both must
-   initialize the same screen, history, modes and VT parser exactly once.
-2. Retain the content in [ContentManager](../../../src/cascadia/TerminalApp/ContentManager.cpp).
-   Reuse `ContentId` internally and the current `session_id` externally. Install
-   the output consumer and terminal reply path before starting
-   [ConptyConnection](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp).
-   Do not introduce another public execution ID or a second terminal emulator.
-3. Keep draining output and answering terminal queries without a paint cycle.
-   Define how the owner stays alive, how retained content is enumerated and
-   released, and what happens after the last window closes. First prove the
-   core through an internal test path; do not require a public CLI yet.
+**M1.1 — G1.** Follow the [internal test handoff](16-architecture-review.md#m11-handoff).
+Separate grid initialization in cells from view binding and painting. The
+visible path can derive cells from layout; the test supplies validated cells.
+Both initialize the same screen, history, modes and VT parser exactly once.
+Use the [recording-connection oracle](10-headless-rendering.md#deterministic-oracle).
+No new product entry point, UI attachment, CLI or application adapter is needed.
 
-**Exit test:** start a deterministic fixture at 120 columns × 40 rows with
-no view. Have it move the cursor, overwrite cells, query cursor position and
-wait. Assert the reply and final grid **before first paint**. Also exercise
-Unicode, alternate screen and output larger than a pipe buffer. Fail if a
-hidden control or window measurement is required. Recheck visible startup.
+**M1.2 — G2.** Retain content in [ContentManager](../../../src/cascadia/TerminalApp/ContentManager.cpp).
+Reuse `ContentId` internally and the connection `session_id` for lookup.
+Install the consumer and reply path before starting [ConptyConnection](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp).
+Repeat the oracle with a real native fixture. Verify draining beyond a pipe
+buffer, split UTF-8, early queries, immediate exit, stalled writes and cleanup.
+Exercise the [owner policy](08-system-architecture.md) after the last window
+closes, including access to the local list and explicit close without the tray.
+
+**M1 exit:** both G1 and G2. Any hidden control or required window measurement
+fails the headless test. M2, not M1, is responsible for showing the first frame.
 
 ## M2 — Attach the content, not a new process
 
-Extend the existing [content transfer path](../../../src/cascadia/TerminalApp/TerminalPage.cpp)
-(`_AttachControlToContent`) and `ControlCore` detach/reattach hooks. Reserve one
-terminal and verify the exact destination. On the destination UI thread bind
-its control, apply measured dimensions and paint current state. Commit the
-new route only after successful placement. Roll back a failed claim; never
-fall back to launching another command.
+Reuse the ownership and rollback rules from the [content transfer path](../../../src/cascadia/TerminalApp/TerminalPage.cpp),
+not its early binding of a live control. Reserve one terminal and verify the
+[exact destination](03-layout.md#destination-identity). On the destination UI
+thread prepare an inert candidate and validate the layout. Commit the binding
+and route only on successful placement. Then apply measured dimensions and paint current
+state. Roll back a failed claim; report a [postcommit presentation error](09-state-machines.md)
+separately. Never fall back to launching another command.
 
 Detach invalidates the old view's input and resize callbacks, not the
 connection. Retain the last valid cell size, buffer and ordering of I/O.
@@ -83,16 +110,18 @@ content. Also check that closing a terminal remains distinct from detaching it.
   cannot find a visible pane. Keep terminal identity separate from the
   destination window or split anchor. Apply [launch receipts](01-launch.md),
   [focus guarantees](03-layout.md) and [observation rules](04-observation.md).
-- Start with launch, discover/inspect, grid capture, authorized input, attach,
-  detach, wait and close. Qualify replacement separately: respawn changes the
-  connection, while changing views does not. Never let an old writer follow
-  the replacement. Keep WTA mutations on the confirmation-gated action path.
+- Start with independent headless launch, scoped discovery/inspect, grid
+  capture, authorized detached input, attach, detach, wait and close. Require
+  the [authorization and compatibility gate](11-protocol-and-authorization.md).
+  Qualify replacement separately: respawn changes the connection, while
+  changing views does not. Never let an old writer follow the replacement.
+  Keep WTA mutations on the confirmation-gated action path.
 
-**Exit test:** repeat M1–M2 from separate, short-lived CLI invocations. The
-launcher exits; another authorized caller finds the original terminal. Verify
-a lost launch receipt cannot duplicate work, stale targets cannot hit a focused
-sibling, and a denied caller cannot read or modify the session. Cover fast
-exit, bounded retention, final output and the agreed last-window policy.
+**Exit test:** repeat M1–M2 from separate, short-lived CLI invocations. Save
+the issued reference outside `wtcli`, lose the execute invocation after handoff
+and reconcile the original operation from another invocation. Verify one root,
+no retargeting after window-number reuse and no access for a denied caller.
+Cover fast exit, bounded retention, final output and the agreed last-window policy.
 
 ### First end-to-end demonstration
 
@@ -101,7 +130,7 @@ the deterministic fixture. These are actions, not proposed command spellings.
 
 | Step | Evidence |
 | --- | --- |
-| Start Vim headless at 120 × 40 | Record the launch count, root process and `session_id`. No new tab or pane appears. |
+| Save the operation reference, then start Vim headless at 120 × 40 | Record the launch count, root process and `session_id`. No new tab or pane appears. |
 | Read the grid and enter a unique marker through authorized input | The marker and cursor are visible in the grid before any GUI attach. |
 | Show in a right split and edit by hand | The marker is already present. Add a second one. |
 | Detach and show in a new tab in another window | Both markers remain. Resizing may redraw, but the original Vim instance and connection remain. |
@@ -121,9 +150,16 @@ steering. A view change never schedules a model turn.
 **Exit test:** run the [parent/worker interaction cases](06-review.md) with a
 cooperating adapter. A worker question releases a waiting parent; competing
 answers resolve once. Progress does not wake a model. The result takes one
-route even if a human detaches the view during the run.
+route even if a human detaches the view during the run. Repeat [S4–S7](15-scenario-walkthroughs.md#s4-five-workers)
+with partial dispatch, handback, parent Stop and actual helper loss.
 
 ## M5 — Qualify integrations individually
+
+No provider is qualified by this proposal. For each candidate record the
+exact version, platform, launch mode, stream owner, endpoint identity source,
+[capability level](05-connected-io.md#qualify-capabilities-independently),
+supported actions, rejection cases and evidence of teardown. Requalify when
+those assumptions change.
 
 Prefer a native client or backend when available. For a tmux dialect, support
 only the tested command, format, shell and ownership semantics. Keep selection
