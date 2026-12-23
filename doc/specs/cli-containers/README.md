@@ -1,9 +1,12 @@
 # Attachable terminals in Intelligent Terminal
 
-**[M1.1: G1 passed](12-validation-and-proof.md#m11-recording-connection)**
-with a recording connection in ARM64 Debug. The [M0 review](16-architecture-review.md)
-limits this result to the internal grid experiment. Real ConPTY, owner recovery
-and first presentation remain unqualified. No user launch or public API is enabled.
+**[G1 passed](12-validation-and-proof.md#m11-recording-connection); G2 is open.**
+The [M1.2a native fixture](12-validation-and-proof.md#m12a-native-conpty) ran
+through real ConPTY without a view. It verified structured CRT arguments,
+creation evidence after fast exit, continued I/O after root exit and
+[drain under backpressure](12-validation-and-proof.md#backpressure-cancellation-and-output-evidence).
+The test still owns the terminal. The [M1.2b handoff](12-validation-and-proof.md#m12b-handoff)
+covers independent ownership; user launch, recovery and attach remain unavailable.
 
 **A terminal is independent of its presentation.** Start a shell, a build or
 an agent once. Show it in a pane now, later, or never. Detach the view and

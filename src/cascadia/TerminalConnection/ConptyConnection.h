@@ -5,6 +5,10 @@
 
 #include "ConptyConnection.g.h"
 #include "BaseTerminalConnection.h"
+#include "ConptyDrain.h"
+#include "ConptyInput.h"
+#include "ConptyLaunch.h"
+#include "NativeLaunch.h"
 #include "ITerminalHandoff.h"
 
 #include <til/env.h>
@@ -12,7 +16,7 @@
 
 namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 {
-    struct ConptyConnection : ConptyConnectionT<ConptyConnection>, BaseTerminalConnection<ConptyConnection>
+    struct ConptyConnection : ConptyConnectionT<ConptyConnection, IConptyDrain, IConptyLaunch>, BaseTerminalConnection<ConptyConnection>
     {
         explicit ConptyConnection();
         void Initialize(const Windows::Foundation::Collections::ValueSet& settings);
@@ -32,6 +36,10 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         void ReparentWindow(const uint64_t newParent);
         uint64_t RootProcessHandle() noexcept;
         bool ProcessStarted() const noexcept;
+        DrainStatus STDMETHODCALLTYPE TransportEnd() noexcept override;
+        HRESULT STDMETHODCALLTYPE CancelAndWait(DWORD timeout) noexcept override;
+        HRESULT STDMETHODCALLTYPE GetLaunchEvidence(LaunchEvidence* evidence) noexcept override;
+        HRESULT STDMETHODCALLTYPE DuplicateRootProcess(HANDLE* process) noexcept override;
 
         winrt::hstring Commandline() const;
         winrt::hstring StartingDirectory() const;
@@ -61,7 +69,8 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         static HRESULT NewHandoff(HANDLE* in, HANDLE* out, HANDLE signal, HANDLE reference, HANDLE server, HANDLE client, const TERMINAL_STARTUP_INFO* startupInfo) noexcept;
         static winrt::hstring _commandlineFromProcess(HANDLE process);
 
-        void _LaunchAttachedClient();
+        void _startConnection();
+        void _LaunchAttachedClient(std::wstring cmdline);
         void _indicateExitWithStatus(unsigned int status) noexcept;
         static std::wstring _formatStatus(uint32_t status);
         void _LastConPtyClientDisconnected() noexcept;
@@ -75,6 +84,12 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         HRESULT _startupError{ S_OK };
         hstring _startupErrorMessage{};
         bool _initialVisibility{ true };
+        bool _applicationOutputOnly{ false };
+        std::atomic<bool> _nativeStartClaimed{ false };
+        std::unique_ptr<NativeLaunch> _nativeLaunch;
+        wil::srwlock _evidenceLock;
+        LaunchEvidence _evidence;
+        wil::unique_handle _rootEvidence;
         Windows::Foundation::Collections::ValueSet _environment{ nullptr };
         hstring _clientName{}; // The name of the process hosted by this ConPTY connection (as of launch).
 
@@ -82,6 +97,8 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         std::chrono::high_resolution_clock::time_point _startTime{};
 
         wil::unique_hfile _pipe;
+        std::unique_ptr<ConptyInput> _inputWriter;
+        wil::unique_event _readOverlappedEvent;
         wil::unique_handle _hOutputThread;
         wil::unique_process_information _piClient;
         std::atomic<bool> _processStarted{ false };
@@ -93,6 +110,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         std::string _writeBuffer;
         bool _writePending = false;
 
+        std::atomic<DrainStatus> _transportEnd{ DrainStatus::Pending };
         DWORD _flags{ 0 };
 
         til::env _initialEnv{};

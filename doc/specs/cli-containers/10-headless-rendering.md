@@ -13,9 +13,9 @@ that today's cold-start path already works.
 | Source and internal experiment | Consequence for the design |
 | --- | --- |
 | [Terminal::Create](../../../src/cascadia/TerminalCore/Terminal.cpp#L43) takes cells, history and a `Renderer&` and creates the buffer and VT state machine. | Reuse that path. Headless means no presentation requirement, **not** a null renderer. A logical renderer may still receive invalidations. |
-| [ControlCore construction](../../../src/cascadia/TerminalControl/ControlCore.cpp#L230) sets up a dispatcher, connection, callbacks and renderer. [Initialize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L741) creates the Atlas engine and derives cells from pixels. [InitializeHeadless](../../../src/cascadia/TerminalControl/ControlCore.cpp#L719) takes cells directly. | Separate grid readiness from engine readiness. Audit [settings updates](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1311), DPI, appearance, timers and error recovery for a missing engine. A true `_initializedTerminal` alone is not sufficient. |
+| [ControlCore construction](../../../src/cascadia/TerminalControl/ControlCore.cpp#L230) sets up a dispatcher, connection, callbacks and renderer. [Initialize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L782) creates the Atlas engine and derives cells from pixels. [InitializeHeadless](../../../src/cascadia/TerminalControl/ControlCore.cpp#L752) takes cells directly. | Separate grid readiness from engine readiness. Audit [settings updates](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1352), DPI, appearance, timers and error recovery for a missing engine. A true `_initializedTerminal` alone is not sufficient. |
 | [TermControl startup](../../../src/cascadia/TerminalControl/TermControl.cpp#L1462) waits for layout. [Reattach](../../../src/cascadia/TerminalControl/TermControl.cpp#L592) tries to use a previous swap chain. | Neither path is a cold first attach. Prepare presentation without creating a second grid or starting another connection. |
-| [Core output handling](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2767) parses and collects replies. [Conhost](../../../src/host/outputStream.cpp#L50) explicitly leaves replies to the terminal in VT I/O mode. | Application queries must work without a page, view event handler, user input grant or paint. |
+| [Core output handling](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2808) parses and collects replies. [Conhost](../../../src/host/outputStream.cpp#L50) explicitly leaves replies to the terminal in VT I/O mode. | Application queries must work without a page, view event handler, user input grant or paint. |
 
 ## What survives without an engine
 
@@ -82,19 +82,34 @@ attach halfway through the interval. Leave unmanaged rendering unchanged.
 
 ### The first reply can precede `Connected`
 
-[Start](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L471)
+[Start](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L515)
 creates an output thread before publishing `Connected`, while
-[WriteInput](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L632)
+[WriteInput](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L721)
 checks for that state. This permits the ordering `parse → reply → connected`;
 it is a source-level possibility, not a measured failure rate. Registering a
 callback before start is necessary but not sufficient.
 
 Give each connection incarnation one ordered writer. ControlCore extracts the
 replies under the grid lock and submits them after unlocking, before dispatching
-optional notifications. The [internal reply path](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2727)
-orders handoffs and flushes on readiness, but can still block the reader in
-`WriteInput` or an observer. For G2, decouple both from reader progress. While
-unbound, suppress presentation-only effects such as [blocking MIDI playback](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2129);
+optional notifications. The [internal reply path](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2768)
+orders handoffs and flushes on readiness. The application-only connection's
+[writer](../../../src/cascadia/TerminalConnection/ConptyInput.h) charges queued
+and in-flight UTF-8 bytes against a 256 KiB experimental limit. A thread-pool
+worker submits one batch at a time without holding the queue lock. An overflow,
+short write or failed write aborts the stream. A pending write gets a five-second
+wait budget, not an end-to-end delivery guarantee. Cancellation must settle
+before reusing its buffer. Ordinary interactive input retains the legacy path.
+
+The headless [VT observer queue](../../../src/cascadia/TerminalControl/HeadlessVtQueue.h)
+reserves batches in parser order and releases them after the reply handoff.
+One thread-pool consumer runs outside the reader, terminal lock and owner
+dispatcher. Charge the executing callback too. At 256 notifications or 1 MiB
+of UTF-16 payload, reject further growth, flag a gap and disconnect the
+optional stream for that connection. Replacement invalidates old batches.
+This queue protects `VtSequenceReceived`, not arbitrary raw `TerminalOutput`
+subscribers. Keep those on the trusted parser path, not the external observer
+path. While unbound, suppress presentation-only effects such as
+[blocking MIDI playback](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2170);
 do not stall parsing or play them later on attach.
 
 The writer owns readiness, buffered replies and retirement. Opening the pipe is
@@ -114,12 +129,22 @@ pipes in G2.
 
 ## Finalization barrier
 
-[The output loop](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L841)
-can issue the next read while a decoded chunk still awaits delivery. An
-immediate read failure can take a different exit path from an asynchronous
-completion. [Disconnect handling](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L616)
-also changes connection state before emitting a host status line. Neither a
-state notification nor a signaled root process is a parser barrier.
+[The output loop](../../../src/cascadia/TerminalConnection/ConptyOutput.h)
+issues the next read while a decoded chunk still awaits delivery. It must
+publish that chunk before acting on either an immediate or pending read
+failure. [Disconnect handling](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L700)
+changes connection state before the ordinary interactive status line. The
+[internal fixture](12-validation-and-proof.md#m12a-native-conpty) opts out of
+that line, not the host's VT shutdown sequences. Neither a state notification
+nor a signaled root process is a parser barrier.
+
+The private [transport result](../../../src/cascadia/TerminalConnection/ConptyDrain.h)
+separates EOF from cancellation, timeout and errors. The core also checks parser
+state and outstanding replies under the terminal lock. The lifecycle owner must
+serialize [CancelAndWait](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L874)
+with startup and close. A timeout fences the result, not the callback's lifetime.
+Keep ownership until a subsequent join succeeds, then close. Never perform
+blocking cleanup on the owner dispatcher or call it from the output thread.
 
 ```text
 last read settles → stop new reads and external input → consume staged data

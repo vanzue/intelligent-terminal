@@ -62,11 +62,21 @@ boundary. Supply the absolute executable explicitly; encode `argv[0]` and the
 ordered arguments once using the qualified Windows C runtime convention. The
 `args` array excludes `argv[0]`. A literal `%TEST_LABEL%` stays literal even
 when the host or child environment defines `TEST_LABEL`. Do not route the
-encoded line through [legacy environment expansion](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L314)
-or [shell and WSL rewriting](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L213).
+encoded line through [legacy environment expansion](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L360)
+or [shell](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L206)
+and [WSL rewriting](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L224).
 Retain those behaviors for existing profile launches. Reject before handoff
 if only the legacy path is available. Test the child-observed values, not the
 string produced by the encoder.
+
+The [internal experiment](../../../src/cascadia/TerminalConnection/NativeLaunch.h)
+accepts drive-rooted Windows paths and CRT arguments. It snapshots the data,
+regenerates a host environment and applies literal edits using ordinal,
+case-insensitive keys. In the private string array, `NAME` removes a variable
+and `NAME=` sets an empty value. This is not the wire encoding of `env`.
+The owner supplies Terminal identity and routing. Rejecting known shell names
+and non-`.exe` paths is a scope check, not validation of executable identity or
+an authorization policy. The fixture remains a trusted test input.
 
 The owner [issues a request reference](11-protocol-and-authorization.md) before
 execution. Trusted bindings, not model-generated text, identify the caller.
@@ -117,6 +127,17 @@ unsupported; do not fall back to typing a command into another shell.
   at commit, not the current location. Use inspect for current facts.
   [Retention policy](08-system-architecture.md) still applies. Receipt metadata
   travels separately from worker output.
+
+### Internal creation evidence
+
+The [native connection](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L227)
+supplies `lpApplicationName` explicitly. It records the PID at `CreateProcessW`
+success and keeps a wait/query-only handle until explicit close, independent of
+last-client disconnect. [LaunchEvidence](../../../src/cascadia/TerminalConnection/ConptyLaunch.h)
+reports `E_PENDING` before startup settles, `S_OK` after reader setup, or the
+startup HRESULT. A nonzero PID with an error means the program may have run.
+A process exit code is a separate observation. This private one-shot connection
+cannot establish owner registration, approval or logical request idempotency.
 
 ### Separate launch from session readiness
 

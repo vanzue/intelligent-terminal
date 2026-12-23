@@ -67,13 +67,20 @@ Use the [recording-connection oracle](10-headless-rendering.md#deterministic-ora
 No new product entry point, UI attachment, CLI or application adapter is needed.
 
 **M1.2 — G2.** Start with the [entry review](12-validation-and-proof.md#m12-entry-review).
-Verify the isolated transport before integrating [ContentManager](../../../src/cascadia/TerminalApp/ContentManager.cpp).
-Reuse `ContentId` internally and the connection `session_id` for lookup.
-Install the consumer and reply path before starting [ConptyConnection](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp).
-Repeat the oracle with a real native fixture. Verify draining beyond a pipe
-buffer, split UTF-8, early queries, immediate exit, stalled writes and cleanup.
-Exercise the [owner policy](08-system-architecture.md) after the last window
-closes, including access to the local list and explicit close without the tray.
+
+- **M1.2a — native execution.** Install the consumer and reply path before
+  starting [ConptyConnection](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp).
+  The [isolated transport tests](12-validation-and-proof.md#m12a-native-conpty)
+  cover stalled writes, cancellation, output drain status, bounded VT observer
+  delivery, creation-time root evidence and literal CRT argument round trips.
+  The launch evidence is not a registry receipt.
+- **M1.2b — independent ownership.** Integrate [ContentManager](../../../src/cascadia/TerminalApp/ContentManager.cpp).
+  Reuse `ContentId` internally and the connection `session_id` for lookup.
+  Follow the [private control boundary](12-validation-and-proof.md#m12b-handoff)
+  and keep reservations through actual resource release.
+- **M1.2c — zero-window recovery.** Exercise the [owner policy](08-system-architecture.md)
+  after the last window closes, including access to the local list and explicit
+  close without the tray.
 
 **M1 exit:** both G1 and G2. Any hidden control or required window measurement
 fails the headless test. M2, not M1, is responsible for showing the first frame.

@@ -2,13 +2,18 @@
 // Licensed under the MIT license.
 
 #include "pch.h"
+#include "../TerminalConnection/ConptyInput.h"
+#include "../TerminalConnection/ConptyLaunch.h"
+#include "../TerminalConnection/ConptyOutput.h"
 #include "../TerminalControl/EventArgs.h"
 #include "../TerminalControl/ControlCore.h"
+#include "../TerminalControl/HeadlessVtQueue.h"
 #include "MockControlSettings.h"
 #include "MockConnection.h"
 #include "../../inc/TestUtils.h"
 #include "../../renderer/base/renderer.hpp"
 #include "../../renderer/inc/RenderEngineBase.hpp"
+#include <filesystem>
 #include <thread>
 #include <winrt/Windows.Data.Json.h>
 
@@ -26,7 +31,7 @@ namespace ControlUnitTests
 
     // Record every write, even while connecting. The connection must not hide
     // early or reordered replies by buffering, echoing or dropping them itself.
-    class RecordingConnection : public winrt::implements<RecordingConnection, TerminalConnection::ITerminalConnection>
+    class RecordingConnection : public winrt::implements<RecordingConnection, TerminalConnection::ITerminalConnection, TerminalConnection::IConptyDrain>
     {
     public:
         explicit RecordingConnection(TerminalConnection::ConnectionState state = TerminalConnection::ConnectionState::Connected) :
@@ -51,6 +56,9 @@ namespace ControlUnitTests
         }
         winrt::guid SessionId() const { return {}; }
         TerminalConnection::ConnectionState State() const { return _state; }
+        TerminalConnection::DrainStatus STDMETHODCALLTYPE TransportEnd() noexcept override { return transportEnd; }
+        HRESULT STDMETHODCALLTYPE CancelAndWait(DWORD) noexcept override { return E_NOTIMPL; }
+        TerminalConnection::DrainStatus transportEnd{ TerminalConnection::DrainStatus::Unverified };
         void WriteInput(const winrt::array_view<const char16_t> data)
         {
             if (auto callback = std::exchange(onWrite, {}))
@@ -154,12 +162,37 @@ namespace ControlUnitTests
         TEST_METHOD(HeadlessAlternateScreenAndScroll);
         TEST_METHOD(HeadlessReplyOrder);
         TEST_METHOD(HeadlessReplyWithStalledObserver);
+        TEST_METHOD(HeadlessObserverIsolation);
+        TEST_METHOD(HeadlessObserverOrderAndReplacement);
+        TEST_METHOD(HeadlessObserverByteLimit);
         TEST_METHOD(HeadlessReplyRetirement);
         TEST_METHOD(HeadlessReplacementDuringReply);
         TEST_METHOD(HeadlessReplyOverflow);
         TEST_METHOD(HeadlessSynchronizedOutputDeadline);
         TEST_METHOD(HeadlessSynchronizedOutputRetirement);
         TEST_METHOD(HeadlessSoftFont);
+        TEST_METHOD(ConptyOutputDrain);
+        TEST_METHOD(ConptyOutputEndReasons);
+        TEST_METHOD(ConptyBlockedWrite);
+        TEST_METHOD(ConptyWriterOrderAndLimits);
+        TEST_METHOD(HeadlessParserDrain);
+        TEST_METHOD(NativeConptyInvalidLaunch);
+        TEST_METHOD(NativeConptyFastExit);
+        TEST_METHOD(NativeConptyStalledObserver);
+        TEST_METHOD(NativeConptyLaunchFailure);
+        TEST_METHOD(NativeConptyRoundTrip);
+        TEST_METHOD(NativeConptyRootExit);
+        TEST_METHOD(NativeConptyCancel);
+        TEST_METHOD(NativeConptyDrainDeadline);
+        enum class NativeCase
+        {
+            RoundTrip,
+            RootExit,
+            Observer,
+            Cancel,
+            Deadline
+        };
+        void _nativeConptyRoundTrip(NativeCase scenario);
         TEST_METHOD(TestAdjustAcrylic);
 
         TEST_METHOD(TestFreeAfterClose);
@@ -714,10 +747,14 @@ namespace ControlUnitTests
         // delay the reply from the same output batch.
         conn->input.clear();
         std::wstring seenByObserver;
+        wil::unique_event observed;
+        observed.create();
         const auto revoker = core.as<Control::ControlCore>().VtSequenceReceived(winrt::auto_revoke, [&](auto&&, auto&&) {
             seenByObserver = conn->input;
+            observed.SetEvent();
         });
         conn->Emit(L"\x1b]2;example\x07\x1b[6n");
+        VERIFY_IS_TRUE(observed.wait(3000));
         VERIFY_ARE_EQUAL(std::wstring{ L"\x1b[5;2R" }, seenByObserver);
     }
 
@@ -735,8 +772,10 @@ namespace ControlUnitTests
         // has reached a blocking observer. Neither thread pumps a dispatcher.
         wil::unique_event entered;
         wil::unique_event published;
+        wil::unique_event finished;
         entered.create();
         published.create();
+        finished.create();
         bool earlyWrite = false;
         std::wstring seenWhileBlocked;
         const auto revoker = core.as<Control::ControlCore>().VtSequenceReceived(winrt::auto_revoke, [&](auto&&, auto&&) {
@@ -746,6 +785,7 @@ namespace ControlUnitTests
             {
                 seenWhileBlocked = conn->input;
             }
+            finished.SetEvent();
         });
         std::jthread publisher{ [&] {
             if (entered.wait(3000))
@@ -756,9 +796,107 @@ namespace ControlUnitTests
         } };
         conn->Emit(L"\x1b]2;example\x07\x1b[4;10H\x1b[6n");
         publisher.join();
+        VERIFY_IS_TRUE(finished.wait(3000));
         VERIFY_IS_FALSE(earlyWrite);
         VERIFY_ARE_EQUAL(std::wstring{ L"\x1b[3;5R\x1b[4;10R" }, seenWhileBlocked);
         VERIFY_ARE_EQUAL(seenWhileBlocked, conn->input);
+    }
+
+    void ControlCoreTests::HeadlessObserverIsolation()
+    {
+        const auto settings = winrt::make_self<MockControlSettings>();
+        const auto conn = winrt::make_self<RecordingConnection>();
+        const auto core = winrt::make_self<Control::implementation::ControlCore>(*settings, *settings, *conn);
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 80, 25 }));
+        wil::shared_event entered;
+        wil::shared_event resume;
+        wil::shared_event finished;
+        entered.create();
+        resume.create(wil::EventOptions::ManualReset);
+        finished.create();
+        const auto revoker = core.as<Control::ControlCore>().VtSequenceReceived(winrt::auto_revoke, [entered, resume, finished](auto&&, auto&&) {
+            entered.SetEvent();
+            resume.wait(3000);
+            finished.SetEvent();
+        });
+        const auto cleanup = wil::scope_exit([&]() noexcept { resume.SetEvent(); });
+        conn->Emit(L"\x1b]2;observer\x07");
+        VERIFY_IS_TRUE(entered.wait(2000));
+        if (!core->_dispatcher.HasThreadAccess())
+        {
+            wil::shared_event responsive;
+            responsive.create();
+            VERIFY_IS_TRUE(core->_dispatcher.TryEnqueue([responsive] { responsive.SetEvent(); }));
+            VERIFY_IS_TRUE(responsive.wait(2000));
+        }
+        // Include the executing callback in the budget. Overflow stops only
+        // the observer stream, never parsing or required protocol replies.
+        for (int i = 1; i < 256; ++i)
+        {
+            conn->Emit(L"\x1b]2;queued\x07");
+        }
+        VERIFY_IS_FALSE(core->HeadlessObserverGap());
+        conn->Emit(L"\x1b]2;overflow\x07\x1b[4;10H\x1b[6n");
+        VERIFY_IS_TRUE(core->HeadlessObserverGap());
+        VERIFY_ARE_EQUAL(std::wstring{ L"\x1b[4;10R" }, conn->input);
+        VERIFY_IS_FALSE(finished.wait(0));
+        resume.SetEvent();
+        VERIFY_IS_TRUE(finished.wait(2000));
+    }
+
+    void ControlCoreTests::HeadlessObserverOrderAndReplacement()
+    {
+        const auto settings = winrt::make_self<MockControlSettings>();
+        const auto first = winrt::make_self<RecordingConnection>();
+        const auto next = winrt::make_self<RecordingConnection>();
+        const auto core = createCore(*settings, *first);
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 80, 25 }));
+        wil::shared_event entered;
+        wil::shared_event resume;
+        wil::shared_event done;
+        entered.create();
+        resume.create(wil::EventOptions::ManualReset);
+        done.create();
+        const auto received = std::make_shared<std::vector<hstring>>();
+        const auto revoker = core.as<Control::ControlCore>().VtSequenceReceived(winrt::auto_revoke, [=](auto&&, const hstring& text) {
+            received->push_back(text);
+            if (received->size() == 1)
+            {
+                entered.SetEvent();
+                resume.wait(3000);
+            }
+            if (std::wstring_view{ text }.ends_with(L"new"))
+            {
+                done.SetEvent();
+            }
+        });
+        const auto cleanup = wil::scope_exit([&]() noexcept { resume.SetEvent(); });
+        first->onWrite = [&] { first->Emit(L"\x1b]2;nested\x07"); };
+        first->Emit(L"\x1b]2;outer\x07\x1b[6n");
+        VERIFY_IS_TRUE(entered.wait(2000));
+        core->Connection(*next);
+        next->Emit(L"\x1b]2;new\x07");
+        resume.SetEvent();
+        VERIFY_IS_TRUE(done.wait(2000));
+        VERIFY_ARE_EQUAL(2u, received->size());
+        VERIFY_IS_TRUE(std::wstring_view{ received->front() }.ends_with(L"outer"));
+        VERIFY_IS_TRUE(std::wstring_view{ received->back() }.ends_with(L"new"));
+    }
+
+    void ControlCoreTests::HeadlessObserverByteLimit()
+    {
+        using Queue = Control::implementation::HeadlessVtQueue;
+        const auto queue = std::make_shared<Queue>();
+        std::shared_ptr<Queue::Batch> batch;
+        // Exercise the payload limit independently of the parser's OSC limits
+        // and the smaller-notification count test above.
+        queue->Append(batch, std::wstring(1024 * 1024 / sizeof(wchar_t), L'x'));
+        VERIFY_IS_FALSE(queue->HasGap());
+        queue->Append(batch, L"x");
+        VERIFY_IS_TRUE(queue->HasGap());
+        std::shared_ptr<Queue::Batch> later;
+        queue->Append(later, L"late");
+        VERIFY_IS_FALSE(static_cast<bool>(later));
     }
 
     void ControlCoreTests::HeadlessReplyRetirement()
@@ -963,6 +1101,594 @@ namespace ControlUnitTests
         VERIFY_IS_TRUE(first.pattern.empty());
         VERIFY_IS_TRUE(first.cell == til::size{});
         core->_renderer->RemoveRenderEngine(&first);
+    }
+
+    void ControlCoreTests::ConptyOutputDrain()
+    {
+        // Force a multibyte split between real pipe reads. Closing before the
+        // next ReadFile fails it synchronously; closing in the last publication
+        // breaks the already pending read. Both must deliver the same prefix.
+        for (const bool closeEarly : { false, true })
+        {
+            auto pipe = Utils::CreateOverlappedPipe(PIPE_ACCESS_DUPLEX, 4096);
+            wil::unique_event completed;
+            completed.create(wil::EventOptions::ManualReset);
+            const auto write = [&](const std::string_view bytes) noexcept {
+                OVERLAPPED overlapped{ .hEvent = completed.get() };
+                DWORD written{};
+                const auto ok = WriteFile(pipe.client.get(), bytes.data(), gsl::narrow_cast<DWORD>(bytes.size()), &written, &overlapped) ||
+                                (GetLastError() == ERROR_IO_PENDING && GetOverlappedResult(pipe.client.get(), &overlapped, &written, TRUE));
+                return ok && written == bytes.size();
+            };
+            VERIFY_IS_TRUE(write("A\xe4"));
+            int reads = 0;
+            bool sent = false;
+            std::wstring result;
+            result.reserve(32);
+            const auto accept = [&](std::string_view) noexcept {
+                if (++reads == 1)
+                {
+                    sent = write("\xb8\xad!");
+                    if (!sent || closeEarly)
+                    {
+                        pipe.client.reset();
+                    }
+                }
+                return sent;
+            };
+            const auto publish = [&](std::wstring_view text) {
+                result.append(text);
+                if (!closeEarly && reads == 2)
+                {
+                    pipe.client.reset();
+                }
+                return true;
+            };
+            wil::unique_event readEvent;
+            readEvent.create(wil::EventOptions::ManualReset);
+            const auto end = TerminalConnection::implementation::ReadConptyOutput(pipe.server.get(), readEvent.get(), accept, publish);
+            VERIFY_IS_TRUE(end == TerminalConnection::DrainStatus::TransportEof);
+            VERIFY_IS_TRUE(sent);
+            VERIFY_ARE_EQUAL(2, reads);
+            VERIFY_ARE_EQUAL(std::wstring{ L"A\u4e2d!" }, result);
+        }
+    }
+
+    void ControlCoreTests::ConptyOutputEndReasons()
+    {
+        using namespace TerminalConnection;
+        wil::unique_event readEvent;
+        readEvent.create(wil::EventOptions::ManualReset);
+        const auto accept = [](std::string_view) noexcept { return true; };
+        const auto publish = [](std::wstring_view) noexcept { return true; };
+        for (const auto expected : { DrainStatus::TruncatedUtf8, DrainStatus::Cancelled, DrainStatus::DeliveryFailed })
+        {
+            auto pipe = Utils::CreateOverlappedPipe(PIPE_ACCESS_DUPLEX, 4096);
+            OVERLAPPED write{};
+            DWORD written{};
+            VERIFY_WIN32_BOOL_SUCCEEDED(WriteFile(pipe.client.get(), "A\xe4", 2, &written, &write));
+            VERIFY_ARE_EQUAL(2u, written);
+            if (expected == DrainStatus::TruncatedUtf8)
+            {
+                pipe.client.reset();
+            }
+            bool sawPrefix = false;
+            const auto onText = [&](const std::wstring_view text) noexcept {
+                sawPrefix = text == L"A";
+                if (expected == DrainStatus::Cancelled)
+                {
+                    CancelIoEx(pipe.server.get(), nullptr);
+                }
+                return expected != DrainStatus::DeliveryFailed;
+            };
+            const auto end = implementation::ReadConptyOutput(pipe.server.get(), readEvent.get(), accept, onText);
+            VERIFY_IS_TRUE(sawPrefix);
+            VERIFY_IS_TRUE(end == expected);
+        }
+        // An invalid read direction is not a clean peer disconnect.
+        auto outbound = Utils::CreateOverlappedPipe(PIPE_ACCESS_OUTBOUND, 4096);
+        VERIFY_IS_TRUE(implementation::ReadConptyOutput(outbound.server.get(), readEvent.get(), accept, publish) == DrainStatus::ReadFailed);
+    }
+
+    void ControlCoreTests::ConptyBlockedWrite()
+    {
+        using namespace TerminalConnection;
+        auto pipe = Utils::CreateOverlappedPipe(PIPE_ACCESS_DUPLEX, 4096);
+        implementation::ConptyInput writer{ pipe.server.get() };
+        VERIFY_SUCCEEDED(writer.Submit(std::wstring(64 * 1024, L'x')));
+        // Reading just one byte proves the oversized write has started. Leave
+        // the rest blocked and submit a reply from the real output loop.
+        wil::unique_event event;
+        event.create(wil::EventOptions::ManualReset);
+        OVERLAPPED overlapped{ .hEvent = event.get() };
+        DWORD count{};
+        char byte{};
+        VERIFY_IS_TRUE(ReadFile(pipe.client.get(), &byte, 1, &count, &overlapped) ||
+                       (GetLastError() == ERROR_IO_PENDING && GetOverlappedResult(pipe.client.get(), &overlapped, &count, TRUE)));
+        VERIFY_ARE_EQUAL('x', byte);
+        VERIFY_WIN32_BOOL_SUCCEEDED(WriteFile(pipe.client.get(), "query", 5, &count, &overlapped));
+        wil::unique_event readEvent;
+        readEvent.create(wil::EventOptions::ManualReset);
+        HRESULT submitted = E_FAIL;
+        const auto publish = [&](std::wstring_view text) noexcept {
+            if (text == L"query")
+            {
+                submitted = writer.Submit(L"reply");
+            }
+            writer.Retire();
+            return true;
+        };
+        const auto end = implementation::ReadConptyOutput(pipe.server.get(), readEvent.get(), [](std::string_view) { return true; }, publish, writer.StopEvent());
+        VERIFY_SUCCEEDED(submitted);
+        VERIFY_IS_TRUE(end == DrainStatus::Cancelled);
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED), writer.Join());
+        VERIFY_FAILED(writer.Submit(L"late"));
+    }
+
+    void ControlCoreTests::ConptyWriterOrderAndLimits()
+    {
+        using TerminalConnection::implementation::ConptyInput;
+        auto pipe = Utils::CreateOverlappedPipe(PIPE_ACCESS_DUPLEX, 4096);
+        ConptyInput writer{ pipe.server.get() };
+        VERIFY_SUCCEEDED(writer.Submit(L"first"));
+        VERIFY_SUCCEEDED(writer.Submit(L"\u4e2d"));
+        VERIFY_SUCCEEDED(writer.Submit(L"last"));
+        std::string actual;
+        while (actual.size() < 12)
+        {
+            char bytes[32];
+            DWORD count{};
+            OVERLAPPED overlapped{};
+            VERIFY_IS_TRUE(ReadFile(pipe.client.get(), bytes, sizeof(bytes), &count, &overlapped) ||
+                           (GetLastError() == ERROR_IO_PENDING && GetOverlappedResult(pipe.client.get(), &overlapped, &count, TRUE)));
+            VERIFY_IS_TRUE(count > 0);
+            actual.append(bytes, count);
+        }
+        VERIFY_IS_TRUE(actual == "first\xe4\xb8\xadlast");
+        VERIFY_SUCCEEDED(writer.Join());
+        VERIFY_FAILED(writer.Submit(L"late"));
+
+        ConptyInput full{ pipe.server.get() };
+        VERIFY_SUCCEEDED(full.Submit(std::wstring(ConptyInput::MaxBytes, L'a')));
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW), full.Submit(L"x"));
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW), full.Join());
+
+        auto stalled = Utils::CreateOverlappedPipe(PIPE_ACCESS_DUPLEX, 4096);
+        ConptyInput timed{ stalled.server.get(), 0 };
+        VERIFY_SUCCEEDED(timed.Submit(std::wstring(64 * 1024, L'x')));
+        VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(timed.StopEvent(), 3000));
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_TIMEOUT), timed.Join());
+    }
+
+    void ControlCoreTests::HeadlessParserDrain()
+    {
+        using TerminalConnection::DrainStatus;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        const auto conn = winrt::make_self<RecordingConnection>();
+        const auto core = createCore(*settings, *conn);
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 80, 25 }));
+        conn->Exit();
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Unverified);
+        for (const auto prefix : { L"A\x1b[3;", L"\x1b]2;title", L"\x1bP1;3;2;8{ @~" })
+        {
+            const auto next = winrt::make_self<RecordingConnection>();
+            core->Connection(*next);
+            core->HardResetWithoutErase();
+            next->transportEnd = DrainStatus::TransportEof;
+            next->Emit(prefix);
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Pending);
+            next->Exit();
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::TruncatedVt);
+        }
+
+        const auto pending = winrt::make_self<RecordingConnection>(TerminalConnection::ConnectionState::NotConnected);
+        core->Connection(*pending);
+        core->HardResetWithoutErase();
+        pending->transportEnd = DrainStatus::TransportEof;
+        pending->Emit(L"\x1b[6n");
+        pending->Exit();
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::WriteFailed);
+
+        const auto clean = winrt::make_self<RecordingConnection>();
+        core->Connection(*clean);
+        clean->transportEnd = DrainStatus::TransportEof;
+        clean->Emit(L"A\x1b[3;");
+        clean->Emit(L"2H");
+        clean->Exit(true); // Application failure does not imply a truncated stream.
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Complete);
+        core->Close();
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Complete);
+    }
+
+    static winrt::Windows::Foundation::Collections::ValueSet nativeLaunch(const std::filesystem::path& directory, const hstring& role)
+    {
+        using winrt::Windows::Foundation::PropertyValue;
+        const auto client = directory / L"HeadlessConptyClient.exe";
+        const hstring arguments[]{ role, L"", L"a b", L"\u4e2d\u6587", L"a\"b", LR"(C:\dir with space\)", LR"(slash\\\"quote)", L"%SystemRoot%", L"one;two", L"\t" };
+        const hstring environment[]{ L"GRID_PROBE=120x40", L"GRID_LITERAL=%SystemRoot%", L"GRID_EMPTY=", L"tmp" };
+        const winrt::Windows::Foundation::Collections::ValueSet launch;
+        launch.Insert(L"applicationOutputOnly", winrt::box_value(true));
+        launch.Insert(L"nativeExecutable", winrt::box_value(hstring{ client.c_str() }));
+        launch.Insert(L"nativeArguments", PropertyValue::CreateStringArray(arguments));
+        launch.Insert(L"nativeEnvironment", PropertyValue::CreateStringArray(environment));
+        launch.Insert(L"startingDirectory", winrt::box_value(hstring{ directory.c_str() }));
+        // Only the grid initialization step should supply the final size.
+        launch.Insert(L"initialRows", winrt::box_value(24u));
+        launch.Insert(L"initialCols", winrt::box_value(80u));
+        return launch;
+    }
+
+    void ControlCoreTests::NativeConptyInvalidLaunch()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+        END_TEST_METHOD_PROPERTIES()
+        using winrt::Windows::Foundation::PropertyValue;
+        const auto directory = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(wil::GetModuleInstanceHandle()) }.parent_path();
+        // Ordinary profile launches keep their existing command-line expansion
+        // and cannot be mistaken for a qualified native request.
+        const TerminalConnection::ConptyConnection legacy;
+        legacy.Initialize(TerminalConnection::ConptyConnection::CreateSettings(L"%SystemRoot%\\example.exe", directory.c_str(), L"", false, L"", nullptr, 24, 80, {}, {}));
+        VERIFY_ARE_EQUAL(hstring{ wil::ExpandEnvironmentStringsW<std::wstring>(L"%SystemRoot%\\example.exe") }, legacy.Commandline());
+        TerminalConnection::LaunchEvidence legacyFacts;
+        VERIFY_ARE_EQUAL(E_NOTIMPL, legacy.as<TerminalConnection::IConptyLaunch>()->GetLaunchEvidence(&legacyFacts));
+        legacy.Close();
+
+        const auto reject = [&](const hstring& key, const winrt::Windows::Foundation::IInspectable& value) {
+            const auto launch = nativeLaunch(directory, L"native fixture");
+            launch.Insert(key, value);
+            const TerminalConnection::ConptyConnection conn;
+            VERIFY_THROWS(conn.Initialize(launch), winrt::hresult_error);
+            VERIFY_IS_FALSE(conn.ProcessStarted());
+        };
+        reject(L"nativeExecutable", PropertyValue::CreateString(L"relative.exe"));
+        reject(L"nativeExecutable", PropertyValue::CreateString(L"C:\\tools\\script.cmd"));
+        reject(L"nativeExecutable", PropertyValue::CreateString(L"C:\\Windows\\System32\\wsl.exe"));
+        reject(L"startingDirectory", PropertyValue::CreateString(L"C:relative"));
+        reject(L"commandline", PropertyValue::CreateString(L"ignored.exe"));
+        reject(L"applicationOutputOnly", winrt::box_value(false));
+        reject(L"sessionId", winrt::box_value(winrt::guid{}));
+        reject(L"initialRows", winrt::box_value(0u));
+        reject(L"nativeArguments", PropertyValue::CreateString(L"not an array"));
+        const hstring embedded[]{ hstring{ L"a\0b", 3 } };
+        reject(L"nativeArguments", PropertyValue::CreateStringArray(embedded));
+        const hstring tooLong[]{ hstring{ std::wstring(32767, L'x') } };
+        reject(L"nativeArguments", PropertyValue::CreateStringArray(tooLong));
+        const hstring duplicate[]{ L"Probe=first", L"PROBE" };
+        reject(L"nativeEnvironment", PropertyValue::CreateStringArray(duplicate));
+        for (const auto* key : { L"Wt_SeSsIoN=x", L"wt_com_clsid", L"WTA_CHANNEL=x", L"=value" })
+        {
+            const hstring invalid[]{ key };
+            reject(L"nativeEnvironment", PropertyValue::CreateStringArray(invalid));
+        }
+
+        // The unquoted input fits, but the escaped form exceeds CreateProcessW's limit.
+        const auto launch = nativeLaunch(directory, L"native fixture");
+        const hstring slashes[]{ hstring{ std::wstring(17000, L'\\') } };
+        launch.Insert(L"nativeArguments", PropertyValue::CreateStringArray(slashes));
+        const TerminalConnection::ConptyConnection connection;
+        connection.Initialize(launch);
+        VERIFY_THROWS_SPECIFIC(connection.Start(), winrt::hresult_error, [](const winrt::hresult_error& e) { return e.code() == E_INVALIDARG; });
+        VERIFY_IS_FALSE(connection.ProcessStarted());
+        connection.Close();
+    }
+
+    void ControlCoreTests::NativeConptyFastExit()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:0:30")
+        END_TEST_METHOD_PROPERTIES()
+        using namespace TerminalConnection;
+        const auto directory = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(wil::GetModuleInstanceHandle()) }.parent_path();
+        const ConptyConnection connection;
+        connection.Initialize(nativeLaunch(directory, L"fast exit"));
+        const auto evidence = connection.as<IConptyLaunch>();
+        LaunchEvidence facts;
+        VERIFY_SUCCEEDED(evidence->GetLaunchEvidence(&facts));
+        VERIFY_ARE_EQUAL(E_PENDING, facts.result);
+        VERIFY_ARE_EQUAL(0u, facts.rootPid);
+        const auto settings = winrt::make_self<MockControlSettings>();
+        const auto core = winrt::make_self<Control::implementation::ControlCore>(*settings, *settings, connection);
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+        wil::shared_event disconnected;
+        disconnected.create();
+        const auto state = connection.StateChanged(winrt::auto_revoke, [disconnected](const auto& sender, auto&&) {
+            if (sender.State() >= ConnectionState::Closed)
+            {
+                disconnected.SetEvent();
+            }
+        });
+        connection.Start();
+        VERIFY_IS_TRUE(disconnected.wait(8000));
+        VERIFY_IS_TRUE(connection.State() == ConnectionState::Failed);
+        VERIFY_ARE_EQUAL(0ull, connection.RootProcessHandle());
+        VERIFY_SUCCEEDED(evidence->GetLaunchEvidence(&facts));
+        VERIFY_ARE_EQUAL(S_OK, facts.result);
+        VERIFY_IS_TRUE(facts.sessionId == connection.SessionId());
+        VERIFY_IS_TRUE(facts.rootPid != 0);
+        wil::unique_handle root;
+        VERIFY_SUCCEEDED(evidence->DuplicateRootProcess(root.addressof()));
+        VERIFY_ARE_EQUAL(facts.rootPid, GetProcessId(root.get()));
+        VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 5000));
+        DWORD exitCode{};
+        VERIFY_WIN32_BOOL_SUCCEEDED(GetExitCodeProcess(root.get(), &exitCode));
+        VERIFY_ARE_EQUAL(37u, exitCode);
+        VERIFY_THROWS(connection.Start(), winrt::hresult_error);
+        core->Close();
+        wil::unique_handle late;
+        VERIFY_FAILED(evidence->DuplicateRootProcess(late.addressof()));
+        VERIFY_SUCCEEDED(evidence->GetLaunchEvidence(&facts));
+        VERIFY_ARE_EQUAL(GetProcessId(root.get()), facts.rootPid);
+    }
+
+    void ControlCoreTests::NativeConptyStalledObserver()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:0:30")
+        END_TEST_METHOD_PROPERTIES()
+        _nativeConptyRoundTrip(NativeCase::Observer);
+    }
+
+    void ControlCoreTests::NativeConptyLaunchFailure()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+        END_TEST_METHOD_PROPERTIES()
+
+        // Inject a pre-launch failure through the existing startupError path.
+        // The owner needs the actual HRESULT, not a localized line in the grid.
+        const TerminalConnection::ConptyConnection connection;
+        const winrt::Windows::Foundation::Collections::ValueSet launch;
+        launch.Insert(L"applicationOutputOnly", winrt::box_value(true));
+        launch.Insert(L"startupError", winrt::box_value(static_cast<int32_t>(E_ACCESSDENIED)));
+        connection.Initialize(launch);
+        bool sawOutput = false;
+        const auto output = connection.TerminalOutput(winrt::auto_revoke, [&](auto&&) { sawOutput = true; });
+        VERIFY_THROWS_SPECIFIC(connection.Start(), winrt::hresult_error, [](const winrt::hresult_error& e) { return e.code() == E_ACCESSDENIED; });
+        VERIFY_IS_TRUE(connection.State() == TerminalConnection::ConnectionState::Failed);
+        VERIFY_IS_TRUE(connection.as<TerminalConnection::IConptyDrain>()->TransportEnd() == TerminalConnection::DrainStatus::LaunchFailed);
+        VERIFY_IS_FALSE(connection.ProcessStarted());
+        TerminalConnection::LaunchEvidence facts;
+        VERIFY_SUCCEEDED(connection.as<TerminalConnection::IConptyLaunch>()->GetLaunchEvidence(&facts));
+        VERIFY_ARE_EQUAL(E_ACCESSDENIED, facts.result);
+        VERIFY_ARE_EQUAL(0u, facts.rootPid);
+        VERIFY_IS_FALSE(sawOutput);
+        connection.Close();
+    }
+
+    void ControlCoreTests::NativeConptyRoundTrip()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            // Only Run-HeadlessConpty.ps1 stages the side-by-side host and client.
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:0:30")
+        END_TEST_METHOD_PROPERTIES()
+
+        _nativeConptyRoundTrip(NativeCase::RoundTrip);
+    }
+
+    void ControlCoreTests::NativeConptyRootExit()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:0:30")
+        END_TEST_METHOD_PROPERTIES()
+        _nativeConptyRoundTrip(NativeCase::RootExit);
+    }
+
+    void ControlCoreTests::NativeConptyCancel()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:0:30")
+        END_TEST_METHOD_PROPERTIES()
+        _nativeConptyRoundTrip(NativeCase::Cancel);
+    }
+
+    void ControlCoreTests::NativeConptyDrainDeadline()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:0:45")
+        END_TEST_METHOD_PROPERTIES()
+        _nativeConptyRoundTrip(NativeCase::Deadline);
+    }
+
+    void ControlCoreTests::_nativeConptyRoundTrip(const NativeCase scenario)
+    {
+        using namespace TerminalConnection;
+        const auto rootExitsFirst = scenario == NativeCase::RootExit;
+        const auto directory = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(wil::GetModuleInstanceHandle()) }.parent_path();
+        const auto client = directory / L"HeadlessConptyClient.exe";
+        VERIFY_IS_TRUE(std::filesystem::is_regular_file(client));
+        VERIFY_IS_TRUE(std::filesystem::is_regular_file(directory / L"OpenConsole.exe"));
+        const ConptyConnection connection;
+        const auto module = GetModuleHandleW(L"Microsoft.Terminal.TerminalConnection.dll");
+        VERIFY_IS_NOT_NULL(module);
+        VERIFY_IS_TRUE(std::filesystem::equivalent(directory / L"Microsoft.Terminal.TerminalConnection.dll", wil::GetModuleFileNameW<std::wstring>(module)));
+
+        const auto launch = nativeLaunch(directory, rootExitsFirst ? L"root fixture" : L"native fixture");
+        connection.Initialize(launch);
+        launch.Clear(); // No mutable request or environment references after initialization.
+        VERIFY_IS_TRUE(std::wstring_view{ connection.Commandline() } == client.native());
+        const auto session = connection.SessionId();
+        const auto prefix = L"Local\\WT.Grid." + Utils::GuidToPlainString(session);
+        wil::unique_event acknowledged;
+        wil::unique_event resume;
+        wil::unique_event disconnected;
+        bool exists{};
+        acknowledged.create(wil::EventOptions::None, (prefix + L".ack").c_str(), nullptr, &exists);
+        VERIFY_IS_FALSE(exists);
+        resume.create(wil::EventOptions::None, (prefix + L".resume").c_str(), nullptr, &exists);
+        VERIFY_IS_FALSE(exists);
+        disconnected.create();
+
+        const auto settings = winrt::make_self<MockControlSettings>();
+        const auto core = winrt::make_self<Control::implementation::ControlCore>(*settings, *settings, connection);
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+        std::wstring stream;
+        wil::unique_event entered;
+        wil::unique_event release;
+        entered.create();
+        release.create(wil::EventOptions::ManualReset);
+        wil::shared_event observerEntered;
+        wil::shared_event observerRelease;
+        wil::shared_event observerDone;
+        observerEntered.create();
+        observerRelease.create(wil::EventOptions::ManualReset);
+        observerDone.create();
+        const auto observer = core.as<Control::ControlCore>().VtSequenceReceived(winrt::auto_revoke, [=](auto&&, const hstring& text) {
+            if (scenario == NativeCase::Observer && std::wstring_view{ text }.ends_with(L"fixture"))
+            {
+                observerEntered.SetEvent();
+                observerRelease.wait(12000);
+                observerDone.SetEvent();
+            }
+        });
+        bool blocked = false;
+        bool released = false;
+        const auto output = connection.TerminalOutput(winrt::auto_revoke, [&](const winrt::array_view<const char16_t> data) {
+            stream.append(winrt_array_to_wstring_view(data));
+            if (scenario == NativeCase::Deadline && !blocked && stream.find(L"END-42") != std::wstring::npos)
+            {
+                blocked = true;
+                entered.SetEvent();
+                released = release.wait(10000);
+            }
+        });
+        const auto state = connection.StateChanged(winrt::auto_revoke, [&](const auto& sender, auto&&) {
+            if (sender.State() >= ConnectionState::Closed)
+            {
+                disconnected.SetEvent();
+            }
+        });
+        // Join the output thread before releasing any callback captures, even
+        // if a verification throws while the client is waiting for permission.
+        auto cleanup = wil::scope_exit([&]() noexcept {
+            observerRelease.SetEvent();
+            release.SetEvent();
+            resume.SetEvent();
+            core->Close();
+        });
+        VERIFY_IS_FALSE(connection.ProcessStarted());
+        connection.Start();
+        VERIFY_IS_TRUE(connection.ProcessStarted());
+        const HANDLE signals[]{ acknowledged.get(), disconnected.get() };
+        VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForMultipleObjects(ARRAYSIZE(signals), signals, FALSE, 8000));
+        VERIFY_IS_TRUE(connection.State() == ConnectionState::Connected);
+        VERIFY_IS_TRUE(core->Connection().SessionId() == session);
+        VERIFY_IS_FALSE(static_cast<bool>(core->_renderEngine));
+        VERIFY_ARE_EQUAL(0ull, core->SwapChainHandle());
+        {
+            const auto lock = core->_terminal->LockForReading();
+            const auto [buffer, viewport, primary] = core->_terminal->GetBufferAndViewport();
+            VERIFY_IS_TRUE(primary);
+            VERIFY_IS_TRUE((viewport.size() == til::size{ 120, 40 }));
+            VERIFY_IS_TRUE(buffer.GetRowByOffset(viewport.top + 2).GetText(4, 9) == L"ABxyE");
+            VERIFY_IS_TRUE((buffer.GetCursor().GetPosition() - viewport.origin() == til::point{ 8, 2 }));
+        }
+
+        if (scenario == NativeCase::Observer)
+        {
+            VERIFY_IS_TRUE(observerEntered.wait(3000));
+        }
+        const auto evidence = connection.as<IConptyLaunch>();
+        LaunchEvidence facts;
+        VERIFY_SUCCEEDED(evidence->GetLaunchEvidence(&facts));
+        VERIFY_ARE_EQUAL(S_OK, facts.result);
+        VERIFY_IS_TRUE(facts.sessionId == session);
+        VERIFY_ARE_EQUAL(120u, facts.columns);
+        VERIFY_ARE_EQUAL(40u, facts.rows);
+        wil::unique_handle root;
+        VERIFY_SUCCEEDED(evidence->DuplicateRootProcess(root.addressof()));
+        VERIFY_ARE_EQUAL(GetProcessId(root.get()), facts.rootPid);
+        VERIFY_ARE_EQUAL(DWORD{ WAIT_TIMEOUT }, WaitForSingleObject(root.get(), 0));
+        if (scenario == NativeCase::Cancel)
+        {
+            // The client is parked and the next pipe read can never complete
+            // from new client output. Shutdown must interrupt the read itself.
+            const auto drain = connection.as<IConptyDrain>();
+            VERIFY_ARE_EQUAL(E_INVALIDARG, drain->CancelAndWait(INFINITE));
+            VERIFY_SUCCEEDED(drain->CancelAndWait(5000));
+            VERIFY_IS_TRUE(drain->TransportEnd() == DrainStatus::Cancelled);
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Cancelled);
+            VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 8000));
+            return;
+        }
+        resume.SetEvent();
+        VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 10000));
+        DWORD exitCode{};
+        VERIFY_WIN32_BOOL_SUCCEEDED(GetExitCodeProcess(root.get(), &exitCode));
+        VERIFY_ARE_EQUAL(0u, exitCode);
+        if (rootExitsFirst)
+        {
+            // The second client cannot issue its query until after we have
+            // observed root exit and verified that the original stream is live.
+            VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForMultipleObjects(ARRAYSIZE(signals), signals, FALSE, 8000));
+            VERIFY_IS_TRUE(connection.State() == ConnectionState::Connected);
+            VERIFY_IS_TRUE(core->Connection().SessionId() == session);
+            resume.SetEvent();
+        }
+        if (scenario == NativeCase::Deadline)
+        {
+            VERIFY_IS_TRUE(entered.wait(8000));
+            const auto drain = connection.as<IConptyDrain>();
+            VERIFY_IS_TRUE(drain->TransportEnd() == DrainStatus::Pending);
+            // Zero budget deterministically exercises the deadline with a real
+            // callback in flight. No sleep or thread scheduling assumption.
+            VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_TIMEOUT), drain->CancelAndWait(0));
+            VERIFY_IS_TRUE(drain->TransportEnd() == DrainStatus::DeadlineExpired);
+            VERIFY_IS_FALSE(disconnected.wait(0));
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Pending);
+            VERIFY_THROWS(connection.WriteInput(winrt_wstring_to_array_view(L"late")), winrt::hresult_error);
+            release.SetEvent();
+            VERIFY_SUCCEEDED(drain->CancelAndWait(5000));
+            VERIFY_IS_TRUE(released);
+            VERIFY_IS_TRUE(disconnected.wait(0));
+            VERIFY_IS_TRUE(drain->TransportEnd() == DrainStatus::DeadlineExpired);
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::DeadlineExpired);
+            return;
+        }
+        VERIFY_IS_TRUE(disconnected.wait(10000));
+        VERIFY_IS_TRUE(connection.State() == ConnectionState::Closed);
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Complete);
+        if (scenario == NativeCase::Observer)
+        {
+            VERIFY_IS_FALSE(observerDone.wait(0));
+            observerRelease.SetEvent();
+            VERIFY_IS_TRUE(observerDone.wait(3000));
+        }
+        core->Close();
+        cleanup.release();
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Complete);
+        VERIFY_IS_TRUE(stream.find(L"\x1b[3;7Hxy\x1b[6n") != std::wstring::npos);
+        // Check all 256 KiB in order, not just a count that could hide a lost
+        // block followed by a duplicate. Each 4 KiB block has a distinct tag.
+        std::wstring expectedTail{ L"\x1b[4;10H\x1b[6n" };
+        for (int i = 0; i < 64; ++i)
+        {
+            expectedTail.push_back(static_cast<wchar_t>(L'!' + i));
+            expectedTail.append(4095, L'~');
+        }
+        // VtIo::Shutdown resets focus reporting and Win32 input after the
+        // client's last byte. Both resets must drain, without a restart banner.
+        expectedTail.append(L"\x1b[2J\x1b[H\u4e2dEND-42\x1b[?1004l\x1b[?9001l");
+        VERIFY_IS_TRUE(stream.ends_with(expectedTail));
+        VERIFY_ARE_EQUAL(stream.find(L"END-42"), stream.rfind(L"END-42"));
+        const auto lock = core->_terminal->LockForReading();
+        const auto [buffer, viewport, primary] = core->_terminal->GetBufferAndViewport();
+        VERIFY_IS_TRUE(primary);
+        VERIFY_IS_TRUE(buffer.GetRowByOffset(viewport.top).GetText(0, 8) == L"\u4e2dEND-42");
     }
 
     void ControlCoreTests::TestAdjustAcrylic()

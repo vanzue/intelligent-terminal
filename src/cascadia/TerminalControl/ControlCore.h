@@ -22,6 +22,7 @@
 #include "../../audio/midi/MidiAudio.hpp"
 #include "../../buffer/out/search.h"
 #include "../../cascadia/TerminalCore/Terminal.hpp"
+#include "../TerminalConnection/ConptyDrain.h"
 #include "../../renderer/inc/FontInfoDesired.hpp"
 
 namespace Microsoft::Console::Render::Atlas
@@ -109,6 +110,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                         const float compositionScale);
         // Internal only. As with Initialize, the owner starts the connection.
         bool InitializeHeadless(til::size cells, ::Microsoft::Console::Render::RenderSettings::Clock now = std::chrono::steady_clock::now);
+        TerminalConnection::DrainStatus HeadlessDrainStatus() const noexcept { return _drainStatus.load(); }
+        bool HeadlessObserverGap() const;
         void EnablePainting();
 
         void Detach();
@@ -431,8 +434,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
         // The terminal write lock orders parsed replies and writer readiness.
         // Only the current drainer can take a batch outside the lock for I/O.
+        std::shared_ptr<class HeadlessVtQueue> _headlessVt;
         std::wstring _pendingResponses;
         TerminalConnection::ConnectionState _responseState{ TerminalConnection::ConnectionState::NotConnected };
+        std::atomic<TerminalConnection::DrainStatus> _drainStatus{ TerminalConnection::DrainStatus::Pending };
         bool _writingResponses{ false };
 
         // Font stuff.

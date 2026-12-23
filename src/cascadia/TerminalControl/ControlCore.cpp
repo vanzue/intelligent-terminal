@@ -3,6 +3,7 @@
 
 #include "pch.h"
 #include "ControlCore.h"
+#include "HeadlessVtQueue.h"
 
 // MidiAudio
 #include <mmeapi.h>
@@ -444,6 +445,15 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         {
             const auto lock = _terminal->LockForWriting();
             ++_connectionGeneration;
+            if (_headlessVt)
+            {
+                _headlessVt->Disconnect();
+                _headlessVt.reset();
+            }
+            if (_drainStatus.load() == TerminalConnection::DrainStatus::Pending)
+            {
+                _drainStatus.store(TerminalConnection::DrainStatus::Cancelled);
+            }
             _responseState = TerminalConnection::ConnectionState::Closed;
             _pendingResponses.clear();
             _writingResponses = false;
@@ -517,6 +527,11 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
         {
             const auto lock = _terminal->LockForWriting();
+            if (newConnection && _initializedTerminal.load() && !_renderEngine)
+            {
+                _headlessVt = std::make_shared<HeadlessVtQueue>();
+            }
+            _drainStatus.store(newConnection ? TerminalConnection::DrainStatus::Pending : TerminalConnection::DrainStatus::Unverified);
             _responseState = newConnection ? TerminalConnection::ConnectionState::NotConnected : TerminalConnection::ConnectionState::Closed;
             _lastProgramStatusSnapshotRevision = 0;
             _programStatusRepresentativeId.reset();
@@ -542,6 +557,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                         return;
                     }
                     // State notifications can arrive late. Never reopen a retired writer.
+                    const auto repliesPending = _writingResponses || !_pendingResponses.empty() || _responseState == State::Failed;
                     _responseState = std::max(_responseState, state);
                     if (_responseState >= State::Closing)
                     {
@@ -551,6 +567,23 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                     {
                         _renderer->EndOutputStream();
                         _terminal->ProgramStatusProcessExited();
+                        using Status = TerminalConnection::DrainStatus;
+                        if (!_renderEngine && _initializedTerminal.load() && _drainStatus.load() == Status::Pending)
+                        {
+                            // A closed connection (even a zero exit code) is not
+                            // evidence that all bytes reached this parser.
+                            const auto drain = sender.template try_as<TerminalConnection::IConptyDrain>();
+                            auto end = drain ? drain->TransportEnd() : Status::Unverified;
+                            if (end == Status::TransportEof)
+                            {
+                                end = _terminal->GetStateMachine().IsInGroundState() ? Status::Complete : Status::TruncatedVt;
+                                if (repliesPending)
+                                {
+                                    end = Status::WriteFailed;
+                                }
+                            }
+                            _drainStatus.store(end);
+                        }
                     }
                 }
                 if (state == State::Connected)
@@ -732,10 +765,18 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             return false;
         }
 
+        auto observers = std::make_shared<HeadlessVtQueue>();
         _initializeGridUnderLock(cells, history);
+        _headlessVt = std::move(observers);
         _renderer->EnableRetainedState(now);
         _initializedTerminal.store(true, std::memory_order_relaxed);
         return true;
+    }
+
+    bool ControlCore::HeadlessObserverGap() const
+    {
+        const auto lock = _terminal->LockForReading();
+        return _headlessVt && _headlessVt->HasGap();
     }
 
     bool ControlCore::Initialize(const float actualWidth,
@@ -2770,6 +2811,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         {
             // Collect VT sequences while the lock is held, raise events after releasing.
             std::vector<winrt::hstring> vtSequences;
+            std::shared_ptr<HeadlessVtQueue> observers;
+            std::shared_ptr<HeadlessVtQueue::Batch> batch;
             bool hasResponses = false;
             {
                 const auto lock = _terminal->LockForWriting();
@@ -2777,8 +2820,16 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                 {
                     return;
                 }
-                _terminal->SetVtSequenceCallback([&vtSequences](std::wstring_view seq) {
-                    vtSequences.emplace_back(seq);
+                observers = _headlessVt;
+                _terminal->SetVtSequenceCallback([&](std::wstring_view seq) {
+                    if (!observers)
+                    {
+                        vtSequences.emplace_back(seq);
+                    }
+                    else if (VtSequenceReceived)
+                    {
+                        observers->Append(batch, seq);
+                    }
                 });
                 const auto restoreCallback = wil::scope_exit([this]() noexcept {
                     // Never leave a callback referring to this stack frame.
@@ -2803,22 +2854,35 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             {
                 _flushResponses(source, generation);
             }
-            for (const auto& seq : vtSequences)
-            {
-                // WriteInput or a prior observer may have replaced this connection.
-                if (_connectionGeneration.load() != generation)
+            const auto deliver = [generation](ControlCore& core, const auto& origin, const hstring& seq) {
+                if (core._connectionGeneration.load() != generation || core._closing.load())
                 {
-                    return;
+                    return false;
                 }
                 if (std::wstring_view{ seq }.starts_with(L"osc:7577;"))
                 {
-                    // Only resume reports need their originating connection
-                    // fenced across replacement of a retained core's backend.
-                    VtSequenceReceived.raise(source, seq);
+                    // Resume reports must retain the originating connection.
+                    core.VtSequenceReceived.raise(origin, seq);
                 }
                 else
                 {
-                    VtSequenceReceived.raise(*this, seq);
+                    core.VtSequenceReceived.raise(core, seq);
+                }
+                return true;
+            };
+            if (batch)
+            {
+                observers->Submit(batch, [weak = get_weak(), origin = winrt::make_weak(source), deliver](const hstring& seq) {
+                    const auto self = weak.get();
+                    const auto sender = origin.get();
+                    return self && sender && deliver(*self, sender, seq);
+                });
+            }
+            for (const auto& seq : vtSequences)
+            {
+                if (!deliver(*this, source, seq))
+                {
+                    return;
                 }
             }
 
@@ -2831,8 +2895,16 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         }
         catch (...)
         {
-            // We're expecting to receive an exception here if the terminal
-            // is closed while we're blocked playing a MIDI note.
+            // A parser failure cannot be repaired by a later clean pipe EOF.
+            const auto lock = _terminal->LockForWriting();
+            if (generation == _connectionGeneration.load() && !_renderEngine)
+            {
+                if (_headlessVt)
+                {
+                    _headlessVt->Disconnect(); // An uncommitted batch cannot be overtaken.
+                }
+                _drainStatus.store(TerminalConnection::DrainStatus::DeliveryFailed);
+            }
         }
     }
 

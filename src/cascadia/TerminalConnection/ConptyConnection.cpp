@@ -3,6 +3,7 @@
 
 #include "pch.h"
 #include "ConptyConnection.h"
+#include "ConptyOutput.h"
 
 #include <conpty-static.h>
 #include <winmeta.h>
@@ -32,7 +33,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 {
     // Function Description:
     // - launches the client application attached to the new pseudoconsole
-    void ConptyConnection::_LaunchAttachedClient()
+    void ConptyConnection::_LaunchAttachedClient(std::wstring cmdline)
     {
         STARTUPINFOEX siEx{ 0 };
         siEx.StartupInfo.cb = sizeof(STARTUPINFOEX);
@@ -45,6 +46,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 #pragma warning(suppress : 26490) // We have to use reinterpret_cast because we allocated a byte array as a proxy for the adjustable size list.
         siEx.lpAttributeList = reinterpret_cast<PPROC_THREAD_ATTRIBUTE_LIST>(attrList.get());
         THROW_IF_WIN32_BOOL_FALSE(InitializeProcThreadAttributeList(siEx.lpAttributeList, 1, 0, &size));
+        const auto cleanupAttributes = wil::scope_exit([&]() noexcept { DeleteProcThreadAttributeList(siEx.lpAttributeList); });
 
         THROW_IF_WIN32_BOOL_FALSE(UpdateProcThreadAttribute(
             siEx.lpAttributeList,
@@ -55,21 +57,15 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
             nullptr,
             nullptr));
 
-        std::wstring cmdline{ _commandline }; // mutable copy -- required for CreateProcessW
-        auto environment = _initialEnv;
+        auto environment = _nativeLaunch ? std::move(_nativeLaunch->environment) : _initialEnv;
+        environment.as_map().insert_or_assign(L"WT_SESSION", Utils::GuidToPlainString(_sessionId));
+        environment.as_map().insert_or_assign(L"INTELLIGENT_TERMINAL", L"1");
 
+        if (!_nativeLaunch)
         {
-            // Ensure every connection has the unique identifier in the environment.
-            // Convert connection Guid to string and ignore the enclosing '{}'.
-            environment.as_map().insert_or_assign(L"WT_SESSION", Utils::GuidToPlainString(_sessionId));
 
             // The profile Guid does include the enclosing '{}'
             environment.as_map().insert_or_assign(L"WT_PROFILE_ID", Utils::GuidToString(_profileGuid));
-
-            // Shell integration is installed in user-wide profile files, so it
-            // needs an explicit host marker to avoid emitting our OSC sequences
-            // in other terminals that launch the same shell.
-            environment.as_map().insert_or_assign(L"INTELLIGENT_TERMINAL", L"1");
 
             // Directory hook integrations may write diagnostics into.
             //
@@ -205,7 +201,10 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         // abort the launch rather than silently selecting another server.
         const auto hostClsid = wil::TryGetEnvironmentVariableW<std::wstring>(L"WT_COM_CLSID");
         ::Microsoft::Terminal::Protocol::ApplyHostClsid(environment, hostClsid);
-        ::Microsoft::Terminal::ShellIntegration::ApplyCmdCwdReporting(environment, cmdline);
+        if (!_nativeLaunch)
+        {
+            ::Microsoft::Terminal::ShellIntegration::ApplyCmdCwdReporting(environment, cmdline);
+        }
 
         auto newEnvVars = environment.to_string();
         const auto lpEnvironment = newEnvVars.empty() ? nullptr : newEnvVars.data();
@@ -219,27 +218,41 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
             siEx.StartupInfo.lpTitle = mutableTitle.data();
         }
 
-        auto [newCommandLine, newStartingDirectory] = Utils::MangleStartingDirectoryForWSL(cmdline, _startingDirectory);
-        const auto startingDirectory = newStartingDirectory.size() > 0 ? newStartingDirectory.c_str() : nullptr;
+        std::wstring directory{ _startingDirectory };
+        if (!_nativeLaunch)
+        {
+            std::tie(cmdline, directory) = Utils::MangleStartingDirectoryForWSL(cmdline, directory);
+        }
 
         THROW_IF_WIN32_BOOL_FALSE(CreateProcessW(
-            nullptr,
-            newCommandLine.data(),
+            _nativeLaunch ? _nativeLaunch->executable.c_str() : nullptr,
+            cmdline.data(),
             nullptr, // lpProcessAttributes
             nullptr, // lpThreadAttributes
             false, // bInheritHandles
             EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT, // dwCreationFlags
             lpEnvironment, // lpEnvironment
-            startingDirectory,
+            directory.empty() ? nullptr : directory.c_str(),
             &siEx.StartupInfo, // lpStartupInfo
             &_piClient // lpProcessInformation
             ));
-        _processStarted.store(true, std::memory_order_release);
-
-        DeleteProcThreadAttributeList(siEx.lpAttributeList);
-
-        const std::filesystem::path processName = wil::GetModuleFileNameExW<std::wstring>(_piClient.hProcess, nullptr);
-        _clientName = processName.filename().wstring();
+        if (_nativeLaunch)
+        {
+            // Capture irreversible creation before any further fallible work.
+            // A fast exit must not turn a successful launch into a lookup error.
+            const auto guard = _evidenceLock.lock_exclusive();
+            _evidence.rootPid = _piClient.dwProcessId;
+            _processStarted.store(true, std::memory_order_release);
+            constexpr DWORD rights = SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
+            THROW_IF_WIN32_BOOL_FALSE(DuplicateHandle(GetCurrentProcess(), _piClient.hProcess, GetCurrentProcess(), _rootEvidence.addressof(), rights, FALSE, 0));
+            _nativeLaunch.reset();
+        }
+        else
+        {
+            _processStarted.store(true, std::memory_order_release);
+            const std::filesystem::path processName = wil::GetModuleFileNameExW<std::wstring>(_piClient.hProcess, nullptr);
+            _clientName = processName.filename().wstring();
+        }
 
 #pragma warning(suppress : 26477 26485 26494 26482 26446) // We don't control TraceLoggingWrite
         TraceLoggingWrite(
@@ -304,6 +317,37 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 
     void ConptyConnection::Initialize(const Windows::Foundation::Collections::ValueSet& settings)
     {
+        THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _applicationOutputOnly);
+        if (settings && (settings.HasKey(L"applicationOutputOnly") || settings.HasKey(L"nativeExecutable") ||
+                         settings.HasKey(L"nativeArguments") || settings.HasKey(L"nativeEnvironment")))
+        {
+            THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _sessionId != guid{} || State() != ConnectionState::NotConnected);
+            // Fail closed even if the caller tries Start after failed validation.
+            _applicationOutputOnly = true;
+            _startupError = E_INVALIDARG;
+            THROW_HR_IF(E_INVALIDARG, !unbox_prop_or<bool>(settings, L"applicationOutputOnly", false));
+            const auto startupError = unbox_prop_or<int32_t>(settings, L"startupError", S_OK);
+            if (settings.HasKey(L"startupError"))
+            {
+                // A preflight error has no launch recipe and cannot create a process.
+                THROW_HR_IF(E_INVALIDARG, SUCCEEDED(startupError) || settings.Size() != 2);
+            }
+            else
+            {
+                auto launch = std::make_unique<NativeLaunch>(settings);
+                _rows = gsl::narrow<til::CoordType>(launch->rows);
+                _cols = gsl::narrow<til::CoordType>(launch->columns);
+                _startingDirectory = launch->directory;
+                _commandline = launch->executable; // Do not expose the argument list as a display label.
+                _clientName = std::filesystem::path{ launch->executable.c_str() }.filename().wstring();
+                _nativeLaunch = std::move(launch);
+            }
+            _initialVisibility = false;
+            _sessionId = Utils::CreateGuid();
+            _evidence.sessionId = _sessionId;
+            _startupError = startupError;
+            return;
+        }
         if (settings)
         {
             // For the record, the following won't crash:
@@ -469,21 +513,42 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
     }
 
     void ConptyConnection::Start()
+    {
+        if (_applicationOutputOnly)
+        {
+            THROW_HR_IF(E_ILLEGAL_METHOD_CALL, State() != ConnectionState::NotConnected || _nativeStartClaimed.exchange(true));
+            const auto guard = _evidenceLock.lock_exclusive();
+            _evidence.columns = _cols;
+            _evidence.rows = _rows;
+        }
+        _startConnection();
+    }
+
+    void ConptyConnection::_startConnection()
     try
     {
         _transitionToState(ConnectionState::Connecting);
 
         THROW_IF_FAILED(_startupError);
 
+        // A read-event allocation failure is a startup error, not EOF from a
+        // process we already launched. Keep it alive until the reader joins.
+        _readOverlappedEvent.create(wil::EventOptions::ManualReset);
         const til::size dimensions{ gsl::narrow<til::CoordType>(_cols), gsl::narrow<til::CoordType>(_rows) };
 
         // If we do not have pipes already, then this is a fresh connection... not an inbound one that is a received
         // handoff from an already-started PTY process.
         if (!_pipe)
         {
+            // Check the final escaped length before even starting OpenConsole.
+            auto cmdline = _nativeLaunch ? _nativeLaunch->EncodeCommandLine() : std::wstring{ _commandline };
             auto pipe = Utils::CreateOverlappedPipe(PIPE_ACCESS_DUPLEX, 128 * 1024);
             THROW_IF_FAILED(ConptyCreatePseudoConsole(til::unwrap_coord_size(dimensions), pipe.client.get(), pipe.client.get(), _flags, &_hPC));
             _pipe = std::move(pipe.server);
+            if (_applicationOutputOnly)
+            {
+                _inputWriter = std::make_unique<ConptyInput>(_pipe.get());
+            }
 
             if (_initialParentHwnd != 0)
             {
@@ -496,7 +561,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
                 THROW_IF_FAILED(ConptyShowHidePseudoConsole(_hPC.get(), _initialVisibility));
             }
 
-            _LaunchAttachedClient();
+            _LaunchAttachedClient(std::move(cmdline));
         }
         // But if it was an inbound handoff... attempt to synchronize the size of it with what our connection
         // window is expecting it to be on the first layout.
@@ -547,12 +612,31 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 
         LOG_IF_FAILED(SetThreadDescription(_hOutputThread.get(), L"ConptyConnection Output Thread"));
 
+        if (_applicationOutputOnly)
+        {
+            const auto guard = _evidenceLock.lock_exclusive();
+            _evidence.result = S_OK;
+        }
         _transitionToState(ConnectionState::Connected);
     }
     catch (...)
     {
         // EXIT POINT
         const auto hr = wil::ResultFromCaughtException();
+        if (_applicationOutputOnly)
+        {
+            // A retained grid is not a diagnostic surface. Preserve the original
+            // launch error and ProcessStarted evidence for its owner instead.
+            {
+                const auto guard = _evidenceLock.lock_exclusive();
+                _evidence.result = hr;
+            }
+            _nativeLaunch.reset();
+            _transportEnd.store(DrainStatus::LaunchFailed);
+            _transitionToState(ConnectionState::Failed);
+            _hPC.reset();
+            winrt::throw_hresult(hr);
+        }
 
         // GH#11556 - make sure to format the error code to this string as an UNSIGNED int
         auto failureText = RS_fmt(L"ProcessFailedToLaunch", _formatStatus(hr), _commandline);
@@ -624,14 +708,28 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         // Signal the closing or failure of the process.
         // exitCode might be STILL_ACTIVE if a client has called FreeConsole() and
         // thus caused the tab to close, even though the CLI app is still running.
-        _transitionToState(exitCode == 0 || exitCode == STILL_ACTIVE ? ConnectionState::Closed : ConnectionState::Failed);
-        _indicateExitWithStatus(exitCode);
+        const auto end = TransportEnd();
+        const auto ioFailed = end == DrainStatus::ReadFailed || end == DrainStatus::WriteFailed || end == DrainStatus::DeliveryFailed || end == DrainStatus::DecodeFailed;
+        _transitionToState(!ioFailed && (exitCode == 0 || exitCode == STILL_ACTIVE) ? ConnectionState::Closed : ConnectionState::Failed);
+        if (!_applicationOutputOnly)
+        {
+            _indicateExitWithStatus(exitCode);
+        }
     }
     CATCH_LOG()
 
     void ConptyConnection::WriteInput(const winrt::array_view<const char16_t> buffer)
     {
         const auto data = winrt_array_to_wstring_view(buffer);
+
+        if (_applicationOutputOnly)
+        {
+            // The reader must be able to keep draining output while the input
+            // pipe is full. No user input is admitted on this experimental path.
+            THROW_HR_IF(RO_E_CLOSED, !_isConnected() || !_inputWriter);
+            THROW_IF_FAILED(_inputWriter->Submit(data));
+            return;
+        }
 
         if (!_isConnected())
         {
@@ -749,10 +847,73 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         return _processStarted.load(std::memory_order_acquire);
     }
 
+    HRESULT STDMETHODCALLTYPE ConptyConnection::GetLaunchEvidence(LaunchEvidence* evidence) noexcept
+    {
+        RETURN_HR_IF_NULL(E_POINTER, evidence);
+        RETURN_HR_IF(E_NOTIMPL, !_applicationOutputOnly);
+        const auto guard = _evidenceLock.lock_shared();
+        *evidence = _evidence;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE ConptyConnection::DuplicateRootProcess(HANDLE* process) noexcept
+    {
+        RETURN_HR_IF_NULL(E_POINTER, process);
+        *process = nullptr;
+        const auto guard = _evidenceLock.lock_shared();
+        RETURN_HR_IF(RO_E_CLOSED, !_rootEvidence);
+        RETURN_IF_WIN32_BOOL_FALSE(DuplicateHandle(GetCurrentProcess(), _rootEvidence.get(), GetCurrentProcess(), process, 0, FALSE, DUPLICATE_SAME_ACCESS));
+        return S_OK;
+    }
+
+    DrainStatus STDMETHODCALLTYPE ConptyConnection::TransportEnd() noexcept
+    {
+        return _applicationOutputOnly ? _transportEnd.load() : DrainStatus::Unverified;
+    }
+
+    HRESULT STDMETHODCALLTYPE ConptyConnection::CancelAndWait(const DWORD timeout) noexcept
+    {
+        // Separate a bounded owner wait from Close(), which must still join
+        // before callback storage or pipe handles can be released.
+        if (!_applicationOutputOnly || !_inputWriter || !_hOutputThread || GetThreadId(_hOutputThread.get()) == GetCurrentThreadId())
+        {
+            return E_ILLEGAL_METHOD_CALL;
+        }
+        if (timeout == INFINITE)
+        {
+            return E_INVALIDARG;
+        }
+
+        const auto start = GetTickCount64();
+        auto expected = DrainStatus::Pending;
+        if (_transportEnd.compare_exchange_strong(expected, DrainStatus::Cancelling))
+        {
+            _inputWriter->Retire();
+            _hPC.reset();
+        }
+        const auto elapsed = GetTickCount64() - start;
+        const auto remaining = elapsed < timeout ? timeout - gsl::narrow_cast<DWORD>(elapsed) : 0;
+        switch (WaitForSingleObject(_hOutputThread.get(), remaining))
+        {
+        case WAIT_OBJECT_0:
+            return S_OK;
+        case WAIT_TIMEOUT:
+            expected = DrainStatus::Cancelling;
+            _transportEnd.compare_exchange_strong(expected, DrainStatus::DeadlineExpired);
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        default:
+            return HRESULT_FROM_WIN32(GetLastError());
+        }
+    }
+
     void ConptyConnection::Close() noexcept
     try
     {
         _transitionToState(ConnectionState::Closing);
+        if (_inputWriter)
+        {
+            _inputWriter->Retire();
+        }
 
         // This will signal ConPTY to send out a CTRL_CLOSE_EVENT to all attached clients.
         // Once they're all disconnected it'll close its half of the pipes.
@@ -778,8 +939,15 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         }
 
         _hOutputThread.reset();
+        _readOverlappedEvent.reset();
         _piClient.reset();
         _pipe.reset();
+        if (_applicationOutputOnly)
+        {
+            const auto guard = _evidenceLock.lock_exclusive();
+            _rootEvidence.reset();
+            _nativeLaunch.reset();
+        }
 
         // The output thread should have already transitioned us to Closed.
         // This exists just in case there was no output thread.
@@ -829,100 +997,69 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
             _LastConPtyClientDisconnected();
         });
 
-        const wil::unique_event overlappedEvent{ CreateEventExW(nullptr, nullptr, CREATE_EVENT_MANUAL_RESET, EVENT_ALL_ACCESS) };
-        OVERLAPPED overlapped{ .hEvent = overlappedEvent.get() };
-        bool overlappedPending = false;
-        char buffer[128 * 1024];
-        DWORD read = 0;
-
-        til::u8state u8State;
-        std::wstring wstr;
-
-        // If we use overlapped IO We want to queue ReadFile() calls before processing the
-        // string, because TerminalOutput.raise() may take a while (relatively speaking).
-        // That's why the loop looks a little weird as it starts a read, processes the
-        // previous string, and finally converts the previous read to the next string.
-        for (;;)
-        {
-            // When we have a `wstr` that's ready for processing we must do so without blocking.
-            // Otherwise, whatever the user typed will be delayed until the next IO operation.
-            // With overlapped IO that's not a problem because the ReadFile() calls won't block.
-            if (!ReadFile(_pipe.get(), &buffer[0], sizeof(buffer), &read, &overlapped))
+        const auto publish = [this](const std::wstring_view text) noexcept {
+            if (!_receivedFirstByte)
             {
-                if (GetLastError() != ERROR_IO_PENDING)
-                {
-                    break;
-                }
-                overlappedPending = true;
-            }
-
-            // wstr can be empty in two situations:
-            // * The previous call to til::u8u16 failed.
-            // * We're using overlapped IO, and it's the first iteration.
-            if (!wstr.empty())
-            {
-                if (!_receivedFirstByte)
-                {
-                    const auto now = std::chrono::high_resolution_clock::now();
-                    const std::chrono::duration<double> delta = now - _startTime;
+                const auto now = std::chrono::high_resolution_clock::now();
+                const std::chrono::duration<double> delta = now - _startTime;
 
 #pragma warning(suppress : 26477 26485 26494 26482 26446) // We don't control TraceLoggingWrite
-                    TraceLoggingWrite(g_hTerminalConnectionProvider,
-                                      "ReceivedFirstByte",
-                                      TraceLoggingDescription("An event emitted when the connection receives the first byte"),
-                                      TraceLoggingGuid(_sessionId, "SessionGuid", "The WT_SESSION's GUID"),
-                                      TraceLoggingFloat64(delta.count(), "Duration"),
-                                      TraceLoggingKeyword(MICROSOFT_KEYWORD_MEASURES),
-                                      TelemetryPrivacyDataTag(PDT_ProductAndServicePerformance));
-                    _receivedFirstByte = true;
-                }
-
-                try
-                {
-                    TerminalOutput.raise(winrt_wstring_to_array_view(wstr));
-                }
-                CATCH_LOG();
+                TraceLoggingWrite(g_hTerminalConnectionProvider,
+                                  "ReceivedFirstByte",
+                                  TraceLoggingDescription("An event emitted when the connection receives the first byte"),
+                                  TraceLoggingGuid(_sessionId, "SessionGuid", "The WT_SESSION's GUID"),
+                                  TraceLoggingFloat64(delta.count(), "Duration"),
+                                  TraceLoggingKeyword(MICROSOFT_KEYWORD_MEASURES),
+                                  TelemetryPrivacyDataTag(PDT_ProductAndServicePerformance));
+                _receivedFirstByte = true;
             }
 
-            // Here's the counterpart to the start of the loop. We processed whatever was in `wstr`,
-            // so blocking synchronously on the pipe is now possible.
-            // If we used overlapped IO, we need to wait for the ReadFile() to complete.
-            // If we didn't, we can now safely block on our ReadFile() call.
-            if (overlappedPending)
+            try
             {
-                overlappedPending = false;
-                if (FAILED(Utils::GetOverlappedResultSameThread(&overlapped, &read)))
-                {
-                    break;
-                }
+                TerminalOutput.raise(winrt_wstring_to_array_view(text));
+                return true;
             }
-
-            // winsock2 (WSA) handles of the \Device\Afd type are transparently compatible with
-            // ReadFile() and the WSARecv() documentations contains this important information:
-            // > For byte streams, zero bytes having been read [..] indicates graceful closure and that no more bytes will ever be read.
-            // --> Exit if we've read 0 bytes.
-            if (read == 0)
-            {
-                break;
-            }
-
+            CATCH_LOG();
+            return !_applicationOutputOnly;
+        };
+        const auto accept = [this](const std::string_view bytes) noexcept {
             if (_isStateAtOrBeyond(ConnectionState::Closing))
             {
-                break;
+                return false;
             }
 
             TraceLoggingWrite(
                 g_hTerminalConnectionProvider,
                 "ReadFile",
-                TraceLoggingCountedUtf8String(&buffer[0], read, "buffer"),
+                TraceLoggingCountedUtf8String(bytes.data(), gsl::narrow_cast<DWORD>(bytes.size()), "buffer"),
                 TraceLoggingGuid(_sessionId, "session"),
                 TraceLoggingLevel(WINEVENT_LEVEL_VERBOSE),
                 TraceLoggingKeyword(TIL_KEYWORD_TRACE));
 
-            // If we hit a parsing error, eat it. It's bad utf-8, we can't do anything with it.
-            FAILED_LOG(til::u8u16({ &buffer[0], gsl::narrow_cast<size_t>(read) }, wstr, u8State));
+            return true;
+        };
+        auto end = ReadConptyOutput(_pipe.get(), _readOverlappedEvent.get(), accept, publish, _inputWriter ? _inputWriter->StopEvent() : nullptr);
+        if (_inputWriter)
+        {
+            const auto result = _inputWriter->Join();
+            if (_isStateAtOrBeyond(ConnectionState::Closing))
+            {
+                end = DrainStatus::Cancelled;
+            }
+            else if (FAILED(result))
+            {
+                end = DrainStatus::WriteFailed;
+            }
+            // Publish only after the pending read and writer have settled, and
+            // before the scope guard notifies connection-state observers.
+            auto expected = DrainStatus::Pending;
+            if (!_transportEnd.compare_exchange_strong(expected, end))
+            {
+                // Never replace an expired deadline with a late success.
+                expected = DrainStatus::Cancelling;
+                _transportEnd.compare_exchange_strong(expected, DrainStatus::Cancelled);
+            }
         }
-
         return 0;
     }
 
