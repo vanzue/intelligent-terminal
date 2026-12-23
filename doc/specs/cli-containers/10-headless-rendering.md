@@ -10,12 +10,12 @@ that today's cold-start path already works.
 
 ## Existing seams and dependencies
 
-| Source at the reviewed baseline | Consequence for the design |
+| Source and internal experiment | Consequence for the design |
 | --- | --- |
 | [Terminal::Create](../../../src/cascadia/TerminalCore/Terminal.cpp#L43) takes cells, history and a `Renderer&` and creates the buffer and VT state machine. | Reuse that path. Headless means no presentation requirement, **not** a null renderer. A logical renderer may still receive invalidations. |
-| [ControlCore construction](../../../src/cascadia/TerminalControl/ControlCore.cpp#L230) sets up a dispatcher, connection, callbacks and renderer. [Initialize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L675) creates the Atlas engine and derives cells from pixels. | Separate grid readiness from engine readiness. Audit [settings updates](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1276), DPI, appearance, timers and error recovery for a missing engine. A true `_initializedTerminal` alone is not sufficient. |
+| [ControlCore construction](../../../src/cascadia/TerminalControl/ControlCore.cpp#L230) sets up a dispatcher, connection, callbacks and renderer. [Initialize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L741) creates the Atlas engine and derives cells from pixels. [InitializeHeadless](../../../src/cascadia/TerminalControl/ControlCore.cpp#L719) takes cells directly. | Separate grid readiness from engine readiness. Audit [settings updates](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1311), DPI, appearance, timers and error recovery for a missing engine. A true `_initializedTerminal` alone is not sufficient. |
 | [TermControl startup](../../../src/cascadia/TerminalControl/TermControl.cpp#L1462) waits for layout. [Reattach](../../../src/cascadia/TerminalControl/TermControl.cpp#L592) tries to use a previous swap chain. | Neither path is a cold first attach. Prepare presentation without creating a second grid or starting another connection. |
-| [Core output handling](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2660) parses and collects replies. [Conhost](../../../src/host/outputStream.cpp#L50) explicitly leaves replies to the terminal in VT I/O mode. | Application queries must work without a page, view event handler, user input grant or paint. |
+| [Core output handling](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2767) parses and collects replies. [Conhost](../../../src/host/outputStream.cpp#L50) explicitly leaves replies to the terminal in VT I/O mode. | Application queries must work without a page, view event handler, user input grant or paint. |
 
 ## What survives without an engine
 
@@ -27,18 +27,20 @@ that today's cold-start path already works.
 | Font rasterization, DPI, swap chain, blink animation, input composition and automation peer | Presentation. Rebuild for the destination; do not bind to the live content during preparation. |
 
 **Downloaded glyphs.** [DRCS parsing](../../../src/terminal/adapter/adaptDispatch.cpp#L4046)
-updates [currently registered engines](../../../src/renderer/base/renderer.cpp#L923).
-[Adding an engine](../../../src/renderer/base/renderer.cpp#L1887) alone does not
-send the previous bitmap. Retain the last completed definition, not a partially
-received replacement. Apply it with the grid revision and reconcile changes
-that race engine creation before showing a frame. Test a definition, a glyph,
+updates [currently registered engines](../../../src/renderer/base/renderer.cpp#L963).
+The cell-first path retains the last completed definition or reset and sends
+it when [registering a later engine](../../../src/renderer/base/renderer.cpp#L1937).
+Never present a partially received replacement. Reconcile any changes that
+race engine creation before showing a frame. Test a definition, a glyph,
 a silent attach, a reset and engine recreation. Do not recover by replaying VT
 bytes with side effects. If a feature cannot be retained, exclude it from the
 qualified profile and report the limitation rather than promising parity.
 
-**Synchronized output.** Today the [paint path](../../../src/renderer/base/renderer.cpp#L392)
-can [expire synchronization](../../../src/renderer/base/renderer.cpp#L531).
-For managed terminals, give the protocol state one clock regardless of painting.
+**Synchronized output.** Ordinary terminals still expire synchronization in
+[the paint path](../../../src/renderer/base/renderer.cpp#L550). The internal
+cell-first path uses an [absolute deadline](../../../src/renderer/base/RenderSettings.cpp#L61)
+checked on observation under the terminal lock. No timer callback or render
+thread is needed to make a post-deadline query return reset.
 On entering mode 2026, set a monotonic deadline (qualification target: 100 ms).
 Repeated set while active does not extend it. Reset, timeout or stream end
 releases the hold. Serialize expiry with parsing; compare the deadline before
@@ -89,10 +91,10 @@ callback before start is necessary but not sufficient.
 
 Give each connection incarnation one ordered writer. ControlCore extracts the
 replies under the grid lock and submits them after unlocking, before dispatching
-optional notifications. The [current handler](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2660)
-raises events before sending replies; moving a slow callback outside the lock
-alone does not free the reader. Queue observer deliveries independently. While
-unbound, suppress presentation-only effects such as [blocking MIDI playback](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2072);
+optional notifications. The [internal reply path](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2727)
+orders handoffs and flushes on readiness, but can still block the reader in
+`WriteInput` or an observer. For G2, decouple both from reader progress. While
+unbound, suppress presentation-only effects such as [blocking MIDI playback](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2129);
 do not stall parsing or play them later on attach.
 
 The writer owns readiness, buffered replies and retirement. Opening the pipe is

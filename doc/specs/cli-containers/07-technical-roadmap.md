@@ -66,7 +66,8 @@ Both initialize the same screen, history, modes and VT parser exactly once.
 Use the [recording-connection oracle](10-headless-rendering.md#deterministic-oracle).
 No new product entry point, UI attachment, CLI or application adapter is needed.
 
-**M1.2 — G2.** Retain content in [ContentManager](../../../src/cascadia/TerminalApp/ContentManager.cpp).
+**M1.2 — G2.** Start with the [entry review](12-validation-and-proof.md#m12-entry-review).
+Verify the isolated transport before integrating [ContentManager](../../../src/cascadia/TerminalApp/ContentManager.cpp).
 Reuse `ContentId` internally and the connection `session_id` for lookup.
 Install the consumer and reply path before starting [ConptyConnection](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp).
 Repeat the oracle with a real native fixture. Verify draining beyond a pipe

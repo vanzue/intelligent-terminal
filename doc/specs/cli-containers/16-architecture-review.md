@@ -46,9 +46,9 @@ is the eventual M1–M3 round trip, not the scope of the first change.
 
 ## M1.1 handoff
 
-Start in [ControlCoreTests](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L23).
+Start in [ControlCoreTests](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L29).
 The [test project](../../../src/cascadia/UnitTests_Control/Control.UnitTests.vcxproj#L31)
-already links the control and core libraries; [test access](../../../src/cascadia/TerminalControl/ControlCore.h#L512)
+already links the control and core libraries; [test access](../../../src/cascadia/TerminalControl/ControlCore.h#L520)
 allows inspection without adding a public WinRT member. Use the production
 cell-initialization path, not a second emulator or a test-only parser.
 
@@ -59,10 +59,10 @@ cell-initialization path, not a second emulator or a test-only parser.
    tests this boundary. The fake supplies events and records handoffs; it must
    not implement the ordering rule being tested. Exercise the same readiness
    logic intended for the native writer. Run with normal callback dispatch too:
-   [the unit-test switch](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2039)
+   [the unit-test switch](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2096)
    changes scroll notification behavior. Keep lock checks enabled.
 2. **Separate the cell step.** Share grid creation and settings application
-   with [visible initialization](../../../src/cascadia/TerminalControl/ControlCore.cpp#L675).
+   with [visible initialization](../../../src/cascadia/TerminalControl/ControlCore.cpp#L741).
    Validate size before mutation. A repeated initialization must not recreate
    the grid, erase a marker, resize the connection or invoke a second start.
    Grid readiness cannot be the guard for operations requiring an Atlas engine.

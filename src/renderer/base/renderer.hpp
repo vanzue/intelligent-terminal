@@ -32,6 +32,8 @@ namespace Microsoft::Console::Render
         void StopTimer(TimerHandle handle);
 
         void NotifyPaintFrame() noexcept;
+        void EnableRetainedState(RenderSettings::Clock now) noexcept;
+        void EndOutputStream() noexcept;
         void SynchronizedOutputChanged() noexcept;
         void AllowCursorVisibility(InhibitionSource source, bool enable) noexcept;
         void AllowCursorBlinking(InhibitionSource source, bool enable) noexcept;
@@ -155,6 +157,16 @@ namespace Microsoft::Console::Render
         til::small_vector<TimerRoutine, 4> _timers;
         size_t _nextTimerId = 0;
 
+        // Only cell-first terminals retain definitions for engines added later.
+        // Revision zero means no download or reset has been observed yet.
+        struct RetainedState
+        {
+            std::vector<uint16_t> softFont;
+            til::size cellSize{};
+            size_t centeringHint{};
+            uint64_t fontRevision{};
+        };
+        std::optional<RetainedState> _retainedState;
         static constexpr size_t _firstSoftFontChar = 0xEF20;
         size_t _lastSoftFontChar = 0;
 

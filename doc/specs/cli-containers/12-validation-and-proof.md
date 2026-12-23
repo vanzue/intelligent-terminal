@@ -9,7 +9,8 @@ ordering cases and three fixed regression sets. The [reverse review](14-design-r
 records the failed assumptions and negative tests for each invariant. The
 [ten walkthroughs](15-scenario-walkthroughs.md) combine these rules across
 components. None of that is a passing native test, a measured resource limit
-or a provider qualification. No M1–M5 runtime gate is marked passed here.
+or a provider qualification. The [M1.1 run](#m11-recording-connection) is
+separate native evidence for G1 only.
 
 ## Safety arguments and their limits
 
@@ -43,7 +44,7 @@ incomplete or unknown as appropriate. Never convert a lack of evidence to succes
 
 ## Evidence required to advance
 
-These are acceptance tests to add, not commands that exist today. Keep one
+These are acceptance criteria, not a list of available commands. Keep one
 fixture identity and log only synthetic test markers, counts and state changes.
 Use barriers at the named boundaries instead of sleeps. For each G1–G6 gate
 run the corresponding [invariant tests](14-design-resolutions.md) as well as
@@ -76,3 +77,74 @@ resource high-water marks where relevant, outcome and reviewer. Record a failed
 assumption in the [decision register](06-review.md#decision-register) and revise
 the affected contract before broadening the profile. A screenshot is supporting
 evidence, not a process count, a grant, a drain acknowledgment or a result.
+
+### M1.1 recording connection
+
+**G1 passed for the internal S1/S2 grid cases.** Windows 11 build 26300,
+ARM64 Debug, MSBuild 18.13, TAEF 10.100k. The [cell path](../../../src/cascadia/TerminalControl/ControlCore.cpp#L719)
+ran with a [recording connection](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L599),
+not a native child process. Source: `a49c5a1a2` plus the following Git blobs:
+`ControlCore.cpp` `132e7c01f`, `ControlCore.h` `a63d1cc5b`, `ControlCoreTests.cpp`
+`2fc6517ca`, `RenderSettings.cpp` `0f3cd816f`, `RenderSettings.hpp` `4a6e1483b`,
+`renderer.cpp` `bbe3d8623`, `renderer.hpp` `c90433492`.
+
+| TAEF suite | Passed / total | Notes |
+| --- | --- | --- |
+| `Control.Unit.Tests.dll` | 60 / 60 | Eleven headless cases and a separate visible-path regression. Five additional full runs passed 60/60 each. |
+| `Terminal.Core.Unit.Tests.dll` | 200 / 200 | Terminal Core regression suite |
+| `ConAdapter.Unit.Tests.dll` | 422 / 422 | VT dispatch regression suite |
+| `ConParser.Unit.Tests.dll` | 764 / 765 | One [unconditional skip](../../../src/terminal/parser/ut_parser/InputEngineTest.cpp#L555) for GH-4405, no failures |
+
+- One owner start at 120 × 40, `ABxyE` and `ESC[3;9R` before paint. No Atlas
+  engine or swap chain. Settings reload and repeated initialization preserved
+  cells. Scrolling exposed the distinction between active cursor `(3,2)` and
+  visible-relative `(3,4)`; capture uses the active buffer and its own origin.
+- Replies stayed ordered through readiness and reentrant input. A replacement
+  during handoff initially leaked an old VT notification; the regression now
+  verifies no stale notification and correct delivery to the successor. A full
+  deferred queue fails the reply stream rather than emitting a truncated batch.
+- A [blocked VT observer](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L724)
+  saw no early writes, then both ordered replies before it returned. Readiness
+  was published on another thread. This does not prove the output reader can
+  make progress past a stalled observer or a blocked pipe write.
+- **INV-07, protocol:** the initial test exposed a hold surviving disconnect.
+  The [clock test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L836)
+  now observes `ESC[?2026;1$y` at 99 ms despite repeated set and `ESC[?2026;2$y`
+  at 100 ms. Registering a non-painting engine halfway through another interval
+  did not extend it. Reset, retirement, late output and replacement released it.
+- **INV-07, glyphs:** a late engine initially received no definition despite a
+  `U+EF23` cell. The [engine probe](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L914)
+  now receives the completed bitmap, dimensions and centering hint, not a
+  partial replacement. A failed registration leaves no duplicate subscriber.
+  RIS clears the font even for an engine removed and later registered again.
+- The [visible control path](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L561)
+  waited for nonzero pixels, created Atlas, started at 30 × 20 and resized to
+  50 × 20. An initial test timeout was a dispatcher assertion: dispatching
+  the resize to the owning queue fixed the test without disabling checks.
+  This is not a deployed application launch, first paint or UI attachment.
+
+### M1.2 entry review
+
+**Source review only.** The next isolated test can own a real ConPTY fixture.
+Do not admit independent user work yet. Keep these checks separate:
+
+1. **Transport.** Run the [native oracle](10-headless-rendering.md#deterministic-oracle)
+   with a fixture that confirms the reply outside the VT stream. Cover both
+   immediate and deferred read failure: the [current loop](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L841)
+   can break before delivering its previous decoded chunk. A successful
+   `WriteInput` return does not acknowledge delivery to the application.
+2. **Content boundary.** [TerminalApp](../../../src/cascadia/TerminalApp/TerminalAppLib.vcxproj#L543)
+   consumes the [projected control](../../../src/cascadia/TerminalControl/ControlCore.idl#L87),
+   not the C++ implementation used by G1. Review a private initialization
+   boundary inside TerminalControl before registry integration. Do not cast
+   across DLLs, synthesize pixel dimensions or expose a public launch API.
+3. **Zero-window recovery.** A same-instance [handoff](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1447)
+   can [create a window](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L963)
+   even with no surviving page. Independent lifetime must affect **both**
+   [quit](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1171) and
+   [last-window persistence](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1270):
+   otherwise the window count can reach zero with a closing host still in the
+   routing list. Order reservation, last release and quit on the owner queue.
+   Test opening the registry-backed list with no tray, verify the original
+   owner and connection, then close and confirm ordinary shutdown. Neither
+   handoff success nor a kept group proves this round trip.

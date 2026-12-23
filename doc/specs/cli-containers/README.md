@@ -1,8 +1,9 @@
 # Attachable terminals in Intelligent Terminal
 
-**[M0 review decision](16-architecture-review.md): proceed with the internal
-M1.1 grid experiment only.** No runtime gate has passed. These documents do
-not implement a feature or define a released public API.
+**[M1.1: G1 passed](12-validation-and-proof.md#m11-recording-connection)**
+with a recording connection in ARM64 Debug. The [M0 review](16-architecture-review.md)
+limits this result to the internal grid experiment. Real ConPTY, owner recovery
+and first presentation remain unqualified. No user launch or public API is enabled.
 
 **A terminal is independent of its presentation.** Start a shell, a build or
 an agent once. Show it in a pane now, later, or never. Detach the view and

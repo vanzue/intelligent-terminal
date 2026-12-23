@@ -51,6 +51,26 @@ void RenderSettings::RestoreDefaultSettings() noexcept
     _renderMode.reset(Mode::ScreenReversed, Mode::SynchronizedOutput);
 }
 
+// Retained terminals can be active without a paint thread. Consult the deadline
+// under the terminal lock, so even a query in the same VT batch sees expiry.
+void RenderSettings::SetSynchronizedOutputClock(Clock now) noexcept
+{
+    _synchronizedOutputClock = now;
+}
+
+std::chrono::milliseconds RenderSettings::SynchronizedOutputRemaining() const noexcept
+{
+    if (_synchronizedOutputClock && _renderMode.test(Mode::SynchronizedOutput))
+    {
+        const auto now = _synchronizedOutputClock();
+        if (now < _synchronizedOutputDeadline)
+        {
+            return std::chrono::ceil<std::chrono::milliseconds>(_synchronizedOutputDeadline - now);
+        }
+    }
+    return std::chrono::milliseconds::zero();
+}
+
 // Routine Description:
 // - Updates the specified render mode.
 // Arguments:
@@ -58,6 +78,14 @@ void RenderSettings::RestoreDefaultSettings() noexcept
 // - enabled - Set to true to enable the mode, false to disable it.
 void RenderSettings::SetRenderMode(const Mode mode, const bool enabled) noexcept
 {
+    if (mode == Mode::SynchronizedOutput && enabled && _synchronizedOutputClock)
+    {
+        const auto now = _synchronizedOutputClock();
+        if (!_renderMode.test(mode) || now >= _synchronizedOutputDeadline)
+        {
+            _synchronizedOutputDeadline = now + std::chrono::milliseconds{ 100 };
+        }
+    }
     _renderMode.set(mode, enabled);
 }
 
@@ -69,6 +97,10 @@ void RenderSettings::SetRenderMode(const Mode mode, const bool enabled) noexcept
 // - True if the mode is enabled. False if disabled.
 bool RenderSettings::GetRenderMode(const Mode mode) const noexcept
 {
+    if (mode == Mode::SynchronizedOutput && _synchronizedOutputClock)
+    {
+        return SynchronizedOutputRemaining() > std::chrono::milliseconds::zero();
+    }
     return _renderMode.test(mode);
 }
 

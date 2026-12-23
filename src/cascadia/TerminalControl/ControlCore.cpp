@@ -233,9 +233,24 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
         _setupDispatcherAndCallbacks();
 
-        Connection(connection);
-
         _terminal->SetWriteInputCallback([this](std::wstring_view wstr) {
+            using State = TerminalConnection::ConnectionState;
+            if (_responseState >= State::Closing)
+            {
+                return;
+            }
+
+            // Bound replies deferred across output callbacks while waiting for
+            // the writer. Fail the stream rather than sending partial sequences.
+            constexpr size_t maxDeferredChars = 64 * 1024;
+            if ((_responseState != State::Connected || _writingResponses) &&
+                (wstr.size() > maxDeferredChars || _pendingResponses.size() > maxDeferredChars - wstr.size()))
+            {
+                _responseState = State::Failed;
+                _pendingResponses.clear();
+                LOG_HR(HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW));
+                return;
+            }
             _pendingResponses.append(wstr);
         });
 
@@ -298,6 +313,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             _renderer->SetRendererEnteredErrorStateCallback([this]() { _rendererEnteredErrorState(); });
         }
 
+        // State notifications can arrive as soon as we subscribe.
+        Connection(connection);
         UpdateSettings(settings, unfocusedAppearance);
     }
 
@@ -401,14 +418,14 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                 if (const auto self = weakThis.get(); notification && self && self->_programStatusPublication.load() == publication && !self->_closing.load())
                 {
                     notification->pending = false;
-                    if (self->_programStatusGeneration.load() != generation)
+                    if (self->_connectionGeneration.load() != generation)
                     {
                         self->_terminalProgramStatusChanged();
                         return;
                     }
                     self->ProgramStatusChanged.raise(*self, nullptr);
                     if (self->_programStatusPublication.load() == publication &&
-                        self->_programStatusGeneration.load() == generation && !self->_closing.load())
+                        self->_connectionGeneration.load() == generation && !self->_closing.load())
                     {
                         // Redraw ordinary consumers, but do not manufacture a parsed OSC 9;4 receipt.
                         self->TaskbarProgressChanged.raise(*self, nullptr);
@@ -424,6 +441,14 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     {
         _connectionOutputEventRevoker.revoke();
         _connectionStateChangedRevoker.revoke();
+        {
+            const auto lock = _terminal->LockForWriting();
+            ++_connectionGeneration;
+            _responseState = TerminalConnection::ConnectionState::Closed;
+            _pendingResponses.clear();
+            _writingResponses = false;
+            _renderer->EndOutputStream();
+        }
 
         // One of the tasks for `ITerminalConnection::Close()` is to block until all pending
         // callback calls have completed. This solves the race-condition issue mentioned above.
@@ -492,7 +517,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
         {
             const auto lock = _terminal->LockForWriting();
-            ++_programStatusGeneration;
+            _responseState = newConnection ? TerminalConnection::ConnectionState::NotConnected : TerminalConnection::ConnectionState::Closed;
             _lastProgramStatusSnapshotRevision = 0;
             _programStatusRepresentativeId.reset();
             _terminal->ResetProgramStatusForConnection();
@@ -506,39 +531,48 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         _connection = newConnection;
         if (_connection)
         {
-            // Subscribe to the connection's disconnected event and call our connection closed handlers.
-            _connectionStateChangedRevoker = newConnection.StateChanged(winrt::auto_revoke, [this, generation = _programStatusGeneration.load()](auto&& sender, auto&& /*v*/) {
-                if (_programStatusGeneration.load() != generation)
-                {
-                    return;
-                }
+            const auto generation = _connectionGeneration.load();
+            _connectionStateChangedRevoker = newConnection.StateChanged(winrt::auto_revoke, [this, generation](auto&& sender, auto&& /*v*/) {
+                using State = TerminalConnection::ConnectionState;
                 const auto state = sender.State();
-                if (state == TerminalConnection::ConnectionState::Closed || state == TerminalConnection::ConnectionState::Failed)
                 {
                     const auto lock = _terminal->LockForWriting();
-                    if (_programStatusGeneration.load() != generation)
+                    if (_connectionGeneration.load() != generation)
                     {
                         return;
                     }
-                    // ConptyConnection raises its terminal state after its output
-                    // callbacks finish. Parse final results before dropping activity.
-                    _terminal->ProgramStatusProcessExited();
+                    // State notifications can arrive late. Never reopen a retired writer.
+                    _responseState = std::max(_responseState, state);
+                    if (_responseState >= State::Closing)
+                    {
+                        _pendingResponses.clear();
+                    }
+                    if (state == State::Closed || state == State::Failed)
+                    {
+                        _renderer->EndOutputStream();
+                        _terminal->ProgramStatusProcessExited();
+                    }
                 }
-                if (_programStatusGeneration.load() == generation)
+                if (state == State::Connected)
+                {
+                    _flushResponses(sender, generation);
+                }
+                if (_connectionGeneration.load() == generation)
                 {
                     ConnectionStateChanged.raise(*this, nullptr);
                 }
             });
 
-            // Get our current size in rows/cols, and hook them up to
-            // this connection too.
+            // Include connections already started when subscribed. A fresh grid
+            // supplies its first size later, once the cell dimensions are known.
             {
-                const auto lock = _terminal->LockForReading();
-                const auto vp = _terminal->GetViewport();
-                const auto width = vp.Width();
-                const auto height = vp.Height();
-
-                newConnection.Resize(height, width);
+                const auto lock = _terminal->LockForWriting();
+                _responseState = std::max(_responseState, newConnection.State());
+                if (_initializedTerminal.load(std::memory_order_relaxed))
+                {
+                    const auto vp = _terminal->GetViewport();
+                    newConnection.Resize(vp.Height(), vp.Width());
+                }
             }
             // Window owner too.
             if (auto conpty{ newConnection.try_as<TerminalConnection::ConptyConnection>() })
@@ -547,8 +581,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             }
 
             // This event is explicitly revoked in the destructor: does not need weak_ref
-            _connectionOutputEventRevoker = _connection.TerminalOutput(winrt::auto_revoke, [this, source = winrt::make_weak(_connection)](const winrt::array_view<const char16_t> str) {
-                _connectionOutputHandler(str, source.get());
+            _connectionOutputEventRevoker = _connection.TerminalOutput(winrt::auto_revoke, [this, generation, source = winrt::make_weak(_connection)](const winrt::array_view<const char16_t> str) {
+                _connectionOutputHandler(str, source.get(), generation);
             });
         }
 
@@ -578,7 +612,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         const auto notification = _programStatusNotification.load();
         if (notification && !notification->pending.exchange(true))
         {
-            notification->callback->Run(_programStatusGeneration.load());
+            notification->callback->Run(_connectionGeneration.load());
         }
     }
 
@@ -672,20 +706,48 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         return result;
     }
 
+    void ControlCore::_initializeGridUnderLock(const til::size cells, const til::CoordType history)
+    {
+        if (_connection)
+        {
+            _connection.Resize(cells.height, cells.width);
+        }
+        _terminal->Create(cells, history, *_renderer);
+        _terminal->UpdateSettings(_settings);
+    }
+
+    bool ControlCore::InitializeHeadless(const til::size cells, Render::RenderSettings::Clock now)
+    {
+        const auto lock = _terminal->LockForWriting();
+        if (!now || _closing.load() || _initializedTerminal.load(std::memory_order_relaxed))
+        {
+            return false;
+        }
+
+        // Unlike a measured panel, explicit dimensions must not be silently
+        // clamped. The primary buffer also has to fit the requested history.
+        const auto history = Utils::ClampToShortMax(_settings.HistorySize(), 0);
+        if (cells.width < 1 || cells.width > SHRT_MAX || cells.height < 1 || cells.height > SHRT_MAX - history)
+        {
+            return false;
+        }
+
+        _initializeGridUnderLock(cells, history);
+        _renderer->EnableRetainedState(now);
+        _initializedTerminal.store(true, std::memory_order_relaxed);
+        return true;
+    }
+
     bool ControlCore::Initialize(const float actualWidth,
                                  const float actualHeight,
                                  const float compositionScale)
     {
         assert(_settings);
 
-        _panelWidth = actualWidth;
-        _panelHeight = actualHeight;
-        _compositionScale = compositionScale;
-
         { // scope for terminalLock
             const auto lock = _terminal->LockForWriting();
 
-            if (_initializedTerminal.load(std::memory_order_relaxed))
+            if (_closing.load() || _initializedTerminal.load(std::memory_order_relaxed))
             {
                 return false;
             }
@@ -698,6 +760,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                 return false;
             }
 
+            _panelWidth = actualWidth;
+            _panelHeight = actualHeight;
+            _compositionScale = compositionScale;
             _renderEngine = std::make_unique<::Microsoft::Console::Render::AtlasEngine>();
             _renderer->AddRenderEngine(_renderEngine.get());
 
@@ -720,14 +785,6 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             LOG_IF_FAILED(_renderEngine->SetWindowSize({ viewInPixels.Width(), viewInPixels.Height() }));
 
             const auto vp = _renderEngine->GetViewportInCharacters(viewInPixels);
-            const auto width = vp.Width();
-            const auto height = vp.Height();
-
-            if (_connection)
-            {
-                _connection.Resize(height, width);
-            }
-
             if (_owningHwnd != 0)
             {
                 if (auto conpty{ _connection.try_as<TerminalConnection::ConptyConnection>() })
@@ -737,12 +794,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             }
 
             // Override the default width and height to match the size of the swapChainPanel
-            const til::size viewportSize{ Utils::ClampToShortMax(width, 1),
-                                          Utils::ClampToShortMax(height, 1) };
-
-            // TODO:MSFT:20642297 - Support infinite scrollback here, if HistorySize is -1
-            _terminal->Create(viewportSize, Utils::ClampToShortMax(_settings.HistorySize(), 0), *_renderer);
-            _terminal->UpdateSettings(_settings);
+            const til::size viewportSize{ Utils::ClampToShortMax(vp.Width(), 1),
+                                          Utils::ClampToShortMax(vp.Height(), 1) };
+            _initializeGridUnderLock(viewportSize, Utils::ClampToShortMax(_settings.HistorySize(), 0));
 
             // Tell the render engine to notify us when the swap chain changes.
             // We do this after we initially set the swapchain so as to avoid
@@ -780,7 +834,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     // - <none>
     void ControlCore::EnablePainting()
     {
-        if (_initializedTerminal.load(std::memory_order_relaxed))
+        if (_renderEngine && _initializedTerminal.load(std::memory_order_relaxed))
         {
             // The lock must be held, because it calls into IRenderData which is shared state.
             const auto lock = _terminal->LockForWriting();
@@ -1131,6 +1185,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
     void ControlCore::ToggleShaderEffects()
     {
+        if (!_renderEngine)
+        {
+            return;
+        }
         const auto path = _settings.PixelShaderPath();
         const auto lock = _terminal->LockForWriting();
         // Originally, this action could be used to enable the retro effects
@@ -1273,10 +1331,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         // Update the terminal core with its new Core settings
         _terminal->UpdateSettings(_settings);
 
-        if (!_initializedTerminal.load(std::memory_order_relaxed))
+        if (!_renderEngine || !_initializedTerminal.load(std::memory_order_relaxed))
         {
-            // If we haven't initialized, there's no point in continuing.
-            // Initialization will handle the renderer settings.
+            // Settings also apply to a live grid with no presentation engine.
             return;
         }
 
@@ -1544,7 +1601,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     // - <none>
     void ControlCore::_refreshSizeUnderLock()
     {
-        if (_IsClosing())
+        if (!_renderEngine || _IsClosing())
         {
             return;
         }
@@ -1600,10 +1657,6 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
     void ControlCore::ScaleChanged(const float scale)
     {
-        if (!_renderEngine)
-        {
-            return;
-        }
         SizeOrScaleChanged(_panelWidth, _panelHeight, scale);
     }
 
@@ -1611,6 +1664,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                                          const float height,
                                          const float scale)
     {
+        if (!_renderEngine)
+        {
+            return;
+        }
         const auto scaleChanged = _compositionScale != scale;
         // _refreshSizeUnderLock redraws the entire terminal.
         // Don't call it if we don't have to.
@@ -2026,7 +2083,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                                                      const int viewHeight,
                                                      const int bufferSize)
     {
-        if (!_initializedTerminal.load(std::memory_order_relaxed))
+        if (!_initializedTerminal.load(std::memory_order_relaxed) || !_renderEngine)
         {
             return;
         }
@@ -2071,6 +2128,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     // - duration - How long the note should be sustained (in microseconds).
     void ControlCore::_terminalPlayMidiNote(const int noteNumber, const int velocity, const std::chrono::microseconds duration)
     {
+        if (!_renderEngine)
+        {
+            return;
+        }
         // The UI thread might try to acquire the console lock from time to time.
         // --> Unlock it, so the UI doesn't hang while we're busy.
         const auto suspension = _terminal->SuspendLock();
@@ -2242,7 +2303,6 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         _programStatusNotification.store(nullptr);
         _closeConnection();
         const auto lock = _terminal->LockForWriting();
-        ++_programStatusGeneration;
         _lastProgramStatusSnapshotRevision = 0;
         _programStatusRepresentativeId.reset();
         _terminal->ResetProgramStatusForConnection();
@@ -2412,8 +2472,11 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     {
         // The lock must be held, because it calls into IRenderData which is shared state.
         const auto lock = _terminal->LockForWriting();
-        _renderFailures = 0;
-        _renderer->EnablePainting();
+        if (_renderEngine)
+        {
+            _renderFailures = 0;
+            _renderer->EnablePainting();
+        }
     }
 
     bool ControlCore::IsVtMouseModeEnabled() const
@@ -2657,34 +2720,96 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         auto noticeArgs = winrt::make<NoticeEventArgs>(NoticeLevel::Info, RS_(L"TermControlReadOnly"));
         RaiseNotice.raise(*this, std::move(noticeArgs));
     }
-    void ControlCore::_connectionOutputHandler(const winrt::array_view<const char16_t> str, const TerminalConnection::ITerminalConnection& source)
+
+    // The output reader can run before Start publishes Connected. Appending
+    // and taking batches use the same lock as the parser. While WriteInput is
+    // unlocked, later (even reentrant) replies are left for this drainer.
+    void ControlCore::_flushResponses(const TerminalConnection::ITerminalConnection& source, const uint64_t generation)
+    {
+        const auto lock = _terminal->LockForWriting();
+        if (_connectionGeneration.load() != generation || _writingResponses)
+        {
+            return;
+        }
+
+        std::wstring batch;
+        while (_responseState == TerminalConnection::ConnectionState::Connected && !_pendingResponses.empty())
+        {
+            _writingResponses = true;
+            batch.swap(_pendingResponses);
+            HRESULT status = S_OK;
+            {
+                const auto suspension = _terminal->SuspendLock();
+                try
+                {
+                    source.WriteInput(winrt_wstring_to_array_view(batch));
+                }
+                catch (...)
+                {
+                    status = wil::ResultFromCaughtException();
+                }
+            }
+            if (_connectionGeneration.load() != generation)
+            {
+                return;
+            }
+            _writingResponses = false;
+            if (FAILED_LOG(status))
+            {
+                _responseState = TerminalConnection::ConnectionState::Failed;
+                _pendingResponses.clear();
+                return;
+            }
+            batch.clear();
+        }
+    }
+
+    void ControlCore::_connectionOutputHandler(const winrt::array_view<const char16_t> str, const TerminalConnection::ITerminalConnection& source, const uint64_t generation)
     {
         try
         {
             // Collect VT sequences while the lock is held, raise events after releasing.
             std::vector<winrt::hstring> vtSequences;
+            bool hasResponses = false;
             {
                 const auto lock = _terminal->LockForWriting();
+                if (!source || _connectionGeneration.load() != generation)
+                {
+                    return;
+                }
                 _terminal->SetVtSequenceCallback([&vtSequences](std::wstring_view seq) {
                     vtSequences.emplace_back(seq);
                 });
+                const auto restoreCallback = wil::scope_exit([this]() noexcept {
+                    // Never leave a callback referring to this stack frame.
+                    _terminal->SetVtSequenceCallback([this](std::wstring_view seq) {
+                        VtSequenceReceived.raise(*this, winrt::hstring{ seq });
+                    });
+                });
                 _terminal->Write(winrt_array_to_wstring_view(str));
-                const auto state = ConnectionState();
+                hasResponses = !_pendingResponses.empty();
+                const auto state = source.State();
                 if (state == TerminalConnection::ConnectionState::Closed || state == TerminalConnection::ConnectionState::Failed)
                 {
                     // A backend may deliver queued output after its exit signal.
                     // Keep its final results, but do not resurrect live activity.
+                    _renderer->EndOutputStream();
                     _terminal->ProgramStatusProcessExited();
                 }
-                _terminal->SetVtSequenceCallback([this](std::wstring_view seq) {
-                    // Restore the original callback for non-output-handler callers.
-                    VtSequenceReceived.raise(*this, winrt::hstring{ seq });
-                });
             }
 
-            // Now outside the lock — safe to raise events that may block on pipe I/O.
+            // Submit protocol replies before optional observers can block.
+            if (hasResponses)
+            {
+                _flushResponses(source, generation);
+            }
             for (const auto& seq : vtSequences)
             {
+                // WriteInput or a prior observer may have replaced this connection.
+                if (_connectionGeneration.load() != generation)
+                {
+                    return;
+                }
                 if (std::wstring_view{ seq }.starts_with(L"osc:7577;"))
                 {
                     // Only resume reports need their originating connection
@@ -2697,15 +2822,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                 }
             }
 
-            if (!_pendingResponses.empty())
-            {
-                _sendInputToConnection(_pendingResponses);
-                _pendingResponses.clear();
-            }
-
             // Start the throttled update of where our hyperlinks are.
             const auto shared = _shared.lock_shared();
-            if (shared->outputIdle)
+            if (_connectionGeneration.load() == generation && shared->outputIdle)
             {
                 (*shared->outputIdle)();
             }
@@ -3097,7 +3216,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     // - <none>
     void ControlCore::WindowVisibilityChanged(const bool showOrHide)
     {
-        if (_initializedTerminal.load(std::memory_order_relaxed))
+        if (_renderEngine && _initializedTerminal.load(std::memory_order_relaxed))
         {
             // show is true, hide is false
             if (auto conpty{ _connection.try_as<TerminalConnection::ConptyConnection>() })

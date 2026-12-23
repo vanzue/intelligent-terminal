@@ -28,7 +28,12 @@ namespace Microsoft::Console::Render
             SynchronizedOutput,
         };
 
+        using Clock = std::chrono::steady_clock::time_point (*)() noexcept;
+
         RenderSettings() noexcept;
+
+        void SetSynchronizedOutputClock(Clock now) noexcept;
+        std::chrono::milliseconds SynchronizedOutputRemaining() const noexcept;
 
         void SaveDefaultSettings() noexcept;
         void RestoreDefaultSettings() noexcept;
@@ -51,6 +56,8 @@ namespace Microsoft::Console::Render
         void ToggleBlinkRendition() noexcept;
 
     private:
+        Clock _synchronizedOutputClock = nullptr;
+        std::chrono::steady_clock::time_point _synchronizedOutputDeadline{};
         til::enumset<Mode> _renderMode{ Mode::IntenseIsBright };
         std::array<COLORREF, TextColor::TABLE_SIZE> _colorTable;
         std::array<size_t, static_cast<size_t>(ColorAlias::ENUM_COUNT)> _colorAliasIndices;

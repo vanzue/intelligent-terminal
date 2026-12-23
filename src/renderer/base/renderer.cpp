@@ -494,6 +494,22 @@ try
 }
 CATCH_RETURN()
 
+// Opt in before the first output. Retention belongs to the grid, not an engine.
+void Renderer::EnableRetainedState(RenderSettings::Clock now) noexcept
+{
+    _retainedState.emplace();
+    _renderSettings.SetSynchronizedOutputClock(now);
+}
+
+void Renderer::EndOutputStream() noexcept
+{
+    if (_retainedState)
+    {
+        _renderSettings.SetRenderMode(RenderSettings::Mode::SynchronizedOutput, false);
+        SynchronizedOutputChanged();
+    }
+}
+
 // NOTE: You must be holding the console lock when calling this function.
 void Renderer::SynchronizedOutputChanged() noexcept
 {
@@ -511,6 +527,10 @@ void Renderer::SynchronizedOutputChanged() noexcept
     {
         // ...otherwise, unblock `_synchronizeWithOutput()` from the `WaitOnAddress` call.
         WakeByAddressSingle(&_isSynchronizingOutput);
+        if (_retainedState && !_threadKeepRunning.load(std::memory_order_relaxed))
+        {
+            return; // No painter to yield to. Keep parsing under the terminal lock.
+        }
 
         // It's crucial to give the render thread at least a chance to gain the lock.
         // Otherwise, a VT application could continuously spam DECSET 2026 (Synchronized Output) and
@@ -529,6 +549,26 @@ void Renderer::SynchronizedOutputChanged() noexcept
 
 void Renderer::_synchronizeWithOutput() noexcept
 {
+    if (_retainedState)
+    {
+        // A newly attached painter only waits out the original hold. Recheck
+        // after each wake: a reset and a new set may have raced this wait.
+        while (_threadKeepRunning.load(std::memory_order_relaxed))
+        {
+            const auto remaining = _renderSettings.SynchronizedOutputRemaining();
+            if (remaining == std::chrono::milliseconds::zero())
+            {
+                _isSynchronizingOutput = false;
+                break;
+            }
+            bool held = true;
+            _pData->UnlockConsole();
+            WaitOnAddress(&_isSynchronizingOutput, &held, sizeof(held), gsl::narrow_cast<DWORD>(remaining.count()));
+            _pData->LockConsole();
+        }
+        return;
+    }
+
     constexpr DWORD timeout = 100;
 
     UINT64 start = 0;
@@ -922,6 +962,16 @@ void Renderer::TriggerFontChange(const int iDpi, const FontInfoDesired& FontInfo
 // - <none>
 void Renderer::UpdateSoftFont(const std::span<const uint16_t> bitPattern, const til::size cellSize, const size_t centeringHint)
 {
+    if (_retainedState)
+    {
+        // The parser reuses its scratch buffer during the next download.
+        // Only a completed definition (or explicit reset) replaces this copy.
+        _retainedState->softFont.assign(bitPattern.begin(), bitPattern.end());
+        _retainedState->cellSize = cellSize;
+        _retainedState->centeringHint = centeringHint;
+        ++_retainedState->fontRevision;
+    }
+
     // We reserve PUA code points U+EF20 to U+EF7F for soft fonts, but the range
     // that we test for in _IsSoftFontChar will depend on the size of the active
     // bitPattern. If it's empty (i.e. no soft font is set), then nothing will
@@ -1887,6 +1937,12 @@ void Renderer::_ScrollPreviousSelection(const til::point delta)
 void Renderer::AddRenderEngine(_In_ IRenderEngine* const pEngine)
 {
     THROW_HR_IF_NULL(E_INVALIDARG, pEngine);
+    if (_retainedState && _retainedState->fontRevision)
+    {
+        // Bind under the same lock as UpdateSoftFont. Never register an engine
+        // that failed to accept the current definition, including a reset.
+        THROW_IF_FAILED(pEngine->UpdateSoftFont(_retainedState->softFont, _retainedState->cellSize, _retainedState->centeringHint));
+    }
     _engines.push_back(pEngine);
     _forceUpdateViewport = true;
 }
