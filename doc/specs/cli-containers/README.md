@@ -13,9 +13,10 @@ The [M1.2c portable Debug preview](12-validation-and-proof.md#m12c-portable-prev
 now exercises the real window manager with a fixed native counter. The
 [M1.2d native resize test](12-validation-and-proof.md#m12d-deferred-reflow)
 checks that shrinking an alternate screen does not free the old primary's
-budget. Neither path exposes a general launch command, public protocol or
-attached view. Production resource limits and recovery under loss of the
-local route remain open.
+budget. The [M1.2e recovery tests](12-validation-and-proof.md#m12e-local-recovery-loss)
+block reopening the real preview executable and verify that existing work is
+still manageable. None of these paths exposes a general launch command,
+public protocol or attached view. Production resource limits remain open.
 
 **A terminal is independent of its presentation.** Start a shell, a build or
 an agent once. Show it in a pane now, later, or never. Detach the view and
@@ -52,6 +53,12 @@ not the installed app or a new build directory. In **Background terminals / Prev
 The long counter runs for up to 15 minutes. Finished screens normally expire
 10 minutes after sealing. A different portable directory starts a different
 owner. This experiment does not recover work after the owner process dies.
+
+If the launcher becomes inaccessible, the preview pauses new starts. With
+no ordinary window left, **Background terminal recovery** appears without
+starting another shell. Its **Close** buttons still work. **X** minimizes
+this fallback; it goes away when the original route is available again or
+there is nothing left to manage.
 
 ## M0: what must be true before implementation?
 

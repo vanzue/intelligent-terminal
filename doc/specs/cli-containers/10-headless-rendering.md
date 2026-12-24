@@ -226,6 +226,29 @@ on attach. Keep logical title and mode updates. Cell queries use the live grid;
 report protocol-defined virtual metrics where specified, otherwise use real
 metrics or a documented unsupported response. Do not invent DPI.
 
+### Cold-bind entry checks for M2
+
+The emergency list is a reader of terminal state, **not** the first interactive
+view. Keep these source-level constraints in the first silent-grid experiment:
+
+1. A candidate must not even construct a [TermControl over live content](../../../src/cascadia/TerminalControl/TermControl.cpp#L273)
+   before commit. That constructor changes contrast, subscribes to live events
+   and wires ordinary layout initialization. Calling `Prepare` and suppressing
+   the last paint would still have observable effects. A failed candidate must
+   never run the [owned close path](../../../src/cascadia/TerminalControl/TermControl.cpp#L2917).
+2. Neither branch of [layout initialization](../../../src/cascadia/TerminalControl/TermControl.cpp#L1462)
+   is a cold bind. Creation initializes the grid and can call `Start`; reattach
+   expects existing presentation resources. After commit initialize graphics
+   and [interactivity](../../../src/cascadia/TerminalControl/ControlInteractivity.cpp#L118)
+   for the retained core without either creating the grid or starting a client.
+   [Enabling paint](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1029)
+   alone does nothing without a render engine.
+3. Instrument the [tab insertion path](../../../src/cascadia/TerminalApp/TabManagement.cpp#L501)
+   for work queued before publication. Revalidate the exact destination and
+   view generation after every yield. Recovery-only islands are never valid
+   attach targets. Prove that abandoning a candidate has no live-core effects
+   and that a committed bind shows the existing cells while the client is silent.
+
 ## Deterministic oracle
 
 Start at **120 × 40** with default origin and margins. Send the following VT

@@ -5,11 +5,20 @@
 
 namespace Microsoft::Terminal
 {
-    // Private dispatcher-only boundary between WindowEmperor and the projected
-    // ContentManager. No command, session access or executable crosses it.
-    struct __declspec(uuid("a6d7655a-84f4-4c53-9c35-1c7a3ad1a2cf")) IIndependentHost : ::IUnknown
+    // The host knows the original image and the owner of the handoff window.
+    // Only S_OK is positive evidence. The tray is never a prerequisite.
+    struct __declspec(uuid("fc68112c-8870-419a-a86f-294858a99e5a")) IIndependentRoute : ::IUnknown
     {
-        virtual HRESULT STDMETHODCALLTYPE EnablePreview() noexcept = 0;
+        virtual HRESULT STDMETHODCALLTYPE CheckRoute() noexcept = 0;
+    };
+
+    // Private dispatcher-only boundary. The emergency UI is a presentation
+    // of the owner's list, not a route to commands or a terminal view.
+    struct __declspec(uuid("caf53a4a-1d8f-4939-a5cd-6c4a77094da0")) IIndependentHost : ::IUnknown
+    {
+        virtual HRESULT STDMETHODCALLTYPE EnablePreview(IIndependentRoute* route) noexcept = 0;
+        virtual HRESULT STDMETHODCALLTYPE NeedsRecoveryWindow() noexcept = 0;
+        virtual HRESULT STDMETHODCALLTYPE CreateRecoveryPanel(::IUnknown** panel) noexcept = 0;
         virtual HRESULT STDMETHODCALLTYPE HasIndependentLifetime() noexcept = 0; // S_OK or S_FALSE
         virtual HRESULT STDMETHODCALLTYPE BeginQuit() noexcept = 0; // S_FALSE if already pending
         virtual HRESULT STDMETHODCALLTYPE FinishQuit(BOOL confirmed) noexcept = 0;

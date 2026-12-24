@@ -11,9 +11,9 @@ records the failed assumptions and negative tests for each invariant. The
 [ten walkthroughs](15-scenario-walkthroughs.md) combine these rules across
 components. None of that is a passing native test, a measured resource limit
 or a provider qualification. See the [M1.1 grid tests](#m11-recording-connection),
-[M1.2a transport tests](#m12a-native-conpty), [M1.2b owner tests](#m12b-handoff)
-[M1.2c portable preview](#m12c-portable-preview) and [M1.2d deferred reflow](#m12d-deferred-reflow)
-for the actual native runs.
+[M1.2a transport tests](#m12a-native-conpty), [M1.2b owner tests](#m12b-handoff),
+[M1.2c portable preview](#m12c-portable-preview), [M1.2d deferred reflow](#m12d-deferred-reflow)
+and [M1.2e recovery loss](#m12e-local-recovery-loss) for the actual native runs.
 
 ## Safety arguments and their limits
 
@@ -137,11 +137,11 @@ independent user work. The latter is still unavailable.
    not the C++ implementation used by G1. Review a private initialization
    boundary inside TerminalControl before registry integration. Do not cast
    across DLLs, synthesize pixel dimensions or expose a public launch API.
-3. **Zero-window recovery.** A same-instance [handoff](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1493)
-   can [create a window](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L978)
+3. **Zero-window recovery.** A same-instance [handoff](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1563)
+   can [create a window](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L982)
    even with no surviving page. Independent lifetime must affect **both**
-   [quit](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1194) and
-   [last-window persistence](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1315):
+   [quit](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1198) and
+   [last-window persistence](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1385):
    otherwise the window count can reach zero with a closing host still in the
    routing list. Order reservation, last release and quit on the owner queue.
    Test opening the registry-backed list with no tray, verify the original
@@ -259,7 +259,7 @@ drain status through the [private interface](../../../src/cascadia/TerminalContr
 
 The [isolated suite](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp)
 links the production `TerminalAppLib` and activates the control and connection
-DLLs. It constructs the [real owner](../../../src/cascadia/TerminalApp/ContentManager.cpp#L195)
+DLLs. It constructs the [real owner](../../../src/cascadia/TerminalApp/ContentManager.cpp#L243)
 on a dedicated dispatcher. No XAML page or package registration is involved.
 Run from a restored native Visual Studio developer PowerShell:
 
@@ -307,7 +307,7 @@ Source: `e669ce81e`.
 
 #### Reader setup failure after creation
 
-The [fault fixture](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L628)
+The [fault fixture](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L631)
 loads a [separately built connection DLL](../../../src/cascadia/ut_app/HeadlessContent/ReaderFailure.props).
 Only that build waits for the silent probe to exit, then injects
 `ERROR_NO_SYSTEM_RESOURCES` immediately before output-thread creation. No
@@ -335,19 +335,19 @@ of a live process tree or replay protection for a logical request.
   active origin. A coherent truncated prefix carries the reason. A cancelled,
   expired or unverified stream cannot supply a screen. Exceeding 8 MiB rejects
   the copy without reclassifying the transport. Late output cannot reseal it.
-- **[Expiry](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L424):**
+- **[Expiry](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L427):**
   use a one-second qualification interval instead of the ten-minute default.
   With no manual sweep or explicit close, lookup expired and the owner retired
   the control. A previously obtained snapshot still returned `ABxyE` and held
   all 12,000 charged cells until its final reference was released. Enter, Ctrl+D,
   raw input, clear and reset did not restart or mutate the final managed grid.
-- **[Pressure](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L478):**
+- **[Pressure](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L481):**
   a sweep requesting one retirement chose the older of two finalized records.
-  A live client was not eligible. A separate [observer test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L257)
+  A live client was not eligible. A separate [observer test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L260)
   held a VT observer across finalization and retirement. Drain completed without
   timing out, but refund still waited for the observer to return.
 
-The [stress case](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L507)
+The [stress case](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L510)
 ran eight cycles in each of three fresh TAEF hosts. Every cycle admitted eight
 512 × 256 grids with 3,584 history rows: `8 × 512 × (3584 + 2 × 256)` equals
 the full 16,777,216-cell budget. A ninth request failed without eviction.
@@ -365,7 +365,7 @@ All 24 cycles ended with zero charged records and cells.
 #### Matched idle windows
 
 A cold process lacks the activated DLLs and thread pools of a used one. The
-[soak](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L515)
+[soak](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L518)
 therefore kept one manager, dispatcher and TAEF host through 128 cycles
 (1,024 launches, 126 cycles with filled history). It sampled idle recovery
 **twice**, after cycles 8 and 128, without forcing a trim. All cycles refunded
@@ -430,7 +430,7 @@ one of the counters. Do not use this test build as an installed Terminal.
 
 #### Native observations
 
-Windows 11 build 26300, ARM64 Debug. The [owner barrier test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L695)
+Windows 11 build 26300, ARM64 Debug. The [owner barrier test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L698)
 first failed to query the private host interface. It now checks wrong-thread
 rejection, an obsolete release check after a fresh reservation, admission
 freeze, duplicate Quit, cancel, confirmed retirement with an outstanding loan,
@@ -478,7 +478,7 @@ Source: `7daa7bd52`.
 
 ### M1.2d deferred reflow
 
-**S2, DC-03 / INV-10.** The [owner test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L765)
+**S2, DC-03 / INV-10.** The [owner test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L768)
 uses the real projected core and a [native console client](../../../src/cascadia/UnitTests_Control/HeadlessConptyClient.cpp#L45).
 The old DLL failed the private resize interface query. The owner now checks
 that capability before creation. Run in a native developer PowerShell:
@@ -554,16 +554,82 @@ preview, UI Automation recovered the long counter at 13 and the final short
 counter at 10, then passed selective close, cancel and confirmed Quit. This
 run did not repeat the ten-minute expiry test or attach a view.
 
-Windows 11 build 26300, ARM64 Debug. Source: `667f23a95` plus these Git blobs:
+Windows 11 build 26300, ARM64 Debug. Source: `214fa6c9c`. The resize
+experiment is serialized with close; it is not an asynchronous view resize
+protocol, an Attach transaction or evidence of a first frame.
+
+### M1.2e local recovery loss
+
+**S8, DC-09 / INV-11.** The [portable route](08-system-architecture.md#portable-preview-loss-and-repair)
+can fail even with a live owner and a working dispatcher. In an interactive
+native developer PowerShell, run these tests serially against a fresh layout:
+
+```powershell
+$tools = '.\src\cascadia\ut_app\HeadlessContent'
+$exe = & "$tools\New-HeadlessPreview.ps1"
+& "$tools\Test-HeadlessPreview.ps1" -Executable $exe -Recovery
+& "$tools\Test-HeadlessPreview.ps1" -Executable $exe -WaitForExpiry
+.\src\cascadia\UnitTests_Control\Run-HeadlessConpty.ps1 -Owner -Repeat 3
+```
+
+The [fault](../../../src/cascadia/ut_app/HeadlessContent/Test-HeadlessPreview.ps1#L138)
+takes an exclusive read handle on **only the disposable preview executable**.
+Both a fresh file open and a direct attempt to start the launcher must fail
+with `ERROR_SHARING_VIOLATION`. Dispose the handle to repair the route.
+Before the change, the UI test timed out waiting for the launch buttons to
+be disabled. The [admission test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L975)
+also injects route loss between reservation and process handoff: the result is
+`ERROR_NOT_READY`, no PID or published content, and a full refund on cleanup.
+No new launch is attempted on repair.
+
+The [UIA scenarios](../../../src/cascadia/ut_app/HeadlessContent/Test-HeadlessPreview.ps1#L166)
+passed in three consecutive runs across two layouts. UI Automation checks the
+original executable, process start time and HWND owner. The ordinary window
+shows the warning and disables both starts while preserving existing Close
+actions. The emergency island has neither launch buttons nor a `TermControl`.
+It was not the foreground process when sampled after presentation.
+
+| Fault order | Required and observed result |
+| --- | --- |
+| Last window gone, then deny reopening | A non-activating list exposed the original advancing counter. X minimized it without ending the worker. Restore and close the row while the launcher is still blocked: both counter and owner exited. |
+| Deny reopening with two workers, then close the last window | The original long counter kept advancing. The short worker exited and displayed its own `Finished · Counter 10`. Removing the finished row did not close the live one. Repair removed the emergency island. A normal handoff found the same session and PID. |
+
+The [icon tests](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L933)
+inject add and version failures into the registration logic. The UIA runs
+send the registered `TaskbarCreated` message synchronously to the **owned**
+handoff HWND, never a desktop broadcast. These are distinct tests: they do
+not restart Explorer, simulate a complete shell outage or prove that the
+shell made a registered icon visible.
+
+A separate repeated-loss probe held one live counter across ten consecutive
+loss/repair cycles; the same PID and session advanced from 1 to 11. A second
+probe took 40-second idle samples after cycles 1, 6 and 12, checking only host
+HWND counts rather than querying the XAML tree in the last six. The same
+worker survived and a final handoff found it. Private bytes were 29,544,448,
+29,593,600 and 29,454,336; threads 29, 26 and 26; handles 669, 678 and 684.
+The handle increase is unexplained. Zero remaining host HWNDs do not establish
+that every per-island allocation has been released. Keep that question open.
+
+Normal recovery still passed with the targeted shell notification: the live
+counter advanced from 1 to 12, the sealed row retained 10, and both cancel
+and confirmed Quit worked. The no-window expiry run exited normally 601.3 s
+after observed child exit. The owner suite passed 13/13 in three runs; native
+ConPTY passed 9/9 in three. The reader fault, 12 reflow loops and 128-cycle
+paired-idle soak passed. Focused TerminalApp tests passed 31/31, Control 74/74,
+Terminal Core 200/200, TextBuffer 14/14 and VT adapter 422/422. VT parser
+passed 764/765 with the existing GH-4405 skip.
+
+Windows 11 build 26300, ARM64 Debug. Source: `214fa6c9c` plus these Git blobs:
 
 | Component | Sources |
 | --- | --- |
-| Owner | `ContentManager.cpp` `4d2d4558a`, `ContentManager.h` `8016064d4`, `HeadlessLifetime.h` `d5d8bb1ad` |
-| Grid | `Terminal.cpp` `467f706ef`, `Terminal.hpp` `37a9a3b44`, `TerminalApi.cpp` `9e0f42e32` |
-| Transport and control | `ConptyConnection.cpp` `77b158846`, `ControlCore.cpp` `fa76e3c53`, `ControlCore.h` `8cbdc66c1`, `HeadlessResize.h` `6d0592b75` |
-| Fixtures | `HeadlessContentTests.cpp` `26c882f67`, `ControlCoreTests.cpp` `5e5a561ec`, `HeadlessConptyClient.cpp` `965228224`, `Run-HeadlessConpty.ps1` `afca5b104` |
+| Owner | `ContentManager.cpp` `42256792d`, `ContentManager.h` `3f48a9769`, `IndependentHost.h` `d03214612` |
+| Host | `WindowEmperor.cpp` `74441fc8a`, `WindowEmperor.h` `b4a9a851e`, `PreviewRoute.h` `f5b528ae5`, `NotificationIconRegistration.h` `c2eaac911` |
+| Local UI | `IndependentPreview.h` `c2e1da107` |
+| Fixtures | `HeadlessContentTests.cpp` `ac8a2cf14`, `Run-HeadlessConpty.ps1` `58eb1925a`, `Test-HeadlessPreview.ps1` `a4e655107` |
 
-**G2 remains open.** These tests do not qualify loss of the local route,
-Explorer restart, arbitrary payload sizes, or general user admission. The
-resize experiment is serialized with close; it is not an asynchronous view
-resize protocol, an Attach transaction or evidence of a first frame.
+**G2 remains open.** The probe checks the image path and handoff target, not
+all loader dependencies, permissions, shell availability or dispatcher health.
+A healthy check is not a durable guarantee. General admission still requires
+bounds on variable data and qualification beyond the fixed preview. None of
+these windows binds a live terminal view.

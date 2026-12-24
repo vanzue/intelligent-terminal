@@ -88,8 +88,11 @@ No new product entry point, UI attachment, CLI or application adapter is needed.
   changes the live alternate grid, supersedes its pending main size, checks
   admission during the overlap, and measures reflow and cancellation. This is
   an owner-serialized grid operation, not a user resize command or a view.
-  Still qualify loss of the local recovery route and bound variable payloads
-  before broadening admission.
+- **M1.2e — recovery loss.** The [portable recovery tests](12-validation-and-proof.md#m12e-local-recovery-loss)
+  exercise blocked activation before and after closing the last window, a
+  management-only fallback, recovery of the original route and tray registration
+  failures. Separate the fixed workload from arbitrary user admission. A targeted
+  shell notification is not a full desktop restart.
 
 **M1 exit:** both G1 and G2. Any hidden control or required window measurement
 fails the headless test. M2, not M1, is responsible for showing the first frame.

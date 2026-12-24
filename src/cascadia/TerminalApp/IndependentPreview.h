@@ -76,6 +76,8 @@ namespace winrt::TerminalApp::implementation::IndependentPreview
         return line;
     }
 
+    inline void InstallList(const StackPanel& preview, const TerminalApp::ContentManager& manager, const winrt::delegate<void()>& refresh);
+
     inline void Install(const StackPanel& panel,
                         const TerminalApp::ContentManager& manager,
                         const Microsoft::Terminal::Settings::Model::CascadiaSettings& settings,
@@ -103,15 +105,19 @@ namespace winrt::TerminalApp::implementation::IndependentPreview
         status.FontSize(13);
         status.Opacity(0.8);
         status.TextWrapping(TextWrapping::Wrap);
-        status.Text(L"Start a 15-minute counter or run one for 10 seconds. Close the window and reopen this preview to find them again.");
         AutomationProperties::SetAutomationId(status, L"HeadlessStatus");
         preview.Children().Append(status);
-        const StackPanel rows;
-        rows.Spacing(6);
-        const ScrollViewer scroll;
-        scroll.MaxHeight(180);
-        scroll.Content(rows);
-        preview.Children().Append(scroll);
+        const auto refresh = [manager, start, brief, status] {
+            const auto available = get_self<ContentManager>(manager)->PreviewReachable();
+            if (!available || start.IsEnabled() != available || status.Text().empty())
+            {
+                start.IsEnabled(available);
+                brief.IsEnabled(available);
+                status.Text(available ? L"Start a 15-minute counter or run one for 10 seconds. Close the window and reopen this preview to find them again." :
+                                        L"Recovery unavailable. New starts are paused. You can still close existing counters here.");
+            }
+        };
+        refresh();
 
         const auto launch = [manager, settings, status](const bool shortRun) {
             try
@@ -133,12 +139,45 @@ namespace winrt::TerminalApp::implementation::IndependentPreview
         start.Click([launch](auto&&, auto&&) { launch(false); });
         brief.Click([launch](auto&&, auto&&) { launch(true); });
         exit.Click([quit](auto&&, auto&&) { quit(); });
+        InstallList(preview, manager, refresh);
+        panel.Children().Append(preview);
+    }
 
+    inline UIElement RecoveryPanel(const TerminalApp::ContentManager& manager)
+    {
+        // No settings, default shell, command entry or terminal view. The host
+        // presents this same session list only while normal reopening is lost.
+        const StackPanel panel;
+        panel.RequestedTheme(ElementTheme::Dark);
+        panel.Background(Media::SolidColorBrush{ Windows::UI::Color{ 255, 32, 32, 32 } });
+        panel.Padding({ 16, 16, 16, 16 });
+        panel.Spacing(12);
+        const TextBlock heading;
+        heading.Text(L"Background terminal recovery");
+        heading.FontSize(20);
+        AutomationProperties::SetAutomationId(heading, L"HeadlessRecovery");
+        panel.Children().Append(heading);
+        const TextBlock status;
+        status.Text(L"This preview cannot be reopened. Close a counter below, or restore access to the original preview. Closing this window only minimizes it.");
+        status.TextWrapping(TextWrapping::Wrap);
+        panel.Children().Append(status);
+        InstallList(panel, manager, nullptr);
+        return panel;
+    }
+
+    inline void InstallList(const StackPanel& preview, const TerminalApp::ContentManager& manager, const winrt::delegate<void()>& refresh)
+    {
+        const StackPanel rows;
+        rows.Spacing(6);
+        const ScrollViewer scroll;
+        scroll.MaxHeight(180);
+        scroll.Content(rows);
+        preview.Children().Append(scroll);
         // Keep no control/connection references in the page. A row's Close
         // action always targets its original GUID, never the current index.
         const auto timer = Windows::System::DispatcherQueue::GetForCurrentThread().CreateTimer();
         timer.Interval(std::chrono::milliseconds{ 400 });
-        timer.Tick([manager, weak = make_weak(rows), previous = std::vector<guid>{}](const auto& sender, auto&&) mutable {
+        timer.Tick([manager, refresh, weak = make_weak(rows), previous = std::vector<guid>{}](const auto& sender, auto&&) mutable {
             try
             {
                 const auto list = weak.get();
@@ -146,6 +185,10 @@ namespace winrt::TerminalApp::implementation::IndependentPreview
                 {
                     sender.Stop();
                     return;
+                }
+                if (refresh)
+                {
+                    refresh();
                 }
                 const auto owner = get_self<ContentManager>(manager);
                 auto ids = owner->IndependentSessions();
@@ -185,6 +228,5 @@ namespace winrt::TerminalApp::implementation::IndependentPreview
         });
         preview.Loaded([timer](auto&&, auto&&) { timer.Start(); });
         preview.Unloaded([timer](auto&&, auto&&) { timer.Stop(); });
-        panel.Children().Append(preview);
     }
 }

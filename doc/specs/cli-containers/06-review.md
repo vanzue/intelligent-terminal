@@ -40,8 +40,8 @@ who can run the model next. Review these scenarios before choosing a transport.
 ## Baseline: do not confuse CLI syntax with guarantees
 
 M0 reviewed the branch at `983da8d85` (code from `e81b04d2e`). Current
-[content retention](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1544),
-[owner shutdown](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1194)
+[content retention](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1596),
+[owner shutdown](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1198)
 and [control transfer](../../../src/cascadia/TerminalControl/TermControl.cpp#L515)
 are reusable, but none proves a cold headless start. In particular, the
 [current split caller](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L849)

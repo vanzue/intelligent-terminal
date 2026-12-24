@@ -34,7 +34,7 @@ does not restore an obsolete rectangle or undo a user's intervening resize.
 
 ## Destination identity
 
-[Window creation](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L304)
+[Window creation](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L308)
 can reuse an ID: close window 2 while 1 remains and the next window can be 2.
 A fresh lookup of `2` after approval is **not** revalidation.
 

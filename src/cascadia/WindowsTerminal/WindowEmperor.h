@@ -20,8 +20,10 @@ Abstract:
 #include <mutex>
 #include "../inc/WindowPersistence.h"
 #include "../inc/IndependentHost.h"
+#include "../inc/NotificationIconRegistration.h"
 
 class AppHost;
+class IslandWindow;
 struct TerminalProtocolComServer;
 
 class WindowEmperor
@@ -90,6 +92,9 @@ private:
     LRESULT _messageHandler(HWND window, UINT message, WPARAM wParam, LPARAM lParam) noexcept;
     void _createMessageWindow(const wchar_t* className);
     void _postQuitMessageIfNeeded();
+#ifdef _DEBUG
+    void _syncRecoveryWindow() noexcept;
+#endif
     safe_void_coroutine _showMessageBox(winrt::hstring message, bool error);
     void _notificationAreaMenuRequested(WPARAM wParam);
     void _notificationAreaMenuClicked(WPARAM wParam, LPARAM lParam);
@@ -123,10 +128,14 @@ private:
     UINT WM_TASKBARCREATED = 0;
     HMENU _currentWindowMenu = nullptr;
     static constexpr UINT _closeAllKeptTabsMenuId = 1;
-    bool _notificationIconShown = false;
+    Microsoft::Terminal::NotificationIconRegistration _iconRegistration;
     winrt::TerminalApp::ContentManager _keptManager{ nullptr };
     winrt::com_ptr<Microsoft::Terminal::IIndependentHost> _independentHost;
     winrt::Windows::System::DispatcherQueueTimer _quitRecheck{ nullptr };
+#ifdef _DEBUG
+    std::unique_ptr<IslandWindow> _recoveryWindow;
+    bool _updatingRecoveryWindow{};
+#endif
     bool _explicitQuit{};
     mutable std::mutex _keptPagesMutex;
     std::vector<winrt::TerminalApp::TerminalPage> _keptPages;

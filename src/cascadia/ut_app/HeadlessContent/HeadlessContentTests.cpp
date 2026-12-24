@@ -5,6 +5,7 @@
 #include "../../UnitTests_Control/MockControlSettings.h"
 #include "../../TerminalApp/ContentManager.h"
 #include "../../inc/IndependentHost.h"
+#include "../../inc/NotificationIconRegistration.h"
 #include "../../TerminalControl/HeadlessControl.h"
 #include "../../TerminalControl/HeadlessResize.h"
 #include "../../TerminalConnection/ConptyLaunch.h"
@@ -52,6 +53,8 @@ namespace TerminalAppUnitTests
         TEST_METHOD(OwnerResourceSoak);
         TEST_METHOD(OwnerReaderFailure);
         TEST_METHOD(OwnerQuitBarrier);
+        TEST_METHOD(OwnerRecoveryAdmission);
+        TEST_METHOD(IconRegistrationFailure);
         TEST_METHOD(OwnerResizeReservations);
         void _resourceStress(int cycles);
 
@@ -925,6 +928,111 @@ namespace TerminalAppUnitTests
             VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
             sampleResources(L"resizeReleased", cancel);
         }
+    }
+
+    void HeadlessContentTests::IconRegistrationFailure()
+    {
+        ::Microsoft::Terminal::NotificationIconRegistration icon;
+        std::vector<DWORD> calls;
+        DWORD fail = NIM_ADD;
+        const auto notify = [&](DWORD operation) {
+            calls.push_back(operation);
+            return operation != fail;
+        };
+        VERIFY_IS_FALSE(icon.Update(true, notify));
+        VERIFY_IS_FALSE(icon.Registered());
+        VERIFY_IS_TRUE(calls == std::vector<DWORD>{ NIM_ADD });
+        calls.clear();
+        fail = NIM_SETVERSION;
+        VERIFY_IS_FALSE(icon.Update(true, notify));
+        VERIFY_IS_FALSE(icon.Registered());
+        VERIFY_IS_TRUE((calls == std::vector<DWORD>{ NIM_ADD, NIM_SETVERSION, NIM_DELETE }));
+        calls.clear();
+        fail = MAXDWORD;
+        VERIFY_IS_FALSE(icon.Update(true, notify));
+        VERIFY_IS_TRUE(icon.Registered());
+        VERIFY_IS_FALSE(icon.Update(true, notify));
+        VERIFY_IS_TRUE((calls == std::vector<DWORD>{ NIM_ADD, NIM_SETVERSION }));
+        icon.TaskbarCreated();
+        VERIFY_IS_FALSE(icon.Registered());
+        calls.clear();
+        fail = NIM_ADD;
+        VERIFY_IS_FALSE(icon.Update(true, notify));
+        VERIFY_IS_FALSE(icon.Registered());
+        // A failed re-add does not cancel the need to recall hidden windows
+        // if the user subsequently disables the tray preference.
+        VERIFY_IS_TRUE(icon.Update(false, notify));
+        VERIFY_IS_FALSE(icon.Update(false, notify));
+        VERIFY_IS_TRUE(calls == std::vector<DWORD>{ NIM_ADD });
+        fail = MAXDWORD;
+        VERIFY_IS_FALSE(icon.Update(true, notify));
+        VERIFY_IS_TRUE(icon.Registered());
+        VERIFY_IS_TRUE(icon.Update(false, notify));
+        VERIFY_IS_FALSE(icon.Registered());
+        VERIFY_ARE_EQUAL(static_cast<DWORD>(NIM_DELETE), calls.back());
+    }
+
+    void HeadlessContentTests::OwnerRecoveryAdmission()
+    {
+        struct Route : winrt::implements<Route, ::Microsoft::Terminal::IIndependentRoute>
+        {
+            int allowedChecks{};
+            HRESULT STDMETHODCALLTYPE CheckRoute() noexcept override
+            {
+                return allowedChecks-- > 0 ? S_OK : S_FALSE;
+            }
+        };
+        Owner owner;
+        const auto route = winrt::make_self<Route>();
+        const auto host = owner.manager.as<::Microsoft::Terminal::IIndependentHost>();
+        VERIFY_ARE_EQUAL(RPC_E_WRONG_THREAD, host->EnablePreview(route.get()));
+#ifdef _DEBUG
+        Manager::IndependentStart denied;
+        Manager::IndependentStart live;
+        wil::shared_event ready;
+        owner.run([&] {
+            VERIFY_ARE_EQUAL(E_POINTER, host->EnablePreview(nullptr));
+            VERIFY_SUCCEEDED(host->EnablePreview(route.get()));
+            VERIFY_FAILED(host->EnablePreview(route.get()));
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            const auto start = [&] { return owner.manager->StartIndependent(*settings, recipe(L"fast exit"), 120, 40); };
+            VERIFY_THROWS_SPECIFIC(start(), wil::ResultException, [](const wil::ResultException& e) { return e.GetErrorCode() == HRESULT_FROM_WIN32(ERROR_NOT_READY); });
+            VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
+            VERIFY_ARE_EQUAL(S_FALSE, host->NeedsRecoveryWindow());
+            route->allowedChecks = 1; // Pass admission, lose the route before process handoff.
+            denied = start();
+            VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NOT_READY), denied.launch.result);
+            VERIFY_ARE_EQUAL(0u, denied.launch.rootPid);
+            VERIFY_ARE_EQUAL(0ull, denied.contentId);
+            VERIFY_IS_TRUE(owner.manager->IndependentSessions().empty());
+            VERIFY_ARE_EQUAL(S_FALSE, host->NeedsRecoveryWindow());
+        });
+        VERIFY_IS_TRUE(denied.released.wait(5000));
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            route->allowedChecks = 2;
+            live = owner.manager->StartIndependent(*settings, recipe(L"fast exit"), 120, 40);
+            VERIFY_ARE_EQUAL(S_OK, live.launch.result);
+            ready = finalized(owner.manager->TryLookupIndependent(live.launch.sessionId));
+        });
+        VERIFY_IS_TRUE(ready.wait(8000));
+        owner.run([&] {
+            VERIFY_ARE_EQUAL(S_OK, host->NeedsRecoveryWindow());
+            VERIFY_ARE_EQUAL(S_OK, host->BeginQuit());
+            VERIFY_ARE_EQUAL(S_FALSE, host->NeedsRecoveryWindow());
+            VERIFY_ARE_EQUAL(S_OK, host->FinishQuit(FALSE));
+            VERIFY_ARE_EQUAL(S_OK, host->NeedsRecoveryWindow());
+            route->allowedChecks = 1;
+            VERIFY_ARE_EQUAL(S_FALSE, host->NeedsRecoveryWindow());
+            VERIFY_ARE_EQUAL(live.contentId, owner.manager->TryLookupIndependent(live.launch.sessionId).Id());
+            VERIFY_IS_TRUE(owner.manager->CloseIndependent(live.launch.sessionId));
+            VERIFY_ARE_EQUAL(S_FALSE, host->NeedsRecoveryWindow());
+        });
+        VERIFY_IS_TRUE(live.released.wait(5000));
+        VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
+#else
+        owner.run([&] { VERIFY_ARE_EQUAL(E_NOTIMPL, host->EnablePreview(route.get())); });
+#endif
     }
 
     void HeadlessContentTests::OwnerRejectsBeforeLaunch()

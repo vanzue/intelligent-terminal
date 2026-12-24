@@ -15,6 +15,10 @@
 #include <propvarutil.h>
 
 #include "AppHost.h"
+#ifdef _DEBUG
+#include "IslandWindow.h"
+#include "PreviewRoute.h"
+#endif
 #include "TerminalProtocolComServer.h"
 #include "../inc/TerminalProtocolEnvironment.h"
 #include "resource.h"
@@ -824,7 +828,7 @@ void WindowEmperor::HandleCommandlineArgs(int nCmdShow)
     _finalizeSessionPersistence();
     _app.Logic().ShutdownBackgroundServices();
 
-    if (_notificationIconShown)
+    if (_iconRegistration.Registered())
     {
         Shell_NotifyIconW(NIM_DELETE, &_notificationIcon);
     }
@@ -1194,6 +1198,13 @@ void WindowEmperor::RequestQuitAll()
 void WindowEmperor::_postQuitMessageIfNeeded()
 {
     _assertIsMainThread();
+    // Even with another keep-alive (e.g. a kept tab), don't leave independent
+    // content without a local management route after the last host closes.
+    if (!_explicitQuit && _independentHost && _windowCount == 0 && _independentHost->HasIndependentLifetime() == S_OK)
+    {
+        _quitRecheck.Start();
+        return;
+    }
     if (!_explicitQuit && (_messageBoxCount > 0 || _windowCount > 0 ||
                            (_keptManager && _keptManager.HasKeptSessions()) ||
                            _app.Logic().Settings().GlobalSettings().AllowHeadless()))
@@ -1211,6 +1222,61 @@ void WindowEmperor::_postQuitMessageIfNeeded()
     PostQuitMessage(0);
 }
 
+#ifdef _DEBUG
+void WindowEmperor::_syncRecoveryWindow() noexcept
+try
+{
+    _assertIsMainThread();
+    if (_updatingRecoveryWindow)
+    {
+        return;
+    }
+    _updatingRecoveryWindow = true;
+    const auto reset = wil::scope_exit([this]() noexcept { _updatingRecoveryWindow = false; });
+    const auto needed = [this] {
+        return !_explicitQuit && !_windowCount && _windows.empty() && _independentHost->NeedsRecoveryWindow() == S_OK;
+    };
+    if (!needed())
+    {
+        _recoveryWindow.reset();
+        return;
+    }
+    if (_recoveryWindow)
+    {
+        return;
+    }
+
+    // This is a visible management surface only, never an AppHost or a
+    // persisted window. Creating it must not run the default profile, replay
+    // a command, or create a tab, a terminal control or a new connection.
+    winrt::com_ptr<::IUnknown> panel;
+    const auto result = _independentHost->CreateRecoveryPanel(panel.put());
+    THROW_IF_FAILED(result);
+    if (result == S_FALSE)
+    {
+        return;
+    }
+    auto recovery = std::make_unique<IslandWindow>();
+    recovery->MakeWindow();
+    const auto hwnd = recovery->GetHandle();
+    THROW_LAST_ERROR_IF_NULL(hwnd);
+    recovery->Initialize();
+    recovery->SetContent(panel.as<winrt::Windows::UI::Xaml::UIElement>());
+    recovery->WindowCloseButtonClicked([hwnd] { ShowWindow(hwnd, SW_SHOWMINNOACTIVE); });
+    SetWindowTextW(hwnd, L"Background terminal recovery");
+    const auto dpi = GetDpiForWindow(hwnd);
+    THROW_IF_WIN32_BOOL_FALSE(SetWindowPos(hwnd, nullptr, 0, 0, MulDiv(620, dpi, 96), MulDiv(380, dpi, 96), SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER));
+    recovery->OnAppInitialized();
+    // XAML setup can pump messages. A handoff, repair or Quit may have won.
+    if (needed())
+    {
+        _recoveryWindow = std::move(recovery);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+}
+CATCH_LOG()
+#endif
+
 void WindowEmperor::_setupKeptSessions()
 {
     _keptManager = _app.Logic().ContentManager();
@@ -1225,8 +1291,12 @@ void WindowEmperor::_setupKeptSessions()
             _quitRecheck = _keptDispatcher.CreateTimer();
             _quitRecheck.IsRepeating(false);
             _quitRecheck.Interval(250ms);
-            _quitRecheck.Tick([this](auto&&, auto&&) { _postQuitMessageIfNeeded(); });
-            winrt::check_hresult(_independentHost->EnablePreview());
+            _quitRecheck.Tick([this](auto&&, auto&&) {
+                _syncRecoveryWindow();
+                _postQuitMessageIfNeeded();
+            });
+            const auto route = winrt::make_self<PreviewRoute>(_window.get());
+            winrt::check_hresult(_independentHost->EnablePreview(route.get()));
         }
     }
 #endif
@@ -1540,7 +1610,7 @@ LRESULT WindowEmperor::_messageHandler(HWND window, UINT const message, WPARAM c
             // message at runtime.
             if (message == WM_TASKBARCREATED)
             {
-                _notificationIconShown = false;
+                _iconRegistration.TaskbarCreated();
                 _checkWindowsForNotificationIcon();
                 return 0;
             }
@@ -2080,26 +2150,12 @@ void WindowEmperor::_checkWindowsForNotificationIcon()
         }
     }
 
-    if (_notificationIconShown == needsIcon)
+    if (_iconRegistration.Update(needsIcon, [this](DWORD operation) { return Shell_NotifyIconW(operation, &_notificationIcon); }))
     {
-        return;
-    }
-
-    if (needsIcon)
-    {
-        Shell_NotifyIconW(NIM_ADD, &_notificationIcon);
-        Shell_NotifyIconW(NIM_SETVERSION, &_notificationIcon);
-    }
-    else
-    {
-        Shell_NotifyIconW(NIM_DELETE, &_notificationIcon);
-        // If we no longer want the tray icon, but we did have one, then quick
-        // re-summon all our windows, so they don't get lost when the icon
-        // disappears forever.
+        // Recall hidden windows even if Explorer lost the old icon and the
+        // latest attempt to register it failed.
         _summonAllWindows();
     }
-
-    _notificationIconShown = needsIcon;
 }
 
 #pragma endregion

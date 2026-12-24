@@ -5,6 +5,9 @@
 #include "ContentManager.h"
 #include "ContentManager.g.cpp"
 #include "TerminalPage.h"
+#ifdef _DEBUG
+#include "IndependentPreview.h"
+#endif
 #include "../inc/AgentRegistry.h"
 #include "../inc/HeadlessLifetime.h"
 #include "../TerminalControl/HeadlessResize.h"
@@ -91,14 +94,59 @@ namespace winrt::TerminalApp::implementation
         return _independentLedger->usage;
     }
 
-    HRESULT STDMETHODCALLTYPE ContentManager::EnablePreview() noexcept
+    HRESULT STDMETHODCALLTYPE ContentManager::EnablePreview(::Microsoft::Terminal::IIndependentRoute* route) noexcept
     try
     {
         _CheckThread();
+        RETURN_HR_IF_NULL(E_POINTER, route);
 #ifdef _DEBUG
-        // Only the unpackaged preview host calls this, before creating pages.
-        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, _admission != Admission::Open || _previewEnabled);
-        _previewEnabled = true;
+        // Install even an unavailable route: the management list must remain
+        // usable, but admission will fail closed until the host can recover.
+        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, _admission != Admission::Open || _previewRoute);
+        _previewRoute.copy_from(route);
+        return S_OK;
+#else
+        return E_NOTIMPL;
+#endif
+    }
+    CATCH_RETURN()
+
+    HRESULT STDMETHODCALLTYPE ContentManager::NeedsRecoveryWindow() noexcept
+    try
+    {
+        _CheckThread();
+        if (!_previewRoute || _admission != Admission::Open || PreviewReachable())
+        {
+            return S_FALSE;
+        }
+        // Cleanup and pending admission hold a lifetime, but neither provides
+        // an actionable row. Never show an empty emergency window for them.
+        const auto now = GetTickCount64();
+        std::lock_guard lock{ _mutex };
+        for (const auto& [id, slot] : _independent)
+        {
+            if (slot.phase == IndependentPhase::Available && !_expired(slot.finalizedAtMs, now))
+            {
+                return S_OK;
+            }
+        }
+        return S_FALSE;
+    }
+    CATCH_RETURN()
+
+    HRESULT STDMETHODCALLTYPE ContentManager::CreateRecoveryPanel(::IUnknown** panel) noexcept
+    try
+    {
+        RETURN_HR_IF_NULL(E_POINTER, panel);
+        *panel = nullptr;
+        _CheckThread();
+#ifdef _DEBUG
+        const auto needed = NeedsRecoveryWindow();
+        if (needed != S_OK)
+        {
+            return needed;
+        }
+        IndependentPreview::RecoveryPanel(*this).as<::IUnknown>().copy_to(panel);
         return S_OK;
 #else
         return E_NOTIMPL;
@@ -201,6 +249,7 @@ namespace winrt::TerminalApp::implementation
         THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _startingIndependent || _admission != Admission::Open);
         _startingIndependent = true;
         const auto finish = wil::scope_exit([this]() noexcept { _startingIndependent = false; });
+        THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_NOT_READY), _previewRoute && !PreviewReachable());
         THROW_HR_IF(E_INVALIDARG, !settings || !recipe || !winrt::unbox_value_or<bool>(recipe.TryLookup(L"applicationOutputOnly"), false));
         const auto history = settings.as<Microsoft::Terminal::Core::ICoreSettings>().HistorySize();
         THROW_HR_IF(E_INVALIDARG, !columns || columns > SHRT_MAX || !rows || rows > SHRT_MAX || history < 0 || history > SHRT_MAX);
@@ -269,6 +318,9 @@ namespace winrt::TerminalApp::implementation
         HRESULT startResult = S_OK;
         try
         {
+            // Grid allocation and registration can take time. Recheck at the
+            // last reversible point, outside both registry and grid locks.
+            THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_NOT_READY), _previewRoute && !PreviewReachable());
             connection.Start();
         }
         catch (...)
@@ -450,7 +502,7 @@ namespace winrt::TerminalApp::implementation
         try
         {
             const auto connection = cleanup->content.Core().Connection();
-            if (connection && connection.State() < ConnectionState::Closed)
+            if (connection && connection.State() == ConnectionState::Connected)
             {
                 const auto drain = connection.as<IConptyDrain>();
                 LOG_IF_FAILED(drain->CancelAndWait(5000));

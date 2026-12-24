@@ -6,7 +6,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $Executable,
-    [switch] $WaitForExpiry
+    [switch] $WaitForExpiry,
+    [switch] $Recovery
 )
 $ErrorActionPreference = 'Stop'
 $Executable = (Resolve-Path -LiteralPath $Executable).Path
@@ -26,6 +27,36 @@ public static class PreviewWindows {
     [DllImport("user32.dll")] private static extern bool EnumWindows(Callback callback, IntPtr p);
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr h, StringBuilder name, int length);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern uint RegisterWindowMessage(string name);
+    [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr result);
+    [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr h, int command);
+    public static bool Restore(int owner) {
+        var hosts = Hosts(owner);
+        return hosts.Length == 1 && IsIconic(hosts[0]) && ShowWindowAsync(hosts[0], 4); // SW_SHOWNOACTIVATE
+    }
+    public static bool IsForeground(int owner) {
+        int pid;
+        return GetWindowThreadProcessId(GetForegroundWindow(), out pid) != 0 && pid == owner;
+    }
+    public static bool TaskbarCreated(int owner) {
+        var msg = RegisterWindowMessage("TaskbarCreated");
+        if (msg == 0) return false;
+        bool sent = false;
+        EnumWindows((h, unused) => {
+            int pid;
+            GetWindowThreadProcessId(h, out pid);
+            if (pid != owner) return true;
+            var name = new StringBuilder(128);
+            GetClassName(h, name, name.Capacity);
+            if (!name.ToString().StartsWith("Windows Terminal Dev ", StringComparison.Ordinal)) return true;
+            IntPtr result;
+            sent = SendMessageTimeout(h, msg, IntPtr.Zero, IntPtr.Zero, 0x22, 5000, out result) != IntPtr.Zero;
+            return false;
+        }, IntPtr.Zero);
+        return sent;
+    }
     public static IntPtr[] Hosts(int owner) {
         var result = new List<IntPtr>();
         EnumWindows((h, unused) => {
@@ -104,7 +135,117 @@ function Start-Counter([switch]$Brief, [string]$Except) {
     return $sample
 }
 
-$scenarios = @('Reopen', 'Quit')
+function Deny-PreviewReopen {
+    Assert-Owner
+    # A real, temporary sharing violation on this disposable image only. Never
+    # rename an executable, change permissions or stop the desktop shell.
+    $file = [IO.File]::Open($Executable, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+    try {
+        try {
+            $probe = [IO.File]::OpenRead($Executable)
+            $probe.Dispose()
+            throw 'The image was still readable.'
+        } catch [IO.IOException] {
+            if (($_.Exception.HResult -band 0xffff) -ne 32) { throw }
+        }
+        # Verify the actual activation boundary as well as ordinary file I/O.
+        # Avoid shell error dialogs and never pass a command to the launcher.
+        $info = [Diagnostics.ProcessStartInfo]::new($Executable)
+        $info.UseShellExecute = $false
+        $info.WorkingDirectory = $layout
+        try {
+            $unexpected = [Diagnostics.Process]::Start($info)
+            $null = $unexpected.WaitForExit(15000)
+            throw 'The launcher could still start while the image was locked.'
+        } catch [ComponentModel.Win32Exception] {
+            if ($_.Exception.NativeErrorCode -ne 32) { throw }
+        }
+        return $file
+    } catch { $file.Dispose(); throw }
+}
+function Test-Recovery([bool]$Repair) {
+    Wait-Preview 'the normal preview' { Find-Preview 'HeadlessStart' } | Out-Null
+    $denied = Deny-PreviewReopen
+    try {
+        Wait-Preview 'both launch buttons disabled during recovery loss' {
+            $start = Find-Preview 'HeadlessStart'
+            $brief = Find-Preview 'HeadlessBrief'
+            $status = Find-Preview 'HeadlessStatus'
+            $start -and $brief -and !$start.Current.IsEnabled -and !$brief.Current.IsEnabled -and $status.Current.Name -match 'Recovery unavailable'
+        } | Out-Null
+        if (Get-Counter) { throw 'Unexpected work while recovery was unavailable.' }
+    } finally { $denied.Dispose() }
+    Wait-Preview 'admission after recovery' { (Find-Preview 'HeadlessStart').Current.IsEnabled } | Out-Null
+    $before = Start-Counter
+    $child = Get-Process -Id $before.Root
+    $denied = $null
+    try {
+        # Exercise both orders: lose the route with a live page or lose it
+        # after the final host has gone. Neither case can create a new shell.
+        if ($Repair) {
+            $short = Start-Counter -Brief -Except $before.Session
+            $shortProcess = Get-Process -Id $short.Root
+            $denied = Deny-PreviewReopen
+            Wait-Preview 'disabled admission with live work' {
+                $start = Find-Preview 'HeadlessStart'
+                $start -and !$start.Current.IsEnabled -and (Find-Preview "HeadlessClose-$($before.Session)")
+            } | Out-Null
+        }
+        Assert-Owner
+        $owner.Refresh()
+        if (!$owner.CloseMainWindow()) { throw 'Could not close last window.' }
+        if (!$Repair) {
+            Wait-Preview 'zero hosts before loss' { [PreviewWindows]::Hosts($owner.Id).Count -eq 0 } | Out-Null
+            $denied = Deny-PreviewReopen
+        }
+        if (![PreviewWindows]::TaskbarCreated($owner.Id)) { throw 'Could not notify the owned handoff window.' }
+        Wait-Preview 'management-only fallback' { Find-Preview 'HeadlessRecovery' } | Out-Null
+        if ([PreviewWindows]::IsForeground($owner.Id)) { throw 'Fallback stole foreground.' }
+        if ((Find-Preview 'HeadlessStart') -or (Find-Preview 'HeadlessBrief')) { throw 'Fallback admitted launches.' }
+        $root = [Windows.Automation.AutomationElement]::FromHandle([PreviewWindows]::Hosts($owner.Id)[0])
+        $term = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ClassNameProperty, 'TermControl')
+        if ($root.FindFirst([Windows.Automation.TreeScope]::Descendants, $term)) { throw 'Recovery created a terminal view.' }
+        $active = Wait-Preview 'an advancing counter in fallback' {
+            $row = if ($Repair) { Get-Counter -Except $short.Session } else { Get-Counter }
+            if ($row -and $row.Count -gt $before.Count) { $row }
+        }
+        if ($child.HasExited -or $active.Root -ne $before.Root -or $active.Session -ne $before.Session) { throw 'Recovery retargeted the worker.' }
+        Write-Host "Recovery owner $($owner.Id), same session and PID, counter $($active.Count)"
+        if ($Repair) {
+            if (!$shortProcess.WaitForExit(20000) -or $shortProcess.ExitCode) { throw 'Brief counter failed during recovery.' }
+            $finished = Wait-Preview 'final screen during recovery' {
+                $row = Get-Counter -Except $before.Session
+                if ($row -and $row.State -eq 'Finished') { $row }
+            }
+            if ($finished.Root -ne $short.Root -or $finished.Session -ne $short.Session -or $finished.Count -ne 10) { throw 'Wrong final screen during recovery.' }
+            Invoke-Preview "HeadlessClose-$($short.Session)"
+            Wait-Preview 'only the chosen final record removed' { !(Find-Preview "HeadlessClose-$($short.Session)") -and (Find-Preview "HeadlessClose-$($before.Session)") } | Out-Null
+            Write-Host 'Recovery retained counter 10 and closed only that finished row.'
+        } else {
+            $owner.Refresh()
+            if (!$owner.CloseMainWindow()) { throw 'Recovery window could not be minimized.' }
+            Wait-Preview 'X minimizes without disposing recovery' {
+                $handles = [PreviewWindows]::Hosts($owner.Id)
+                $handles.Count -eq 1 -and [PreviewWindows]::IsIconic($handles[0])
+            } | Out-Null
+            if ($child.HasExited -or ![PreviewWindows]::Restore($owner.Id)) { throw 'Lost minimized recovery surface.' }
+            Invoke-Preview "HeadlessClose-$($before.Session)"
+            if (!$child.WaitForExit(10000) -or !$owner.WaitForExit(15000)) { throw 'Fallback close did not release the owner.' }
+        }
+    } finally { if ($denied) { $denied.Dispose() } }
+    if ($Repair) {
+        Wait-Preview 'return to zero hosts on repair' { [PreviewWindows]::Hosts($owner.Id).Count -eq 0 } | Out-Null
+        $handoff = Start-Process $Executable -WorkingDirectory $layout -PassThru
+        if (!$handoff.WaitForExit(15000) -or $handoff.ExitCode) { throw 'Handoff failed after repair.' }
+        $after = Wait-Preview 'normal preview after repair' { Get-Counter }
+        if ($child.HasExited -or $after.Root -ne $before.Root -or $after.Session -ne $before.Session) { throw 'Repair replaced the terminal.' }
+        Wait-Preview 'admission after handoff' { (Find-Preview 'HeadlessStart').Current.IsEnabled } | Out-Null
+        Invoke-Preview "HeadlessClose-$($before.Session)"
+        if (!$child.WaitForExit(10000) -or !$owner.CloseMainWindow()) { throw 'Close after repair failed.' }
+    }
+}
+
+$scenarios = if ($Recovery) { @('RecoveryClose', 'RecoveryRepair') } else { @('Reopen', 'Quit') }
 if ($WaitForExpiry) { $scenarios += 'Expiry' }
 foreach ($scenario in $scenarios) {
     if (Get-Process WindowsTerminal -ErrorAction SilentlyContinue | Where-Object Path -eq $Executable) { throw 'Layout is already in use.' }
@@ -113,6 +254,12 @@ foreach ($scenario in $scenarios) {
         # Get-Process can return an empty image path during initial loader work.
         # Wait on our own process handle before checking the PID and path.
         if (!$owner.WaitForInputIdle(20000)) { throw 'Preview did not initialize its message loop.' }
+        if ($scenario -like 'Recovery*') {
+            Test-Recovery ($scenario -eq 'RecoveryRepair')
+            if (!$owner.WaitForExit(15000) -or $owner.ExitCode) { throw 'Recovery owner did not exit normally.' }
+            Write-Host "$scenario passed."
+            continue
+        }
         $before = Start-Counter -Brief:($scenario -eq 'Expiry')
         $child = Get-Process -Id $before.Root
         if ($scenario -eq 'Expiry') {
@@ -129,6 +276,7 @@ foreach ($scenario in $scenarios) {
             Assert-Owner
             if (!$owner.CloseMainWindow()) { throw 'Preview did not accept window close.' }
             Wait-Preview 'zero Terminal hosts including hidden ones' { [PreviewWindows]::Hosts($owner.Id).Count -eq 0 } | Out-Null
+            if (![PreviewWindows]::TaskbarCreated($owner.Id)) { throw 'Could not notify the owned handoff window.' }
             if (!$shortProcess.WaitForExit(20000) -or $shortProcess.ExitCode) { throw 'Short counter did not finish while windowless.' }
             Assert-Owner
             if ($child.HasExited -or [PreviewWindows]::Hosts($owner.Id).Count) { throw 'Failed zero-window interval.' }

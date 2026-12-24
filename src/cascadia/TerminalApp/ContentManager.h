@@ -74,8 +74,11 @@ namespace winrt::TerminalApp::implementation
         bool CloseIndependent(const winrt::guid& sessionId);
         IndependentUsage IndependentCharges() const;
         std::vector<winrt::guid> IndependentSessions() const;
-        bool PreviewEnabled() const noexcept { return _previewEnabled; }
-        HRESULT STDMETHODCALLTYPE EnablePreview() noexcept override;
+        bool PreviewEnabled() const noexcept { return static_cast<bool>(_previewRoute); }
+        bool PreviewReachable() const noexcept { return _previewRoute && _previewRoute->CheckRoute() == S_OK; }
+        HRESULT STDMETHODCALLTYPE EnablePreview(::Microsoft::Terminal::IIndependentRoute* route) noexcept override;
+        HRESULT STDMETHODCALLTYPE NeedsRecoveryWindow() noexcept override;
+        HRESULT STDMETHODCALLTYPE CreateRecoveryPanel(::IUnknown** panel) noexcept override;
         HRESULT STDMETHODCALLTYPE HasIndependentLifetime() noexcept override;
         HRESULT STDMETHODCALLTYPE BeginQuit() noexcept override;
         HRESULT STDMETHODCALLTYPE FinishQuit(BOOL confirmed) noexcept override;
@@ -300,7 +303,7 @@ namespace winrt::TerminalApp::implementation
         };
         Admission _admission{ Admission::Open };
         bool _startingIndependent{};
-        bool _previewEnabled{};
+        winrt::com_ptr<::Microsoft::Terminal::IIndependentRoute> _previewRoute;
         struct IndependentReservation;
         enum class IndependentPhase
         {
