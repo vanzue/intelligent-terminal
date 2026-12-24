@@ -216,7 +216,7 @@ different binary at the same path.
   Quit. At zero normal windows the existing dispatcher recheck also checks the
   route, even if another keep-alive would prevent automatic quit.
 - On loss with actionable work, [WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1226)
-  creates one visible, non-activating `IslandWindow` containing the [same list](../../../src/cascadia/TerminalApp/IndependentPreview.h#L168).
+  creates one visible, non-activating `IslandWindow` containing the [same list](../../../src/cascadia/TerminalApp/IndependentPreview.h#L179).
   It has no `AppHost`, `TerminalPage`, tab, shell, `TermControl` or launch
   button. It is not a persisted window or a new lifetime reason. Recheck after
   XAML setup, which can pump messages. Closing this surface minimizes it;
@@ -253,12 +253,33 @@ raises `Closed` before closing the core, and the [ordinary close handler](../../
 can remove the table entry then. For managed content keep the lifetime reference
 and charges until callbacks, I/O and presentation resources are released.
 
+### Managed output limits
+
+The [M1.2f checks](12-validation-and-proof.md#m12f-managed-output-limits)
+cover two kinds of growth that the cell ledger cannot track. The managed
+control opts into these limits before native startup. They are not profile
+settings or restrictions on ordinary terminals.
+
+| Resource | Bound in this experiment | Release or refusal |
+| --- | --- | --- |
+| One continuous VT sequence | 65,536 input UTF-16 units, including introducer and terminator, across reads | Returning to ground starts a new interval. Refuse the next unit beyond the limit and discard the partial OSC body and passthrough cache. Plain output and multiple independent sequences do not share this allowance. |
+| Hyperlink table | 4,096 live entries and 1 MiB of UTF-16 URI and stored custom-key text per text buffer | Reusing an identical custom link is free. Removing a mapping refunds its text once. Reflow carries the charge into the replacement. Active alternate and background DEC page buffers have their own limits. |
+
+Exhaustion stops interpretation for this incarnation. It cannot turn the
+suffix into commands or a new screen. A live process can remain: the pipe
+continues draining and explicit Close stays available. A clean transport EOF
+cannot overrule the parser result. These are logical limits, not resident-byte
+ceilings. The fragmented sequence and decoded OSC may coexist; old and new
+maps can overlap during reflow. String capacity, map overhead, background page
+storage, grapheme and attribute expansion and decoded images require separate
+accounting before general admission.
+
 ### Buffer reservations
 
 `columns × (history + 2 × rows)` is the **initial** cost only: main capacity
 plus space for one alternate screen. Never recompute the owner's outstanding
-charge from the visible dimensions. [UserResize](../../../src/cascadia/TerminalCore/Terminal.cpp#L322)
-can leave the old main buffer alive until [return to the main screen](../../../src/cascadia/TerminalCore/TerminalApi.cpp#L463).
+charge from the visible dimensions. [UserResize](../../../src/cascadia/TerminalCore/Terminal.cpp#L326)
+can leave the old main buffer alive until [return to the main screen](../../../src/cascadia/TerminalCore/TerminalApi.cpp#L467).
 [TextBuffer](../../../src/buffer/out/textBuffer.cpp#L92) reserves capacity and
 commits memory separately.
 
@@ -273,7 +294,7 @@ commits memory separately.
    temporary buffers. A smaller viewport, `Closed` event or failed resize is
    not a release. Retiring records remain charged until cleanup completes.
 
-The [M1.2d budget callback](../../../src/cascadia/TerminalCore/Terminal.cpp#L539)
+The [M1.2d budget callback](../../../src/cascadia/TerminalCore/Terminal.cpp#L543)
 uses the original primary viewport and history, not the scroll position or
 reloaded profile. For each record let `M` be resident primary capacity, `A`
 the current alternate (zero when inactive), `P` the proposed primary if it

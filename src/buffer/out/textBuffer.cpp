@@ -2961,12 +2961,78 @@ void TextBuffer::Reflow(TextBuffer& oldBuffer, TextBuffer& newBuffer, const View
     newCursor.SetPosition(newCursorPos);
 }
 
+static std::wstring _hyperlinkKey(const std::wstring_view uri, const std::wstring_view id)
+{
+    // Include the URL in the custom ID - GH#7698.
+    std::wstring key{ id };
+    key += L"%" + std::to_wstring(til::hash(uri));
+    return key;
+}
+
+void TextBuffer::EnableHyperlinkLimits()
+{
+    THROW_HR_IF(E_ILLEGAL_METHOD_CALL, !_hyperlinkMap.empty() || !_hyperlinkCustomIdMap.empty());
+    _limitHyperlinks = true;
+}
+
+uint16_t TextBuffer::RegisterHyperlink(const std::wstring_view uri, const std::wstring_view id)
+{
+    if (!_limitHyperlinks)
+    {
+        const auto numericId = GetHyperlinkId(uri, id);
+        AddHyperlinkToMap(uri, numericId);
+        return numericId;
+    }
+
+    // Charge retained UTF-16 values and keys, not lifetime traffic. Bound
+    // entry count separately because short strings also allocate map nodes.
+    constexpr size_t maxUnits = 1024 * 1024 / sizeof(wchar_t);
+    constexpr size_t maxEntries = 4096;
+    if (uri.size() > maxUnits || id.size() > maxUnits)
+    {
+        return 0;
+    }
+    auto key = id.empty() ? std::wstring{} : _hyperlinkKey(uri, id);
+    if (!key.empty())
+    {
+        if (const auto it = _hyperlinkCustomIdMap.find(key); it != _hyperlinkCustomIdMap.end())
+        {
+            // Never repoint an already displayed cell at a different URI.
+            return _hyperlinkMap.at(it->second) == uri ? it->second : 0;
+        }
+    }
+    const auto remaining = maxUnits - _hyperlinkUnits;
+    if (_hyperlinkMap.size() >= maxEntries || uri.size() > remaining || key.size() > remaining - uri.size())
+    {
+        return 0;
+    }
+
+    // At most maxEntries IDs are occupied. Skip zero and live IDs on wrap.
+    while (!_currentHyperlinkId || _hyperlinkMap.contains(_currentHyperlinkId))
+    {
+        ++_currentHyperlinkId;
+    }
+    const auto numericId = _currentHyperlinkId;
+    const auto cost = gsl::narrow_cast<uint32_t>(uri.size() + key.size());
+    const auto inserted = _hyperlinkMap.emplace(numericId, uri);
+    if (!key.empty())
+    {
+        auto undo = wil::scope_exit([&]() noexcept { _hyperlinkMap.erase(inserted.first); });
+        _hyperlinkCustomIdMap.emplace(std::move(key), numericId);
+        undo.release();
+    }
+    _hyperlinkUnits += cost;
+    ++_currentHyperlinkId;
+    return numericId;
+}
+
 // Method Description:
 // - Adds or updates a hyperlink in our hyperlink table
 // Arguments:
 // - The hyperlink URI, the hyperlink id (could be new or old)
 void TextBuffer::AddHyperlinkToMap(std::wstring_view uri, uint16_t id)
 {
+    THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _limitHyperlinks);
     _hyperlinkMap[id] = uri;
 }
 
@@ -2989,6 +3055,7 @@ std::wstring TextBuffer::GetHyperlinkUriFromId(uint16_t id) const
 // - The internal hyperlink ID
 uint16_t TextBuffer::GetHyperlinkId(std::wstring_view uri, std::wstring_view id)
 {
+    THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _limitHyperlinks);
     uint16_t numericId = 0;
     if (id.empty())
     {
@@ -2999,10 +3066,7 @@ uint16_t TextBuffer::GetHyperlinkId(std::wstring_view uri, std::wstring_view id)
     else
     {
         // assign _currentHyperlinkId if the custom id does not already exist
-        std::wstring newId{ id };
-        // hash the URL and add it to the custom ID - GH#7698
-        newId += L"%" + std::to_wstring(til::hash(uri));
-        const auto result = _hyperlinkCustomIdMap.emplace(newId, _currentHyperlinkId);
+        const auto result = _hyperlinkCustomIdMap.emplace(_hyperlinkKey(uri, id), _currentHyperlinkId);
         if (result.second)
         {
             // the custom id did not already exist
@@ -3025,11 +3089,22 @@ uint16_t TextBuffer::GetHyperlinkId(std::wstring_view uri, std::wstring_view id)
 // - The ID of the hyperlink to be removed
 void TextBuffer::RemoveHyperlinkFromMap(uint16_t id) noexcept
 {
-    _hyperlinkMap.erase(id);
+    if (const auto it = _hyperlinkMap.find(id); it != _hyperlinkMap.end())
+    {
+        if (_limitHyperlinks)
+        {
+            _hyperlinkUnits -= gsl::narrow_cast<uint32_t>(it->second.size());
+        }
+        _hyperlinkMap.erase(it);
+    }
     for (const auto& customIdPair : _hyperlinkCustomIdMap)
     {
         if (customIdPair.second == id)
         {
+            if (_limitHyperlinks)
+            {
+                _hyperlinkUnits -= gsl::narrow_cast<uint32_t>(customIdPair.first.size());
+            }
             _hyperlinkCustomIdMap.erase(customIdPair.first);
             break;
         }
@@ -3062,9 +3137,12 @@ std::wstring TextBuffer::GetCustomIdFromId(uint16_t id) const
 // - The other buffer
 void TextBuffer::CopyHyperlinkMaps(const TextBuffer& other)
 {
+    THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _limitHyperlinks && !other._limitHyperlinks);
     _hyperlinkMap = other._hyperlinkMap;
     _hyperlinkCustomIdMap = other._hyperlinkCustomIdMap;
     _currentHyperlinkId = other._currentHyperlinkId;
+    _limitHyperlinks = other._limitHyperlinks;
+    _hyperlinkUnits = other._hyperlinkUnits;
 }
 
 // Searches through the entire (committed) text buffer for `needle` and returns the coordinates in absolute coordinates.

@@ -421,6 +421,10 @@ void Terminal::UseAlternateScreenBuffer(const TextAttribute& attrs)
 
     // Create a new alt buffer
     _altBuffer = std::make_unique<TextBuffer>(size, attrs, cursorSize, true, _mainBuffer->GetRenderer());
+    if (_exchangeCells)
+    {
+        _altBuffer->EnableHyperlinkLimits();
+    }
     _altBufferSize = size;
     _mainBuffer->SetAsActiveBuffer(false);
 

@@ -1869,6 +1869,36 @@ void StateMachine::_EventSosPmApcString(const wchar_t /*wch*/) noexcept
 // - <none>
 void StateMachine::ProcessCharacter(const wchar_t wch)
 {
+    if (_exceededLimit != OutputLimit::None)
+    {
+        return;
+    }
+    if (_outputSequenceLimit)
+    {
+        if (_state == VTStates::Ground)
+        {
+            _outputSequenceLength = 0;
+        }
+        if (_outputSequenceLength == _outputSequenceLimit)
+        {
+            // Never dispatch a truncated OSC, complete a pending DCS, or
+            // reinterpret the tail as printable text. Only a fresh parser can
+            // accept output again. Drop both copies of a fragmented sequence.
+            _exceededLimit = OutputLimit::Sequence;
+            _ActionClear();
+            std::wstring{}.swap(_oscString);
+            _cachedSequence.reset();
+            _onCsiCompleteCallback = nullptr;
+            _trace.ClearSequenceTrace();
+            return;
+        }
+        ++_outputSequenceLength;
+    }
+    _processCharacter(wch);
+}
+
+void StateMachine::_processCharacter(const wchar_t wch)
+{
     if (_state == VTStates::OscParam && !_isEngineForInput &&
         !(_isC1ControlCharacter(wch) && _parserMode.test(Mode::AcceptC1)) &&
         _oscPrefixLength <= ProgramStatus::MaximumSequenceLength)
@@ -1917,8 +1947,8 @@ void StateMachine::ProcessCharacter(const wchar_t wch)
         // sequences, we ignore these characters by default.
         if (_parserMode.test(Mode::AcceptC1))
         {
-            ProcessCharacter(AsciiChars::ESC);
-            ProcessCharacter(_c1To7Bit(wch));
+            _processCharacter(AsciiChars::ESC);
+            _processCharacter(_c1To7Bit(wch));
         }
     }
     // Don't go to escape from the OSC string/param states - ESC can be used to terminate OSC strings.
@@ -1992,6 +2022,10 @@ void StateMachine::ProcessCharacter(const wchar_t wch)
 // - true if the engine successfully handled the string.
 bool StateMachine::FlushToTerminal()
 {
+    if (_exceededLimit != OutputLimit::None)
+    {
+        return false;
+    }
     auto success{ true };
 
     if (success && _cachedSequence.has_value())
@@ -2030,6 +2064,10 @@ bool StateMachine::FlushToTerminal()
 // - <none>
 void StateMachine::ProcessString(const std::wstring_view string)
 {
+    if (_exceededLimit != OutputLimit::None)
+    {
+        return;
+    }
     size_t i = 0;
     _currentString = string;
     _runOffset = 0;
@@ -2077,6 +2115,10 @@ void StateMachine::ProcessString(const std::wstring_view string)
             _processingLastCharacter = i + 1 >= string.size();
             // If we're processing characters individually, send it to the state machine.
             ProcessCharacter(til::at(string, i));
+            if (_exceededLimit != OutputLimit::None)
+            {
+                return;
+            }
             ++i;
         } while (i < string.size() && _state != VTStates::Ground);
     }

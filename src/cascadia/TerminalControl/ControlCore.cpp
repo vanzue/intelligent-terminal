@@ -795,6 +795,11 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         }
         auto observers = std::make_shared<HeadlessVtQueue>(_reservation);
         _initializeGridUnderLock(cells, history);
+        if (_reservation)
+        {
+            // Ordinary controls keep the legacy parser behavior.
+            _terminal->GetStateMachine().SetOutputSequenceLimit(IHeadlessControl::MaxSequenceUnits);
+        }
         _headlessVt = std::move(observers);
         _renderer->EnableRetainedState(now);
         _initializedTerminal.store(true, std::memory_order_relaxed);
@@ -854,7 +859,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         {
             _responseState = TerminalConnection::ConnectionState::Failed;
             _pendingResponses.clear();
-            _drainStatus.store(TerminalConnection::DrainStatus::DeliveryFailed);
+            // A parser refusal during the unlocked handoff is more specific.
+            auto expected = TerminalConnection::DrainStatus::Pending;
+            _drainStatus.compare_exchange_strong(expected, TerminalConnection::DrainStatus::DeliveryFailed);
             return FAILED(signal) ? signal : RO_E_CLOSED;
         }
         if (!_pendingResponses.empty())
@@ -873,7 +880,12 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         using Status = TerminalConnection::DrainStatus;
         const auto drain = source.try_as<TerminalConnection::IConptyDrain>();
         auto end = drain ? drain->TransportEnd() : Status::Unverified;
-        if (_resizingGrid || FAILED(_terminal->BufferFailure()) || _drainStatus.load() == Status::DeliveryFailed)
+        const auto parsed = _drainStatus.load();
+        if (parsed == Status::SequenceLimitExceeded || parsed == Status::HyperlinkLimitExceeded)
+        {
+            end = parsed;
+        }
+        else if (_resizingGrid || FAILED(_terminal->BufferFailure()) || parsed == Status::DeliveryFailed)
         {
             end = Status::DeliveryFailed;
         }
@@ -2981,7 +2993,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             {
                 const auto lock = _terminal->LockForWriting();
                 if (!source || _connectionGeneration.load() != generation || _finalizedAtMs.load() ||
-                    (_reservation && _drainStatus.load() == TerminalConnection::DrainStatus::DeliveryFailed))
+                    (_reservation && _drainStatus.load() != TerminalConnection::DrainStatus::Pending))
                 {
                     return;
                 }
@@ -3003,6 +3015,20 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                     });
                 });
                 _terminal->Write(winrt_array_to_wstring_view(str));
+                using Limit = ::Microsoft::Console::VirtualTerminal::StateMachine::OutputLimit;
+                if (const auto limit = _terminal->GetStateMachine().ExceededLimit(); limit != Limit::None)
+                {
+                    // Let the transport drain independently. Do not close or
+                    // join the reader from inside its own output callback.
+                    if (observers)
+                    {
+                        observers->Disconnect();
+                    }
+                    _responseState = TerminalConnection::ConnectionState::Failed;
+                    _pendingResponses.clear();
+                    _drainStatus.store(limit == Limit::Sequence ? TerminalConnection::DrainStatus::SequenceLimitExceeded : TerminalConnection::DrainStatus::HyperlinkLimitExceeded);
+                    return;
+                }
                 THROW_IF_FAILED(_terminal->BufferFailure());
                 if (observers)
                 {

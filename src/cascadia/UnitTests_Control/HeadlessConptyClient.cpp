@@ -277,6 +277,50 @@ int wmain(int argc, wchar_t** argv)
         log << session << ' ' << GetCurrentProcessId() << std::endl;
         return log ? 37 : 24;
     }
+    if (role == L"sequence boundary" || role == L"sequence overflow" || role == L"link overflow")
+    {
+        const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!SetConsoleMode(output, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING | ENABLE_WRAP_AT_EOL_OUTPUT))
+        {
+            return 38;
+        }
+        if (!writeAll(output, "BEFORE"))
+        {
+            return 39;
+        }
+        std::string sequence;
+        if (role == L"link overflow")
+        {
+            for (int i = 0; i < 4097; ++i)
+            {
+                sequence.append("\x1b]8;;https://example.invalid/link\x07");
+            }
+        }
+        else
+        {
+            sequence = "\x1b]777;";
+            sequence.resize(64 * 1024 - (role == L"sequence boundary" ? 1 : 0), 'v');
+            sequence.push_back('\x07');
+        }
+        // Fragment at the client and keep sending more than a pipe's worth of
+        // plain data. A refused stream must not strand this writer.
+        for (size_t offset = 0; offset < sequence.size(); offset += 1021)
+        {
+            if (!writeAll(output, std::string_view{ sequence }.substr(offset, 1021)))
+            {
+                return 40;
+            }
+        }
+        const std::string block(4096, 'x');
+        for (int i = 0; i < 64; ++i)
+        {
+            if (!writeAll(output, block))
+            {
+                return 43;
+            }
+        }
+        return writeAll(output, "\x1b[2J\x1b[HAFTER") ? 0 : 44;
+    }
     if (role == L"final screen" || role == L"fill history")
     {
         const auto output = GetStdHandle(STD_OUTPUT_HANDLE);

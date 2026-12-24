@@ -7,9 +7,11 @@
 param(
     [Parameter(Mandatory)][string] $Executable,
     [switch] $WaitForExpiry,
-    [switch] $Recovery
+    [switch] $Recovery,
+    [switch] $RecoverySoak
 )
 $ErrorActionPreference = 'Stop'
+if ($RecoverySoak -and ($Recovery -or $WaitForExpiry)) { throw 'Run -RecoverySoak separately on its own layout.' }
 $Executable = (Resolve-Path -LiteralPath $Executable).Path
 $layout = Split-Path $Executable
 if ($Executable -notmatch '\\HeadlessPreview-[0-9a-f]{12}\\WindowsTerminal\.exe$' -or
@@ -28,6 +30,7 @@ public static class PreviewWindows {
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr h, StringBuilder name, int length);
     [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] public static extern uint GetGuiResources(IntPtr process, uint flags);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern uint RegisterWindowMessage(string name);
     [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
@@ -245,7 +248,68 @@ function Test-Recovery([bool]$Repair) {
     }
 }
 
-$scenarios = if ($Recovery) { @('RecoveryClose', 'RecoveryRepair') } else { @('Reopen', 'Quit') }
+function Measure-Recovery([string]$Phase) {
+    Assert-Owner
+    if ([PreviewWindows]::Hosts($owner.Id).Count) { throw 'A normal or recovery HWND survived repair.' }
+    $owner.Refresh()
+    $sample = [pscustomobject]@{
+        Handles = $owner.HandleCount
+        Threads = $owner.Threads.Count
+        PrivateBytes = $owner.PrivateMemorySize64
+        UserObjects = [PreviewWindows]::GetGuiResources($owner.Handle, 1)
+        GdiObjects = [PreviewWindows]::GetGuiResources($owner.Handle, 0)
+    }
+    if (!$sample.UserObjects -or !$sample.GdiObjects) { throw 'Missing GUI resource counters.' }
+    Write-Host "RecoveryResources phase=$Phase handles=$($sample.Handles) threads=$($sample.Threads) private=$($sample.PrivateBytes) user=$($sample.UserObjects) gdi=$($sample.GdiObjects)"
+    return $sample
+}
+
+function Test-RecoverySoak {
+    $before = Start-Counter
+    $child = Get-Process -Id $before.Root
+    Assert-Owner
+    $owner.Refresh()
+    if (!$owner.CloseMainWindow()) { throw 'Could not close the first window.' }
+    Wait-Preview 'zero hosts before cycling' { [PreviewWindows]::Hosts($owner.Id).Count -eq 0 } | Out-Null
+    # Avoid holding AutomationElements across cycles. Check the exact session
+    # before and after, and use only the owner's window handles in between.
+    foreach ($cycle in 1..24) {
+        $denied = Deny-PreviewReopen
+        try {
+            Wait-Preview 'one fallback host' { [PreviewWindows]::Hosts($owner.Id).Count -eq 1 } | Out-Null
+            if ($child.HasExited -or [PreviewWindows]::IsForeground($owner.Id)) { throw 'Lost worker or unexpected activation.' }
+        } finally { $denied.Dispose() }
+        Wait-Preview 'no remaining host after repair' { [PreviewWindows]::Hosts($owner.Id).Count -eq 0 } | Out-Null
+        if ($cycle -eq 4) {
+            # Compare like-for-like idle windows, not cold startup with a
+            # newly torn down XAML island. Never trim the target's pools.
+            Start-Sleep -Seconds 120
+            $warm = Measure-Recovery 'warm120'
+        } elseif ($cycle -in 8,16,24) {
+            $null = Measure-Recovery "release$cycle"
+        }
+    }
+    Start-Sleep -Seconds 120
+    $final = Measure-Recovery 'final120'
+    $handoff = Start-Process $Executable -WorkingDirectory $layout -PassThru
+    if (!$handoff.WaitForExit(15000) -or $handoff.ExitCode) { throw 'Reopening failed after cycling.' }
+    $after = Wait-Preview 'original advancing counter after cycling' { Get-Counter }
+    if ($child.HasExited -or $after.Root -ne $before.Root -or $after.Session -ne $before.Session -or $after.Count -le $before.Count) {
+        throw 'The original worker did not survive the recovery cycles.'
+    }
+    Invoke-Preview "HeadlessClose-$($before.Session)"
+    if (!$child.WaitForExit(10000) -or !$owner.CloseMainWindow() -or !$owner.WaitForExit(15000) -or $owner.ExitCode) {
+        throw 'Failed to release the recovered worker and window.'
+    }
+    # Always exercise normal handoff and shutdown before reporting a resource
+    # failure. One leaked handle per extra island would exceed the allowance.
+    if ($final.Handles -gt $warm.Handles + 16 -or $final.UserObjects -gt $warm.UserObjects + 8 -or
+        $final.GdiObjects -gt $warm.GdiObjects + 8 -or $final.PrivateBytes -gt $warm.PrivateBytes + 16MB) {
+        throw "Excessive retained resources after matched idle windows: handles=$($final.Handles - $warm.Handles), user=$($final.UserObjects - $warm.UserObjects), gdi=$($final.GdiObjects - $warm.GdiObjects), private=$($final.PrivateBytes - $warm.PrivateBytes)."
+    }
+}
+
+$scenarios = if ($RecoverySoak) { 'RecoverySoak' } elseif ($Recovery) { @('RecoveryClose', 'RecoveryRepair') } else { @('Reopen', 'Quit') }
 if ($WaitForExpiry) { $scenarios += 'Expiry' }
 foreach ($scenario in $scenarios) {
     if (Get-Process WindowsTerminal -ErrorAction SilentlyContinue | Where-Object Path -eq $Executable) { throw 'Layout is already in use.' }
@@ -255,7 +319,7 @@ foreach ($scenario in $scenarios) {
         # Wait on our own process handle before checking the PID and path.
         if (!$owner.WaitForInputIdle(20000)) { throw 'Preview did not initialize its message loop.' }
         if ($scenario -like 'Recovery*') {
-            Test-Recovery ($scenario -eq 'RecoveryRepair')
+            if ($RecoverySoak) { Test-RecoverySoak } else { Test-Recovery ($scenario -eq 'RecoveryRepair') }
             if (!$owner.WaitForExit(15000) -or $owner.ExitCode) { throw 'Recovery owner did not exit normally.' }
             Write-Host "$scenario passed."
             continue

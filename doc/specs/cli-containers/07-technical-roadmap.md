@@ -93,6 +93,12 @@ No new product entry point, UI attachment, CLI or application adapter is needed.
   management-only fallback, recovery of the original route and tray registration
   failures. Separate the fixed workload from arbitrary user admission. A targeted
   shell notification is not a full desktop restart.
+- **M1.2f — recovery resources and managed output.** Compare like-for-like
+  [idle windows](12-validation-and-proof.md#m12f-recovery-resources) instead of
+  assuming immediate post-close handle counts are leaks. Bound unfinished VT
+  sequences and retained hyperlink text independently of the cell ledger.
+  [Quota refusal](12-validation-and-proof.md#m12f-managed-output-limits) is a
+  failed interpretation, not an instruction to stop draining the pipe.
 
 **M1 exit:** both G1 and G2. Any hidden control or required window measurement
 fails the headless test. M2, not M1, is responsible for showing the first frame.

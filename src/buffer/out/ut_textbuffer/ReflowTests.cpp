@@ -740,6 +740,62 @@ class ReflowTests
         VERIFY_IS_TRUE(copied);
     }
 
+    TEST_METHOD(ManagedHyperlinkStorage)
+    {
+        TextBuffer buffer{ til::size{ 80, 25 }, TextAttribute{}, 0, false, &renderer };
+        buffer.EnableHyperlinkLimits();
+        // A legacy split registration must not bypass the managed charge.
+        VERIFY_THROWS(buffer.GetHyperlinkId(L"link", L"key"), wil::ResultException);
+        VERIFY_THROWS(buffer.AddHyperlinkToMap(L"link", 42), wil::ResultException);
+        TextBuffer legacy{ til::size{ 80, 25 }, TextAttribute{}, 0, false, &renderer };
+        legacy.AddHyperlinkToMap(L"link", 42);
+        VERIFY_THROWS(legacy.EnableHyperlinkLimits(), wil::ResultException);
+        VERIFY_THROWS(buffer.CopyHyperlinkMaps(legacy), wil::ResultException);
+        constexpr std::wstring_view uri = L"https://example.invalid/one";
+        constexpr std::wstring_view key = L"custom";
+        const auto first = buffer.RegisterHyperlink(uri, key);
+        VERIFY_IS_TRUE(first != 0);
+        const auto keyUnits = buffer.GetCustomIdFromId(first).size();
+        VERIFY_IS_TRUE(keyUnits > key.size());
+        const auto remaining = 524288 - uri.size() - keyUnits;
+        const auto second = buffer.RegisterHyperlink(std::wstring(remaining, L'v'), {});
+        VERIFY_IS_TRUE(second != 0 && second != first);
+        VERIFY_ARE_EQUAL(first, buffer.RegisterHyperlink(uri, key)); // Identical key is free even at capacity.
+        VERIFY_ARE_EQUAL(0u, buffer.RegisterHyperlink(L"x", {}));
+        VERIFY_ARE_EQUAL(0u, buffer.RegisterHyperlink(L"x", key));
+        VERIFY_IS_TRUE(buffer.GetHyperlinkUriFromId(first) == uri);
+        buffer.RemoveHyperlinkFromMap(first);
+        buffer.RemoveHyperlinkFromMap(first); // No second refund.
+        const auto replacement = buffer.RegisterHyperlink(uri, key);
+        VERIFY_IS_TRUE(replacement != 0 && replacement != first);
+        VERIFY_ARE_EQUAL(0u, buffer.RegisterHyperlink(L"x", {}));
+        buffer.RemoveHyperlinkFromMap(second);
+        VERIFY_IS_TRUE(buffer.RegisterHyperlink(std::wstring(remaining, L'v'), {}) != 0);
+    }
+
+    TEST_METHOD(ManagedHyperlinkEntryLimit)
+    {
+        TextBuffer buffer{ til::size{ 80, 25 }, TextAttribute{}, 0, false, &renderer };
+        buffer.EnableHyperlinkLimits();
+        const auto first = buffer.RegisterHyperlink(L"first", L"a");
+        for (uint32_t i = 1; i < 4096; ++i)
+        {
+            THROW_HR_IF(E_UNEXPECTED, !buffer.RegisterHyperlink(L"x", {}));
+        }
+        VERIFY_ARE_EQUAL(0u, buffer.RegisterHyperlink(L"one too many", {}));
+        VERIFY_ARE_EQUAL(first, buffer.RegisterHyperlink(L"first", L"a"));
+        // Reuse a single slot through numeric wrap without aliasing the live ID.
+        uint16_t available = 2;
+        for (uint32_t i = 0; i < 65536; ++i)
+        {
+            buffer.RemoveHyperlinkFromMap(available);
+            available = buffer.RegisterHyperlink(L"other", {});
+            THROW_HR_IF(E_UNEXPECTED, !available || available == first);
+        }
+        VERIFY_IS_TRUE(buffer.GetHyperlinkUriFromId(first) == L"first");
+        VERIFY_ARE_EQUAL(0u, buffer.RegisterHyperlink(L"still full", {}));
+    }
+
     TEST_METHOD(TestReflowCases)
     {
         BEGIN_TEST_METHOD_PROPERTIES()

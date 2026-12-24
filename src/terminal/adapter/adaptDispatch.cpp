@@ -3534,10 +3534,15 @@ void AdaptDispatch::AddHyperlink(const std::wstring_view uri, const std::wstring
 {
     const auto page = _pages.ActivePage();
     auto attr = page.Attributes();
-    const auto id = page.Buffer().GetHyperlinkId(uri, params);
+    const auto id = page.Buffer().RegisterHyperlink(uri, params);
+    if (!id)
+    {
+        // Stop this managed stream before applying the rejected attribute.
+        _api.GetStateMachine().RejectHyperlink();
+        return;
+    }
     attr.SetHyperlinkId(id);
     page.SetAttributes(attr);
-    page.Buffer().AddHyperlinkToMap(uri, id);
 }
 
 // Method Description:

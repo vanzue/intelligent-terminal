@@ -187,6 +187,10 @@ public:
     const std::vector<til::inclusive_rect> GetTextRects(til::point start, til::point end, bool blockSelection, bool bufferCoordinates) const;
     std::vector<til::point_span> GetTextSpans(til::point start, til::point end, bool blockSelection, bool bufferCoordinates) const;
 
+    // Opt in on a fresh managed buffer, before any OSC 8 dispatch.
+    void EnableHyperlinkLimits();
+    bool HyperlinkLimitsEnabled() const noexcept { return _limitHyperlinks; }
+    [[nodiscard]] uint16_t RegisterHyperlink(std::wstring_view uri, std::wstring_view id);
     void AddHyperlinkToMap(std::wstring_view uri, uint16_t id);
     std::wstring GetHyperlinkUriFromId(uint16_t id) const;
     uint16_t GetHyperlinkId(std::wstring_view uri, std::wstring_view id);
@@ -346,6 +350,8 @@ private:
     std::unordered_map<uint16_t, std::wstring> _hyperlinkMap;
     std::unordered_map<std::wstring, uint16_t> _hyperlinkCustomIdMap;
     uint16_t _currentHyperlinkId = 1;
+    bool _limitHyperlinks{};
+    uint32_t _hyperlinkUnits{};
 
     // This block describes the state of the underlying virtual memory buffer that holds all ROWs, text and attributes.
     // Initially memory is only allocated with MEM_RESERVE to reduce the private working set of conhost.

@@ -15,8 +15,10 @@ now exercises the real window manager with a fixed native counter. The
 checks that shrinking an alternate screen does not free the old primary's
 budget. The [M1.2e recovery tests](12-validation-and-proof.md#m12e-local-recovery-loss)
 block reopening the real preview executable and verify that existing work is
-still manageable. None of these paths exposes a general launch command,
-public protocol or attached view. Production resource limits remain open.
+still manageable. M1.2f adds [matched recovery samples](12-validation-and-proof.md#m12f-recovery-resources)
+and [limits on unfinished sequences and retained links](08-system-architecture.md#managed-output-limits).
+None of these paths exposes a general launch command, public protocol or
+attached view. Production resource limits remain open.
 
 **A terminal is independent of its presentation.** Start a shell, a build or
 an agent once. Show it in a pane now, later, or never. Detach the view and

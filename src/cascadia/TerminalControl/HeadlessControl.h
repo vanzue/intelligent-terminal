@@ -30,8 +30,11 @@ namespace winrt::Microsoft::Terminal::Control
 
     // Private in-process contract between the content owner and TerminalControl.
     // No implementation pointers, UI measurements or process creation cross it.
-    struct __declspec(uuid("9c3cf97e-969d-4b93-8bc5-55a73ae97d05")) IHeadlessControl : ::IUnknown
+    // This revision also requires managed output limits. Older controls
+    // cannot silently admit work under a weaker resource contract.
+    struct __declspec(uuid("b02cdfaa-8986-436c-bc15-f0d2e964c857")) IHeadlessControl : ::IUnknown
     {
+        static constexpr size_t MaxSequenceUnits = 64 * 1024;
         virtual HRESULT STDMETHODCALLTYPE InitializeGrid(uint32_t columns, uint32_t rows, uint32_t reservedHistory) noexcept = 0;
         virtual TerminalConnection::DrainStatus STDMETHODCALLTYPE HeadlessDrainStatus() const noexcept = 0;
         virtual uint64_t STDMETHODCALLTYPE FinalizedAtMs() const noexcept = 0; // Monotonic uptime; zero while live.

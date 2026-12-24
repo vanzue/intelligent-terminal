@@ -202,6 +202,10 @@ namespace ControlUnitTests
         TEST_METHOD(ConptyBlockedWrite);
         TEST_METHOD(ConptyWriterOrderAndLimits);
         TEST_METHOD(HeadlessParserDrain);
+        TEST_METHOD(HeadlessSequenceBudget);
+        TEST_METHOD(HeadlessHyperlinkBudget);
+        TEST_METHOD(HeadlessSecondaryHyperlinkBudget);
+        TEST_METHOD(HeadlessLimitDuringResize);
         TEST_METHOD(HeadlessFinalScreen);
         TEST_METHOD(HeadlessFinalScreenBoundaries);
         TEST_METHOD(HeadlessFinalScreenLimit);
@@ -1530,6 +1534,181 @@ namespace ControlUnitTests
         conn->transportEnd = TerminalConnection::DrainStatus::TransportEof;
         conn->Exit();
         VERIFY_IS_TRUE(core->HeadlessDrainStatus() == TerminalConnection::DrainStatus::DeliveryFailed);
+    }
+
+    void ControlCoreTests::HeadlessSequenceBudget()
+    {
+        using TerminalConnection::DrainStatus;
+        constexpr size_t limit = 64 * 1024;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(20);
+        for (const bool managed : { true, false })
+        {
+            for (const bool split : { true, false })
+            {
+                for (const std::wstring_view head : { L"\x1b]2;", L"\x1b[", L"\x1bPq" })
+                {
+                    const auto conn = winrt::make_self<RecordingConnection>();
+                    conn->transportEnd = DrainStatus::Pending;
+                    const auto core = createCore(*settings, *conn);
+                    if (managed)
+                    {
+                        const auto budget = winrt::make_self<RecordingBudget>();
+                        VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+                    }
+                    VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+                    const std::wstring_view tail = head == L"\x1b]2;" ? L"\x07" : (head == L"\x1b[" ? L"m" : L"\x1b\\");
+                    const auto body = head == L"\x1bPq" ? L'\x7f' : L'0';
+                    const auto legal = std::wstring{ head } + std::wstring(limit - head.size() - tail.size(), body) + std::wstring{ tail };
+                    auto emit = [&](std::wstring_view text) {
+                        const auto step = split ? 257u : text.size();
+                        while (!text.empty())
+                        {
+                            const auto part = text.substr(0, step);
+                            conn->Emit(part);
+                            text.remove_prefix(part.size());
+                        }
+                    };
+                    // A limit on an unfinished sequence must not become a
+                    // lifetime or read-batch limit. Include both terminators.
+                    emit(legal + legal + L"\x1b[H\x1b[6n");
+                    VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Pending);
+                    VERIFY_ARE_EQUAL(std::wstring{ L"\x1b[1;1R" }, conn->input);
+                    conn->input.clear();
+                    auto oversized = legal;
+                    oversized.insert(head.size(), 1, body);
+                    emit(oversized + L"\x1b[6n");
+                    if (managed)
+                    {
+                        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::SequenceLimitExceeded);
+                        VERIFY_IS_TRUE(conn->input.empty());
+                        conn->Emit(L"\x1b[6n");
+                        VERIFY_IS_TRUE(conn->input.empty());
+                        VERIFY_THROWS(core->SendInput(L"late"), wil::ResultException);
+                        VERIFY_FAILED(core->ResizeGrid(80, 25));
+                    }
+                    else
+                    {
+                        VERIFY_ARE_EQUAL(std::wstring{ L"\x1b[1;1R" }, conn->input);
+                    }
+                    conn->transportEnd = DrainStatus::TransportEof;
+                    conn->Exit();
+                    winrt::com_ptr<Control::IFinalScreen> screen;
+                    if (managed)
+                    {
+                        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::SequenceLimitExceeded);
+                        VERIFY_FAILED(core->GetFinalScreen(screen.put()));
+                    }
+                    else
+                    {
+                        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Complete);
+                        VERIFY_SUCCEEDED(core->GetFinalScreen(screen.put()));
+                    }
+                }
+            }
+        }
+    }
+
+    void ControlCoreTests::HeadlessLimitDuringResize()
+    {
+        using TerminalConnection::DrainStatus;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(20);
+        const auto conn = winrt::make_self<RecordingConnection>();
+        conn->transportEnd = DrainStatus::Pending;
+        const auto core = createCore(*settings, *conn);
+        const auto budget = winrt::make_self<RecordingBudget>();
+        budget->limit = 12800;
+        VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+        conn->onResize = [&] { conn->Emit(L"\x1b]2;" + std::wstring(65536, L'v')); };
+        VERIFY_FAILED(core->ResizeGrid(80, 25));
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::SequenceLimitExceeded);
+        conn->transportEnd = DrainStatus::TransportEof;
+        conn->Exit();
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::SequenceLimitExceeded);
+    }
+
+    void ControlCoreTests::HeadlessHyperlinkBudget()
+    {
+        using TerminalConnection::DrainStatus;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(20);
+        std::wstring uri{ L"https://example.invalid/" };
+        uri.resize(1024, L'x');
+        const auto link = L"\x1b]8;;" + uri + L"\x07";
+        for (const bool managed : { true, false })
+        {
+            const auto conn = winrt::make_self<RecordingConnection>();
+            conn->transportEnd = DrainStatus::Pending;
+            const auto core = createCore(*settings, *conn);
+            if (managed)
+            {
+                const auto budget = winrt::make_self<RecordingBudget>();
+                budget->limit = 12800;
+                VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+            }
+            VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+            for (int i = 0; i < 512; ++i)
+            {
+                conn->Emit(link);
+            }
+            if (managed)
+            {
+                VERIFY_ARE_EQUAL(S_OK, core->ResizeGrid(80, 25));
+            }
+            {
+                const auto lock = core->_terminal->LockForWriting();
+                auto& buffer = core->_terminal->GetBufferAndViewport().buffer;
+                VERIFY_ARE_EQUAL(uri, buffer.GetHyperlinkUriFromId(1));
+                buffer.RemoveHyperlinkFromMap(1);
+            }
+            conn->Emit(link); // Return the reclaimed 1024 UTF-16 units to the quota.
+            conn->Emit(L"\x1b]8;;\x07\x1b[6n");
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Pending);
+            VERIFY_IS_FALSE(conn->input.empty());
+            conn->input.clear();
+            conn->Emit(link);
+            conn->Emit(L"\x1b[6n");
+            VERIFY_ARE_EQUAL(managed, conn->input.empty());
+            conn->transportEnd = DrainStatus::TransportEof;
+            conn->Exit();
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == (managed ? DrainStatus::HyperlinkLimitExceeded : DrainStatus::Complete));
+            winrt::com_ptr<Control::IFinalScreen> screen;
+            VERIFY_ARE_EQUAL(!managed, SUCCEEDED(core->GetFinalScreen(screen.put())));
+        }
+    }
+
+    void ControlCoreTests::HeadlessSecondaryHyperlinkBudget()
+    {
+        using TerminalConnection::DrainStatus;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(20);
+        for (const auto mode : { L"\x1b[?1049h", L"\x1b[?64l\x1b[2 P" })
+        {
+            const auto conn = winrt::make_self<RecordingConnection>();
+            conn->transportEnd = DrainStatus::Pending;
+            const auto core = createCore(*settings, *conn);
+            const auto budget = winrt::make_self<RecordingBudget>();
+            VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+            VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+            conn->Emit(L"\x1b]8;;main\x07\x1b]8;;\x07");
+            conn->Emit(mode);
+            // Independent storage even on a non-visible DEC page. Repeating
+            // the same custom link must not exhaust the entry budget.
+            std::wstring links;
+            for (int i = 0; i < 4095; ++i)
+            {
+                links.append(L"\x1b]8;;x\x07");
+            }
+            links.append(L"\x1b]8;id=k;y\x07\x1b]8;id=k;y\x07");
+            conn->Emit(links);
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Pending);
+            conn->input.clear();
+            conn->Emit(L"\x1b]8;;overflow\x07\x1b[6n");
+            VERIFY_IS_TRUE(conn->input.empty());
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::HyperlinkLimitExceeded);
+        }
     }
 
     void ControlCoreTests::HeadlessFinalScreenLimit()

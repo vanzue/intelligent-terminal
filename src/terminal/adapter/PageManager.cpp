@@ -245,6 +245,10 @@ TextBuffer& PageManager::_getBuffer(const til::CoordType pageNumber, const til::
         // Page buffers are created on demand, and are sized to match the active
         // page dimensions without any scrollback rows.
         buffer = std::make_unique<TextBuffer>(pageSize, TextAttribute{}, 0, false, _renderer);
+        if (_api.GetBufferAndViewport().buffer.HyperlinkLimitsEnabled())
+        {
+            buffer->EnableHyperlinkLimits();
+        }
     }
     else if (buffer->GetSize().Dimensions() != pageSize)
     {

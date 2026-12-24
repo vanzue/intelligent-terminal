@@ -56,6 +56,7 @@ namespace TerminalAppUnitTests
         TEST_METHOD(OwnerRecoveryAdmission);
         TEST_METHOD(IconRegistrationFailure);
         TEST_METHOD(OwnerResizeReservations);
+        TEST_METHOD(OwnerSequenceBudget);
         void _resourceStress(int cycles);
 
         struct Owner
@@ -1033,6 +1034,63 @@ namespace TerminalAppUnitTests
 #else
         owner.run([&] { VERIFY_ARE_EQUAL(E_NOTIMPL, host->EnablePreview(route.get())); });
 #endif
+    }
+
+    void HeadlessContentTests::OwnerSequenceBudget()
+    {
+        using TerminalConnection::DrainStatus;
+        Owner owner;
+        for (const auto expected : { DrainStatus::SequenceLimitExceeded, DrainStatus::HyperlinkLimitExceeded, DrainStatus::Complete })
+        {
+            const auto role = expected == DrainStatus::SequenceLimitExceeded  ? L"sequence overflow" :
+                              expected == DrainStatus::HyperlinkLimitExceeded ? L"link overflow" :
+                                                                                L"sequence boundary";
+            Manager::IndependentStart receipt;
+            wil::shared_event ready;
+            wil::unique_handle root;
+            owner.run([&] {
+                const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+                settings->HistorySize(20);
+                receipt = owner.manager->StartIndependent(*settings, recipe(role), 120, 40);
+                VERIFY_ARE_EQUAL(S_OK, receipt.launch.result);
+                const auto content = owner.manager->TryLookupIndependent(receipt.launch.sessionId);
+                ready = finalized(content);
+                VERIFY_SUCCEEDED(content.Core().Connection().as<TerminalConnection::IConptyLaunch>()->DuplicateRootProcess(root.addressof()));
+            });
+            VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 15000));
+            DWORD code{};
+            VERIFY_WIN32_BOOL_SUCCEEDED(GetExitCodeProcess(root.get(), &code));
+            VERIFY_ARE_EQUAL(0u, code);
+            VERIFY_IS_TRUE(ready.wait(8000));
+            owner.run([&] {
+                const auto core = owner.manager->TryLookupIndependent(receipt.launch.sessionId).Core();
+                const auto grid = core.as<Control::IHeadlessControl>();
+                VERIFY_IS_TRUE(core.Connection().as<TerminalConnection::IConptyDrain>()->TransportEnd() == DrainStatus::TransportEof);
+                VERIFY_IS_TRUE(grid->HeadlessDrainStatus() == expected);
+                winrt::com_ptr<Control::IFinalScreen> screen;
+                const auto result = owner.manager->GetIndependentFinalScreen(receipt.launch.sessionId, screen.put());
+                if (expected != DrainStatus::Complete)
+                {
+                    VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NO_DATA), result);
+                    VERIFY_IS_FALSE(static_cast<bool>(screen));
+                    VERIFY_IS_TRUE(std::wstring_view{ core.ReadBufferTail(1, 120) }.starts_with(L"BEFORE"));
+                }
+                else
+                {
+                    VERIFY_SUCCEEDED(result);
+                    uint32_t offsets[121]{};
+                    uint32_t readable{};
+                    BOOL wrapped{};
+                    wil::unique_any<HSTRING, decltype(&::WindowsDeleteString), ::WindowsDeleteString> text;
+                    VERIFY_SUCCEEDED(screen->ReadRow(0, 121, offsets, &readable, &wrapped, text.addressof()));
+                    VERIFY_IS_TRUE(std::wstring_view{ WindowsGetStringRawBuffer(text.get(), nullptr) }.starts_with(L"AFTER"));
+                }
+                VERIFY_ARE_EQUAL(12000ull, owner.manager->IndependentCharges().cells);
+                VERIFY_IS_TRUE(owner.manager->CloseIndependent(receipt.launch.sessionId));
+            });
+            VERIFY_IS_TRUE(receipt.released.wait(8000));
+            VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
+        }
     }
 
     void HeadlessContentTests::OwnerRejectsBeforeLaunch()

@@ -682,6 +682,38 @@ class Microsoft::Console::VirtualTerminal::OutputEngineTest final
         VERIFY_ARE_EQUAL(mach._state, StateMachine::VTStates::Ground);
     }
 
+    TEST_METHOD(TestOutputSequenceBudget)
+    {
+        auto dispatch = std::make_unique<DummyDispatch>();
+        const auto observed = dispatch.get();
+        StateMachine mach(std::make_unique<OutputStateMachineEngine>(std::move(dispatch)));
+        mach.SetOutputSequenceLimit(16);
+        mach.SetParserMode(StateMachine::Mode::AcceptC1, true);
+        // A C1 introducer and terminator each consume one input unit, even
+        // though the parser expands them internally into two-character forms.
+        for (const auto ch : std::wstring_view{ L"\x9d"
+                                                L"2;123456789012\x9c" })
+        {
+            mach.ProcessCharacter(ch);
+        }
+        VERIFY_ARE_EQUAL(size_t{ 1 }, observed->rawOscCalls);
+        mach.ProcessString(L"\x1b]2;12345678901\x18"); // CAN on the boundary.
+        VERIFY_IS_TRUE(mach.IsInGroundState());
+        mach.ProcessString(L"\x1b]2;12345678901\a\x1b]2;123456789012");
+        VERIFY_IS_TRUE(mach.ExceededLimit() == StateMachine::OutputLimit::None);
+        VERIFY_ARE_EQUAL(size_t{ 2 }, observed->rawOscCalls);
+        VERIFY_IS_TRUE(mach._cachedSequence && mach._cachedSequence->size() == 16);
+        VERIFY_ARE_EQUAL(size_t{ 12 }, mach._oscString.size());
+        mach.ProcessString(L"\a\x1b]2;not-sent\a");
+        VERIFY_IS_TRUE(mach.ExceededLimit() == StateMachine::OutputLimit::Sequence);
+        VERIFY_IS_FALSE(mach.FlushToTerminal());
+        VERIFY_IS_TRUE(mach._oscString.empty());
+        VERIFY_IS_FALSE(mach._cachedSequence.has_value());
+        mach.ResetState(); // Resetting the parser is not a new connection.
+        mach.ProcessString(L"\x1b]2;not-sent\a");
+        VERIFY_ARE_EQUAL(size_t{ 2 }, observed->rawOscCalls);
+    }
+
     TEST_METHOD(TestProgramStatusCollectionBound)
     {
         auto dispatch = std::make_unique<DummyDispatch>();

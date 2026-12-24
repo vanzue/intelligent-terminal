@@ -84,6 +84,18 @@ namespace Microsoft::Console::VirtualTerminal
         bool IsProcessingLastCharacter() const noexcept;
         bool IsInGroundState() const noexcept { return _state == VTStates::Ground; }
 
+        // Opt in before delivering the first byte. The bound spans fragments
+        // and counts input UTF-16 units, not internally expanded C1 controls.
+        void SetOutputSequenceLimit(size_t units) noexcept { _outputSequenceLimit = _isEngineForInput ? 0 : units; }
+        enum class OutputLimit : uint8_t
+        {
+            None,
+            Sequence,
+            Hyperlinks
+        };
+        OutputLimit ExceededLimit() const noexcept { return _exceededLimit; }
+        void RejectHyperlink() noexcept { _exceededLimit = OutputLimit::Hyperlinks; }
+
         void InjectSequence(InjectionType type);
         const til::small_vector<Injection, 8>& GetInjections() const noexcept;
 
@@ -95,6 +107,7 @@ namespace Microsoft::Console::VirtualTerminal
         IStateMachineEngine& Engine() noexcept;
 
     private:
+        void _processCharacter(const wchar_t wch);
         void _ActionExecute(const wchar_t wch);
         void _ActionExecuteFromEscape(const wchar_t wch);
         void _ActionPrint(const wchar_t wch);
@@ -218,6 +231,9 @@ namespace Microsoft::Console::VirtualTerminal
         bool _subParameterLimitOverflowed;
         BYTE _subParameterCounter;
 
+        size_t _outputSequenceLimit{};
+        size_t _outputSequenceLength{};
+        OutputLimit _exceededLimit{};
         std::wstring _oscString;
         VTInt _oscParameter;
         size_t _oscPrefixLength = 0;

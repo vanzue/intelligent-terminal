@@ -35,7 +35,18 @@ namespace winrt::TerminalApp::implementation::IndependentPreview
     inline std::wstring ReadCounter(const Microsoft::Terminal::Control::ControlCore& core)
     {
         const auto grid = core.as<Microsoft::Terminal::Control::IHeadlessControl>();
-        if (!grid->FinalizedAtMs())
+        const auto finalized = grid->FinalizedAtMs() != 0;
+        if (grid->HeadlessDrainStatus() == Microsoft::Terminal::TerminalConnection::DrainStatus::SequenceLimitExceeded)
+        {
+            return finalized ? L"Stopped   ·   Control sequence too long; final screen unavailable" :
+                               L"Output stopped   ·   Control sequence too long; Close to stop the program";
+        }
+        if (grid->HeadlessDrainStatus() == Microsoft::Terminal::TerminalConnection::DrainStatus::HyperlinkLimitExceeded)
+        {
+            return finalized ? L"Stopped   ·   Hyperlink limit reached; final screen unavailable" :
+                               L"Output stopped   ·   Hyperlink limit reached; Close to stop the program";
+        }
+        if (!finalized)
         {
             return fmt::format(L"Running   ·   {}", core.ReadBufferTail(1, 96).c_str());
         }

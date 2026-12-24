@@ -23,6 +23,8 @@ namespace winrt::Microsoft::Terminal::TerminalConnection
         TruncatedUtf8,
         TruncatedVt,
         Complete,
+        SequenceLimitExceeded,
+        HyperlinkLimitExceeded,
     };
 
     struct __declspec(uuid("0919f988-73ab-4ed0-b00f-fbcf5e1c8137")) IConptyDrain : ::IUnknown
