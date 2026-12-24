@@ -158,11 +158,11 @@ namespace winrt::TerminalApp::implementation
         }
         // Cleanup and pending admission hold a lifetime, but neither provides
         // an actionable row. Never show an empty emergency window for them.
-        const auto now = GetTickCount64();
+        const auto now = _now();
         std::lock_guard lock{ _mutex };
         for (const auto& [id, slot] : _independent)
         {
-            if (slot.phase == IndependentPhase::Available && !_expired(slot.finalizedAtMs, now))
+            if (_available(slot, now))
             {
                 return S_OK;
             }
@@ -209,6 +209,16 @@ namespace winrt::TerminalApp::implementation
             return S_FALSE;
         }
         _admission = Admission::Confirming;
+        // Cancelling Quit may admit new work, but must not revive a delayed
+        // placement from before the confirmation dialog.
+        std::lock_guard lock{ _mutex };
+        for (auto& [id, slot] : _independent)
+        {
+            if (slot.view.phase == Presentation::Claimed)
+            {
+                slot.view.Unbind();
+            }
+        }
         return S_OK;
     }
     CATCH_RETURN()
@@ -262,11 +272,11 @@ namespace winrt::TerminalApp::implementation
         _CheckThread();
         std::vector<winrt::guid> ids;
         ids.reserve(_recordLimit);
-        const auto now = GetTickCount64();
+        const auto now = _now();
         std::lock_guard lock{ _mutex };
         for (const auto& [id, slot] : _independent)
         {
-            if (slot.phase == IndependentPhase::Available && !_expired(slot.finalizedAtMs, now))
+            if (_available(slot, now))
             {
                 ids.push_back(id);
             }
@@ -375,7 +385,7 @@ namespace winrt::TerminalApp::implementation
             {
                 result.launch.result = FAILED(failure) ? failure : E_UNEXPECTED;
             }
-            THROW_HR_IF(E_UNEXPECTED, !_retireIndependent(sessionId, IndependentPhase::Starting, id));
+            THROW_HR_IF(E_UNEXPECTED, !_retireIndependent(sessionId, Retirement::StartupFailure, id));
             return result;
         }
         {
@@ -391,9 +401,10 @@ namespace winrt::TerminalApp::implementation
     ControlInteractivity ContentManager::TryLookupIndependent(const winrt::guid& sessionId) const
     {
         _CheckThread();
+        const auto now = _now();
         std::lock_guard lock{ _mutex };
         const auto it = _independent.find(sessionId);
-        if (it != _independent.end() && it->second.phase == IndependentPhase::Available && !_expired(it->second.finalizedAtMs, GetTickCount64()))
+        if (it != _independent.end() && _available(it->second, now))
         {
             return _content.at(it->second.contentId).core;
         }
@@ -456,14 +467,23 @@ namespace winrt::TerminalApp::implementation
         std::array<Candidate, _recordLimit> candidates{};
         size_t count = 0;
         bool active = false;
+        const auto now = _now();
         {
             std::lock_guard lock{ _mutex };
-            for (const auto& [sessionId, slot] : _independent)
+            for (auto& [sessionId, slot] : _independent)
             {
                 active |= slot.phase != IndependentPhase::Retiring;
-                // All independent records are detached in M1. A future claim
-                // or view must pin the record without resetting this deadline.
-                if (slot.phase == IndependentPhase::Available && slot.finalizedAtMs)
+                if (slot.phase != IndependentPhase::Available || slot.view.Pinned(now))
+                {
+                    continue;
+                }
+                if (slot.view.phase != Presentation::Unbound)
+                {
+                    // An expired claim or a lost host must not pin forever.
+                    // Preserve the original finalization time, even on detach.
+                    slot.view.Unbind();
+                }
+                if (slot.finalizedAtMs)
                 {
                     candidates.at(count++) = { slot.finalizedAtMs, slot.contentId, sessionId };
                 }
@@ -477,7 +497,6 @@ namespace winrt::TerminalApp::implementation
         std::ranges::sort(eligible, [](const auto& a, const auto& b) {
             return std::tie(a.finalizedAtMs, a.contentId) < std::tie(b.finalizedAtMs, b.contentId);
         });
-        const auto now = GetTickCount64();
         uint32_t retired = 0;
         for (const auto& candidate : eligible)
         {
@@ -485,7 +504,7 @@ namespace winrt::TerminalApp::implementation
             {
                 break;
             }
-            if (_retireIndependent(candidate.sessionId, IndependentPhase::Available, candidate.contentId))
+            if (_retireIndependent(candidate.sessionId, Retirement::Sweep, candidate.contentId))
             {
                 ++retired;
             }
@@ -496,11 +515,13 @@ namespace winrt::TerminalApp::implementation
     bool ContentManager::CloseIndependent(const winrt::guid& sessionId)
     {
         _CheckThread();
-        return _retireIndependent(sessionId, IndependentPhase::Available);
+        return _retireIndependent(sessionId, Retirement::Close);
     }
 
-    bool ContentManager::_retireIndependent(const winrt::guid& sessionId, const IndependentPhase expected, const uint64_t contentId)
+    bool ContentManager::_retireIndependent(const winrt::guid& sessionId, const Retirement reason, const uint64_t contentId)
     {
+        const auto expected = reason == Retirement::StartupFailure ? IndependentPhase::Starting : IndependentPhase::Available;
+        const auto now = _now();
         decltype(_content)::node_type node;
         std::unique_ptr<IndependentCleanup> cleanup;
         {
@@ -515,6 +536,13 @@ namespace winrt::TerminalApp::implementation
             {
                 return false;
             }
+            // Selection for a sweep is not a retirement right. Only explicit
+            // close (including confirmed Quit) can withdraw a current pin.
+            if (reason == Retirement::Sweep && (!slot.finalizedAtMs || slot.view.Pinned(now)))
+            {
+                return false;
+            }
+            slot.view.Unbind();
             slot.phase = IndependentPhase::Retiring;
             node = _content.extract(slot.contentId);
             cleanup = std::move(slot.cleanup);
@@ -1887,6 +1915,288 @@ namespace winrt::TerminalApp::implementation
             }
             CATCH_LOG()
         }
+    }
+
+    std::shared_ptr<ContentManager::IndependentWindow> ContentManager::CreateIndependentWindow(const uint64_t number)
+    {
+        _CheckThread();
+        THROW_HR_IF(E_INVALIDARG, !number);
+        THROW_HR_IF(RO_E_CLOSED, _admission != Admission::Open);
+        if (_viewOwner == winrt::guid{})
+        {
+            _viewOwner = ::Microsoft::Console::Utils::CreateGuid();
+        }
+        auto window = std::make_shared<IndependentWindow>();
+        window->_owner = _viewOwner;
+        window->_number = number;
+        window->_revision = 1;
+        return window;
+    }
+
+    void ContentManager::InvalidateIndependentLayout(const std::shared_ptr<IndependentWindow>& window, const bool closing)
+    {
+        _CheckThread();
+        THROW_HR_IF(E_INVALIDARG, !window || !window->_revision || window->_owner != _viewOwner);
+        THROW_HR_IF(E_BOUNDS, !closing && window->_revision == UINT64_MAX);
+        window->_revision = closing ? 0 : window->_revision + 1;
+        // Closing a window explicitly closes its bound leaves. A candidate
+        // owns nothing, so withdrawal can only cancel its own preparation.
+        std::array<winrt::guid, _recordLimit> retire{};
+        size_t count = 0;
+        {
+            std::lock_guard lock{ _mutex };
+            for (auto& [id, slot] : _independent)
+            {
+                auto& view = slot.view;
+                if (slot.phase != IndependentPhase::Available || view.target.window.lock() != window)
+                {
+                    continue;
+                }
+                if (view.phase == Presentation::Claimed)
+                {
+                    view.Unbind();
+                }
+                else if (closing && view.phase == Presentation::Bound)
+                {
+                    retire.at(count++) = id;
+                }
+            }
+        }
+        for (const auto& id : std::span{ retire }.first(count))
+        {
+            CloseIndependent(id);
+        }
+    }
+
+    bool ContentManager::IndependentView::Pinned(const uint64_t now) const noexcept
+    {
+        if (phase == Presentation::Unbound)
+        {
+            return false;
+        }
+        const auto window = target.window.lock();
+        return window && window->Revision() &&
+               (phase == Presentation::Bound || (window->Revision() == target.revision && now - claimedAtMs < _claimLifetimeMs));
+    }
+
+    void ContentManager::IndependentView::Unbind() noexcept
+    {
+        // An abort never creates a new unbound interval. Commit reserves
+        // enough generation space for its eventual detach as well.
+        auto next = generation;
+        if (phase == Presentation::Bound)
+        {
+            ++next;
+            if (const auto window = target.window.lock(); window && window->_revision && window->_revision != UINT64_MAX)
+            {
+                ++window->_revision;
+            }
+        }
+        *this = {};
+        generation = next;
+    }
+
+    HRESULT ContentManager::_viewAccess(const ControlInteractivity& content, const winrt::guid& sessionId, bool& readOnly)
+    {
+        // Projected calls and the final-screen read lock stay outside _mutex.
+        // The managed core cannot replace its connection. A claim made live
+        // must be retried after natural exit, never silently changed to View.
+        readOnly = true;
+        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_NOT_FOUND), !content);
+        const auto core = content.Core();
+        const auto connection = core.Connection();
+        RETURN_HR_IF(RO_E_CLOSED, !connection || connection.SessionId() != sessionId);
+        const auto grid = core.as<IHeadlessControl>();
+        if (grid->FinalizedAtMs())
+        {
+            winrt::com_ptr<IFinalScreen> screen;
+            RETURN_IF_FAILED(grid->GetFinalScreen(screen.put()));
+            RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_NO_DATA), !screen);
+            FinalScreenInfo info;
+            RETURN_IF_FAILED(screen->GetInfo(&info));
+            return info.sessionId == sessionId ? S_OK : RO_E_CLOSED;
+        }
+        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), connection.State() != ConnectionState::Connected || connection.as<IConptyDrain>()->TransportEnd() != DrainStatus::Pending);
+        RETURN_HR_IF(RO_E_CLOSED, grid->HeadlessDrainStatus() != DrainStatus::Pending);
+        readOnly = false;
+        return S_OK;
+    }
+
+    HRESULT ContentManager::ClaimIndependent(const winrt::guid& sessionId, const IndependentTarget& target, IndependentClaim& claim) noexcept
+    try
+    {
+        claim = {};
+        _CheckThread();
+        RETURN_HR_IF(RO_E_CLOSED, _admission != Admission::Open);
+        const auto window = target.window.lock();
+        RETURN_HR_IF(E_INVALIDARG, !window || !window->_number || window->_owner != _viewOwner || !target.revision);
+        RETURN_HR_IF(E_INVALIDARG, target.tabId == winrt::guid{} || target.leafId == winrt::guid{});
+        const auto content = TryLookupIndependent(sessionId);
+        bool readOnly{};
+        RETURN_IF_FAILED(_viewAccess(content, sessionId, readOnly));
+        const auto contentId = content.Id();
+        const auto now = _now();
+        std::lock_guard lock{ _mutex };
+        const auto it = _independent.find(sessionId);
+        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_NOT_FOUND), it == _independent.end() || it->second.contentId != contentId || !_available(it->second, now));
+        auto& slot = it->second;
+        auto& view = slot.view;
+        if (view.Pinned(now))
+        {
+            return HRESULT_FROM_WIN32(view.phase == Presentation::Bound ? ERROR_ALREADY_ASSIGNED : ERROR_BUSY);
+        }
+        if (view.phase != Presentation::Unbound)
+        {
+            view.Unbind();
+        }
+        RETURN_HR_IF(RO_E_CLOSED, _admission != Admission::Open);
+        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_RETRY), window->_revision != target.revision || (!readOnly && slot.finalizedAtMs));
+        RETURN_HR_IF(E_BOUNDS, _lastClaim == UINT64_MAX || view.generation >= UINT64_MAX - 1 || window->_revision == UINT64_MAX);
+        view.phase = Presentation::Claimed;
+        view.ticket = ++_lastClaim;
+        view.claimedAtMs = now;
+        view.finalAtClaim = readOnly;
+        view.target = target;
+        claim = { sessionId, contentId, view.ticket };
+        return S_OK;
+    }
+    CATCH_RETURN()
+
+    HRESULT ContentManager::AbortIndependent(const IndependentClaim& claim) noexcept
+    try
+    {
+        _CheckThread();
+        const auto now = _now();
+        std::lock_guard lock{ _mutex };
+        const auto it = _independent.find(claim.sessionId);
+        if (it == _independent.end() || !it->second.Matches(claim))
+        {
+            return S_FALSE;
+        }
+        const auto active = it->second.view.Pinned(now);
+        it->second.view.Unbind();
+        return active ? S_OK : S_FALSE;
+    }
+    CATCH_RETURN()
+
+    HRESULT ContentManager::CommitIndependent(const IndependentClaim& claim, const IndependentTarget& staged, IndependentBinding& binding) noexcept
+    try
+    {
+        binding = {};
+        _CheckThread();
+        // The scope guard runs after unlocking. A stale completion cannot
+        // withdraw a later claim, even for the same record and destination.
+        auto abort = wil::scope_exit([&]() noexcept { LOG_IF_FAILED(AbortIndependent(claim)); });
+        RETURN_HR_IF(RO_E_CLOSED, _admission != Admission::Open);
+        {
+            std::lock_guard lock{ _mutex };
+            const auto it = _independent.find(claim.sessionId);
+            RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_INVALID_STATE), it == _independent.end() || !it->second.Matches(claim));
+        }
+        const auto content = TryLookupIndependent(claim.sessionId);
+        bool readOnly{};
+        RETURN_IF_FAILED(_viewAccess(content, claim.sessionId, readOnly));
+        const auto window = staged.window.lock();
+        const auto now = _now();
+        std::lock_guard lock{ _mutex };
+        const auto it = _independent.find(claim.sessionId);
+        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_INVALID_STATE), it == _independent.end() || !it->second.Matches(claim));
+        auto& slot = it->second;
+        auto& view = slot.view;
+        RETURN_HR_IF(RO_E_CLOSED, _admission != Admission::Open);
+        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_TIMEOUT), now - view.claimedAtMs >= _claimLifetimeMs);
+        const auto& expected = view.target;
+        constexpr auto retry = HRESULT_FROM_WIN32(ERROR_RETRY);
+        RETURN_HR_IF(retry, !window || window != expected.window.lock() || window->_revision != expected.revision);
+        RETURN_HR_IF(retry, staged.revision != expected.revision || staged.tabId != expected.tabId || staged.leafId != expected.leafId);
+        RETURN_HR_IF(retry, readOnly != view.finalAtClaim || (!readOnly && slot.finalizedAtMs));
+        // This experiment admits new tabs only. Neither a tab nor a leaf can
+        // be shared with another committed binding, even after a revision bump.
+        for (const auto& [id, other] : _independent)
+        {
+            const auto& bound = other.view;
+            if (bound.phase == Presentation::Bound && bound.Pinned(now) &&
+                (bound.target.tabId == staged.tabId || bound.target.leafId == staged.leafId))
+            {
+                return HRESULT_FROM_WIN32(ERROR_ALREADY_ASSIGNED);
+            }
+        }
+        // This publishes owner metadata only. A future layout adapter must
+        // supply the actual staged leaf and undo its own failed preparation.
+        view.phase = Presentation::Bound;
+        view.ticket = 0;
+        ++window->_revision;
+        binding = { claim.sessionId, claim.contentId, ++view.generation };
+        abort.release();
+        return S_OK;
+    }
+    CATCH_RETURN()
+
+    HRESULT ContentManager::DetachIndependent(const IndependentBinding& binding) noexcept
+    try
+    {
+        _CheckThread();
+        std::lock_guard lock{ _mutex };
+        const auto it = _independent.find(binding.sessionId);
+        if (it == _independent.end() || !it->second.Matches(binding))
+        {
+            return S_FALSE;
+        }
+        it->second.view.Unbind();
+        return S_OK;
+    }
+    CATCH_RETURN()
+
+    ControlInteractivity ContentManager::ResolveIndependentView(const IndependentBinding& binding, bool& readOnly) const
+    {
+        _CheckThread();
+        readOnly = true;
+        const auto current = [&] {
+            const auto it = _independent.find(binding.sessionId);
+            if (it == _independent.end() || !it->second.Matches(binding))
+            {
+                return false;
+            }
+            const auto window = it->second.view.target.window.lock();
+            return window && window->Revision() != 0;
+        };
+        ControlInteractivity content{ nullptr };
+        {
+            std::lock_guard lock{ _mutex };
+            if (!current())
+            {
+                return nullptr;
+            }
+            content = _content.at(binding.contentId).core;
+        }
+        bool sealed{};
+        if (FAILED(_viewAccess(content, binding.sessionId, sealed)))
+        {
+            return nullptr;
+        }
+        {
+            std::lock_guard lock{ _mutex };
+            if (!current() || (!sealed && _independent.at(binding.sessionId).finalizedAtMs))
+            {
+                return nullptr; // Re-resolve after the final-screen barrier.
+            }
+            readOnly = sealed;
+        }
+        return content;
+    }
+
+    uint64_t ContentManager::IndependentViewGeneration(const winrt::guid& sessionId) const
+    {
+        _CheckThread();
+        const auto now = _now();
+        std::lock_guard lock{ _mutex };
+        const auto it = _independent.find(sessionId);
+        return it != _independent.end() && _available(it->second, now) ? it->second.view.generation : 0;
+    }
+
+    bool ContentManager::_available(const IndependentSlot& slot, const uint64_t now) const noexcept
+    {
+        return slot.phase == IndependentPhase::Available && (slot.view.Pinned(now) || !_expired(slot.finalizedAtMs, now));
     }
 
     void ContentManager::_NotifyKeptSessionsChanged() noexcept

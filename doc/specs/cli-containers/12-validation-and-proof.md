@@ -14,8 +14,9 @@ or a provider qualification. See the [M1.1 grid tests](#m11-recording-connection
 [M1.2a transport tests](#m12a-native-conpty), [M1.2b owner tests](#m12b-handoff),
 [M1.2c portable preview](#m12c-portable-preview), [M1.2d deferred reflow](#m12d-deferred-reflow),
 [M1.2e recovery loss](#m12e-local-recovery-loss), [M1.2f managed output](#m12f-managed-output-limits),
-[M1.2g DEC pages](#m12g-dec-page-capacity), [M1.2h images](#m12h-decoded-images)
-and [M1.2i rows](#m12i-variable-row-storage) for the actual native runs.
+[M1.2g DEC pages](#m12g-dec-page-capacity), [M1.2h images](#m12h-decoded-images),
+[M1.2i rows](#m12i-variable-row-storage) and [B1 binding](#b1-owner-only-binding)
+for the actual native runs.
 
 ## Safety arguments and their limits
 
@@ -261,7 +262,7 @@ drain status through the [private interface](../../../src/cascadia/TerminalContr
 
 The [isolated suite](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp)
 links the production `TerminalAppLib` and activates the control and connection
-DLLs. It constructs the [real owner](../../../src/cascadia/TerminalApp/ContentManager.cpp#L280)
+DLLs. It constructs the [real owner](../../../src/cascadia/TerminalApp/ContentManager.cpp#L290)
 on a dedicated dispatcher. No XAML page or package registration is involved.
 Run from a restored native Visual Studio developer PowerShell:
 
@@ -309,7 +310,7 @@ Source: `e669ce81e`.
 
 #### Reader setup failure after creation
 
-The [fault fixture](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L636)
+The [fault fixture](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L642)
 loads a [separately built connection DLL](../../../src/cascadia/ut_app/HeadlessContent/ReaderFailure.props).
 Only that build waits for the silent probe to exit, then injects
 `ERROR_NO_SYSTEM_RESOURCES` immediately before output-thread creation. No
@@ -337,19 +338,19 @@ of a live process tree or replay protection for a logical request.
   active origin. A coherent truncated prefix carries the reason. A cancelled,
   expired or unverified stream cannot supply a screen. Exceeding 8 MiB rejects
   the copy without reclassifying the transport. Late output cannot reseal it.
-- **[Expiry](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L432):**
+- **[Expiry](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L438):**
   use a one-second qualification interval instead of the ten-minute default.
   With no manual sweep or explicit close, lookup expired and the owner retired
   the control. A previously obtained snapshot still returned `ABxyE` and held
   all 12,000 charged cells until its final reference was released. Enter, Ctrl+D,
   raw input, clear and reset did not restart or mutate the final managed grid.
-- **[Pressure](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L486):**
+- **[Pressure](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L492):**
   a sweep requesting one retirement chose the older of two finalized records.
-  A live client was not eligible. A separate [observer test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L265)
+  A live client was not eligible. A separate [observer test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L271)
   held a VT observer across finalization and retirement. Drain completed without
   timing out, but refund still waited for the observer to return.
 
-The [stress case](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L515)
+The [stress case](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L521)
 ran eight cycles in each of three fresh TAEF hosts. Every cycle admitted eight
 512 × 256 grids with 3,584 history rows: `8 × 512 × (3584 + 2 × 256)` equals
 the full 16,777,216-cell budget. A ninth request failed without eviction.
@@ -367,7 +368,7 @@ All 24 cycles ended with zero charged records and cells.
 #### Matched idle windows
 
 A cold process lacks the activated DLLs and thread pools of a used one. The
-[soak](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L523)
+[soak](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L529)
 therefore kept one manager, dispatcher and TAEF host through 128 cycles
 (1,024 launches, 126 cycles with filled history). It sampled idle recovery
 **twice**, after cycles 8 and 128, without forcing a trim. All cycles refunded
@@ -432,7 +433,7 @@ one of the counters. Do not use this test build as an installed Terminal.
 
 #### Native observations
 
-Windows 11 build 26300, ARM64 Debug. The [owner barrier test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L703)
+Windows 11 build 26300, ARM64 Debug. The [owner barrier test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L709)
 first failed to query the private host interface. It now checks wrong-thread
 rejection, an obsolete release check after a fresh reservation, admission
 freeze, duplicate Quit, cancel, confirmed retirement with an outstanding loan,
@@ -480,7 +481,7 @@ Source: `7daa7bd52`.
 
 ### M1.2d deferred reflow
 
-**S2, DC-03 / INV-10.** The [owner test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L773)
+**S2, DC-03 / INV-10.** The [owner test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L779)
 uses the real projected core and a [native console client](../../../src/cascadia/UnitTests_Control/HeadlessConptyClient.cpp#L45).
 The old DLL failed the private resize interface query. The owner now checks
 that capability before creation. Run in a native developer PowerShell:
@@ -579,7 +580,7 @@ takes an exclusive read handle on **only the disposable preview executable**.
 Both a fresh file open and a direct attempt to start the launcher must fail
 with `ERROR_SHARING_VIOLATION`. Dispose the handle to repair the route.
 Before the change, the UI test timed out waiting for the launch buttons to
-be disabled. The [admission test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L987)
+be disabled. The [admission test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L993)
 also injects route loss between reservation and process handoff: the result is
 `ERROR_NOT_READY`, no PID or published content, and a full refund on cleanup.
 No new launch is attempted on repair.
@@ -596,7 +597,7 @@ It was not the foreground process when sampled after presentation.
 | Last window gone, then deny reopening | A non-activating list exposed the original advancing counter. X minimized it without ending the worker. Restore and close the row while the launcher is still blocked: both counter and owner exited. |
 | Deny reopening with two workers, then close the last window | The original long counter kept advancing. The short worker exited and displayed its own `Finished · Counter 10`. Removing the finished row did not close the live one. Repair removed the emergency island. A normal handoff found the same session and PID. |
 
-The [icon tests](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L945)
+The [icon tests](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L951)
 inject add and version failures into the registration logic. The UIA runs
 send the registered `TaskbarCreated` message synchronously to the **owned**
 handoff HWND, never a desktop broadcast. These are distinct tests: they do
@@ -703,7 +704,7 @@ insertion and 65,536 remove/reinsert operations without reassigning a live
 numeric ID. [Control tests](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1669)
 exercise reflow and [secondary buffers](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1719).
 
-The [native owner fixture](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L1050)
+The [native owner fixture](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L1056)
 uses real ConPTY writes fragmented at 1,021 bytes. An OSC totaling 65,536
 ASCII units, including delimiters, accepts a following 256 KiB printable burst
 and seals `AFTER`. With one more unit or 4,097 anonymous links, only `BEFORE`
@@ -751,7 +752,7 @@ A 12,399-cell limit also rejects a lazy resize triggered by ordinary text.
 The parser cannot process a later `RIS` or query to recover. Raising capacity
 does not revive a failed stream. Clean transport EOF cannot mask the failure.
 
-The [native owner fixture](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L1107)
+The [native owner fixture](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L1113)
 retains a finished 512 × 256 terminal with 32,223 history rows, leaving
 16,896 cells available. A new 120 × 40 client switches to page 2 and back.
 Only its first backing buffer fits. The owner peaks at 16,777,120 cells,
@@ -808,7 +809,7 @@ explicit resize rejects without signaling the client or changing the original
 or deferred reflow instead fences parsing. Transport EOF cannot turn an image
 failure into a final screen.
 
-The [native test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L1173)
+The [native test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L1179)
 uses the real owner, projected DLLs and ConPTY. With a 128 × 128 grid the
 client writes an oversized image, then another 256 KiB and exits zero. The
 transport reaches EOF but the grid reports `ImageStorageFailed` and retains
@@ -879,7 +880,7 @@ failed attribute growth leaves the three original run lengths intact.
   reject main and alternate resize at 227 bytes without signaling the client,
   succeed at 228, retain the combined glyph and account for a hidden DEC page.
 
-The [native owner test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L1254)
+The [native owner test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L1260)
 uses lower internal limits for exact boundary checks. Each 64-column row holds
 192 bytes of character capacity and 60 bytes of attribute capacity. A 504-byte
 terminal fills two rows; a third row fails. The client can still write a
@@ -890,7 +891,7 @@ charged, leaving 59 bytes for a 60-byte request. The original record is not
 evicted. Releasing both permits a new client to complete. All charges return
 to zero. These tests do not fill the default 128 MiB owner limit.
 
-With the default limits the [native reflow fixture](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L773)
+With the default limits the [native reflow fixture](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L779)
 held 30,120,060 dynamic row bytes before reflow, peaked at 30,421,320 and
 settled at 301,260 after shrinking to 100 columns. All three owner runs and
 12 same-host reflow iterations gave these values. Both normal completion and
@@ -939,17 +940,71 @@ The reader fault, 12 reflow and 12 image iterations passed. TIL passed
 765/766 (existing GH-4405 skip). Focused TerminalApp and settings suites
 passed 133/133 and 83/83.
 
-Source: `2f9a48ba6` plus these Git blobs. The private grid and budget IIDs
-require row accounting. Ordinary terminals do not enter the ledger.
+Source: `ab2f9a636`. The private grid and budget IIDs require row accounting.
+Ordinary terminals do not enter the ledger.
+
+### B1 owner-only binding
+
+**Internal feasibility check, not a G2 or G3 pass.** Real owner dispatcher,
+projected control, ConPTY and process. Synthetic ordinary-window witnesses,
+layout revisions, tab IDs and leaf IDs. No window, `TermControl`, UI insertion,
+input grant or painting in these tests. A binding here is an owner record.
+
+The [retention regression](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L1484)
+first failed after `SweepIndependent(1)` retired the **claimed** record. The
+other final record was eligible. With [pin-aware retirement](08-system-architecture.md#owner-only-binding-experiment),
+pressure skips the first and retires the second. The owner test clock is
+anchored to the real seal time. At 29,999 ms a contender is busy; at 30,000 ms
+it acquires a new ticket without a timer tick. Abort and commit of the old
+ticket cannot touch it. A fresh claim at 59,999 ms protects the record across
+the shortened 60,000 ms retention boundary. The bound record stays visible
+past the claim deadline. Detach makes it immediately unavailable; a sweep
+releases it without granting another minute.
+
+The [native barrier](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L1362)
+parks a 120 × 40 client after it reads `ESC[3;9R`. Two destinations contend
+on different dispatcher turns. Exercise abort, stale completion, commit,
+detach, rebind and stale detach. Check the original content, core, connection,
+root handle, `ABxyE`, 12,000-cell peak and zero swap-chain handle. Resume the
+same client. Its second query must get `ESC[4;10R`, not a replay. If it exits
+during preparation, reject the old commit and require a new claim. If it exits
+while bound, resolve that generation read-only. Both paths require exit zero,
+`END-42`, rejected late input and cleanup. A [failed parser with no screen](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L1260)
+cannot acquire a view.
+
+[Invalidation](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L1548)
+and [layout contention](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L1603)
+cover changed tab or leaf, a lost witness, an obsolete revision, reused window
+number, a foreign owner, duplicate destination IDs, explicit Close, cancelled
+and confirmed Quit. Closing a destination with a bound leaf and a pending
+candidate retires only the bound leaf. The [840 pin histories](13-interleavings.md#owner-only-bind-experiment-retention-and-stale-tickets)
+are separate abstract checks, not additional native races.
+
+Windows 11 build 26300, ARM64 Debug. The owner suite passed 22/22 in three
+hosts, native ConPTY 9/9 in two, and the reader setup fault passed. The five
+B1 cases separately passed 24 times each in a single TAEF host (120/120).
+For the focused run, verify the five test names with `/list` first. In a
+staged test directory the native command line must quote the query **after**
+`/select:`; quoting the whole argument was interpreted as a file pattern and
+ran the entire owner suite instead (22 × 24, 528/528, selection warning).
+That broader run is not included in the focused count.
+
+```cmd
+te.exe HeadlessContent.Tests.dll /select:"@Name='*::OwnerClaim*' or @Name='*::OwnerBoundExit'" /testMode:Loop /loopTest:24
+```
+
+Control passed 87/87, Terminal Core 195/195 and the eight focused TerminalApp
+selections 133/133. The portable preview separately recovered the same long
+counter at 11 and the finished counter at 10. Quit, both recovery-loss tests
+and the 1/8/16-client capacity run passed. These UI tests still exercise the
+management list only.
+
+Source: `ab2f9a636` plus these Git blobs:
 
 | Component | Sources |
 | --- | --- |
-| Row arena | `BufferBudget.hpp` `a767c4e18`, `Row.cpp` `510882eee`, `Row.hpp` `3362a4b78`, `textBuffer.cpp` `2b80cd521`, `textBuffer.hpp` `14522b4e4`, `ReflowTests.cpp` `af18da27d` |
-| Attribute storage | `rle.h` `93d89f407`, `small_vector.h` `13e17e9e4`, `RunLengthEncodingTests.cpp` `e7cb78073`, `renderer.cpp` `03284a78f` |
-| Images and VT | `ImageAllocator.hpp` `2a3d9873e`, `ImageSlice.cpp` `be7405304`, `ImageSlice.hpp` `efae8ba5e`, `ITerminalApi.hpp` `395be0e7a`, `PageManager.cpp` `4f6d565a2`, `SixelParser.cpp` `f3d7c6361`, `stateMachine.hpp` `7e1c0868b` |
-| Grid | `Terminal.cpp` `23eaeadbc`, `Terminal.hpp` `142afbea5`, `TerminalApi.cpp` `ffc962600`, `ControlCore.cpp` `866069c28`, `HeadlessControl.h` `c12300b1e`, `ConptyDrain.h` `4ec2093b6` |
-| Owner | `ContentManager.cpp` `e5a504835`, `ContentManager.h` `afa7a87c4`, `HeadlessLifetime.h` `09b84caba`, `IndependentPreview.h` `c08d11f2e` |
-| Fixtures | `ControlCoreTests.cpp` `37565d73f`, `HeadlessContentTests.cpp` `8e8123649`, `HeadlessConptyClient.cpp` `134fc1e98`, `Run-HeadlessConpty.ps1` `66618f916`, `Test-HeadlessPreview.ps1` `f96456c1b` |
+| Owner | `ContentManager.cpp` `aa6827413`, `ContentManager.h` `2f522acea` |
+| Fixtures | `HeadlessContentTests.cpp` `4bd6638d4`, `Run-HeadlessConpty.ps1` `bac00cc58` |
 
 **G2 remains open.** Arena commits, temporary extraction and reflow storage,
 allocator overhead and whole-process pressure need separate qualification.

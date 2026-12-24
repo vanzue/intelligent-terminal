@@ -22,8 +22,10 @@ buffers only when allocated and includes temporary overlap during resize.
 [M1.2h](12-validation-and-proof.md#m12h-decoded-images) limits decoded image
 storage per terminal and across the owner, including copies and reallocation.
 [M1.2i](12-validation-and-proof.md#m12i-variable-row-storage) accounts for
-heap-backed row text and attributes. The [first bind experiment](07-technical-roadmap.md#scope-of-the-first-experiment)
-is a test plan, not a preview feature.
+heap-backed row text and attributes. [B1](12-validation-and-proof.md#b1-owner-only-binding)
+exercises exclusive claims, generation changes and retention in the real
+owner with synthetic layout targets. The [first frame](07-technical-roadmap.md#scope-of-the-first-experiment)
+is still a test plan, not a preview feature.
 None of these paths exposes a general launch command, public protocol or
 attached view. Production resource limits remain open.
 

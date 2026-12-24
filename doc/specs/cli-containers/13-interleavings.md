@@ -83,12 +83,29 @@ admitted before the prompt and still held at the decision. Release can also
 happen naturally. A cancelled request must restore admission without retiring
 anything. The explicit model folds the last release and its recheck together.
 
+## Owner-only bind experiment: retention and stale tickets
+
+A finalized terminal is already reserved by A. Race a pressure sweep (selection
+then retirement) and the original retention deadline against A's delayed abort,
+A's claim deadline and B's subsequent claim, commit and detach. B's own claim
+deadline is beyond the end of this trace. A dispatcher may execute selection
+and retirement together; splitting them tests the stronger rule that the
+candidate list alone never authorizes retirement.
+
+Across 840 histories, removing ticket equality causes 108 invalid releases;
+admitting past retention causes 294 errors. Omitting the pin recheck permits
+72 invalid retirements. Hiding pinned content at the original deadline fails
+456 histories. Renewing retention on detach fails 316, and not advancing the
+view generation fails 474. These results concern a single owner record, not
+control construction, layout staging or input authorization.
+
 ## Reproduce
 
 Run the following self-contained block with Python 3.10+ and assertions enabled.
 It needs no repository imports, files or Windows APIs. The M0 baseline covers
-**16,054** guarded histories and **18** fixed scenarios. The two later models
-add **390** histories. Check the expected mutation counts separately.
+**16,054** guarded histories and **18** fixed scenarios. Shutdown checks add
+**390** histories and the owner pin check adds **840**, for **17,284** in all.
+Check the expected mutation counts separately.
 
 ```python
 from itertools import product
@@ -228,6 +245,61 @@ views = ((t, dict(zip('AB', outcomes))) for outcomes in product([False, True], r
                         lane('old', 'callback'), lane('owner', 'close')))
 check('view', views, view, 4480, split=2464, late=768, connection_only=168,
       swap=768, drop=768)
+
+
+def pin(t, fault):
+    # A is holding a claim at entry. B only requests after A's deadline.
+    slot, live, expired, selected = 'A', True, False, False
+    admitted, generation = False, 1
+    for i, event in enumerate(t):
+        if event == 'expireA' and slot == 'A':
+            slot = None
+        elif event == 'abortA':
+            if slot == 'A' or (slot == 'B' and fault == 'any_ticket'):
+                slot = None
+        elif event == 'claimB':
+            admitted = live and not expired
+            if admitted or (live and fault == 'late_admit'):
+                slot = 'B'
+        elif event == 'commitB' and admitted:
+            if not live or slot != 'B':
+                return False
+            slot = 'view'
+            generation += 1
+        elif event == 'detachB' and admitted:
+            if not live or slot != 'view':
+                return False
+            slot = None
+            generation += fault != 'reuse_generation'
+            if fault == 'renew':
+                expired = False
+        elif event == 'ttl':
+            expired = True
+        elif event == 'select':
+            selected = live and slot is None
+        elif event == 'retire' and selected:
+            if slot is None or fault == 'stale_selection':
+                if slot is not None:
+                    return False
+                live = False
+        # Derive the expected pins from events, not from the slot under test.
+        prefix = t[:i + 1]
+        b = admitted and 'detachB' not in prefix
+        a = 'expireA' not in prefix and 'abortA' not in prefix
+        visible = live and (not expired or (slot is not None and fault != 'hide_pin'))
+        if visible != (live and ('ttl' not in prefix or a or b)):
+            return False
+        if (slot is not None) != (a or b):
+            return False
+        if admitted and 'detachB' in prefix and generation != 3:
+            return False
+    return True
+
+
+pins = merge(['expireA', 'claimB', 'commitB', 'detachB'], ['abortA'],
+             ['select', 'retire'], ['ttl'])
+check('pin', pins, pin, 840, any_ticket=108, late_admit=294, stale_selection=72,
+      hide_pin=456, renew=316, reuse_generation=474)
 
 
 def window(case, fault):

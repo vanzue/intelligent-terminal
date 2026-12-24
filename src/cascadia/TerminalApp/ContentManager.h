@@ -57,6 +57,13 @@ namespace winrt::TerminalApp::implementation
             _independentLedger->ownerRowLimit = std::min(ownerRowLimit, _ownerRowLimit);
         }
 
+        using IndependentClock = uint64_t (*)() noexcept;
+        ContentManager(uint32_t retentionMs, IndependentClock clock) :
+            _retentionMs{ retentionMs }, _now{ clock }
+        {
+            THROW_HR_IF_NULL(E_INVALIDARG, clock);
+        }
+
         // Internal owner experiment. No IDL or user admission path.
         struct IndependentStart
         {
@@ -74,6 +81,49 @@ namespace winrt::TerminalApp::implementation
             uint64_t rowBytes{};
             uint64_t peakRowBytes{};
         };
+        // Owner-only cold-bind experiment. The layout host retains the witness,
+        // never the claimant. A numeric window ID alone cannot revive it.
+        struct IndependentWindow
+        {
+            IndependentWindow() = default;
+            IndependentWindow(const IndependentWindow&) = delete;
+            IndependentWindow& operator=(const IndependentWindow&) = delete;
+            uint64_t Revision() const noexcept { return _revision; }
+
+        private:
+            friend struct ContentManager;
+            winrt::guid _owner{};
+            uint64_t _number{};
+            uint64_t _revision{}; // Zero after withdrawal.
+        };
+        struct IndependentTarget
+        {
+            std::weak_ptr<IndependentWindow> window;
+            uint64_t revision{};
+            winrt::guid tabId{};
+            winrt::guid leafId{};
+        };
+        struct IndependentClaim
+        {
+            winrt::guid sessionId{};
+            uint64_t contentId{};
+            uint64_t ticket{};
+        };
+        struct IndependentBinding
+        {
+            winrt::guid sessionId{};
+            uint64_t contentId{};
+            uint64_t generation{};
+        };
+        std::shared_ptr<IndependentWindow> CreateIndependentWindow(uint64_t number);
+        void InvalidateIndependentLayout(const std::shared_ptr<IndependentWindow>& window, bool closing);
+        HRESULT ClaimIndependent(const winrt::guid& sessionId, const IndependentTarget& target, IndependentClaim& claim) noexcept;
+        HRESULT AbortIndependent(const IndependentClaim& claim) noexcept;
+        HRESULT CommitIndependent(const IndependentClaim& claim, const IndependentTarget& staged, IndependentBinding& binding) noexcept;
+        HRESULT DetachIndependent(const IndependentBinding& binding) noexcept;
+        Microsoft::Terminal::Control::ControlInteractivity ResolveIndependentView(const IndependentBinding& binding, bool& readOnly) const;
+        uint64_t IndependentViewGeneration(const winrt::guid& sessionId) const;
+
         IndependentStart StartIndependent(const Microsoft::Terminal::Control::IControlSettings& settings,
                                           const Windows::Foundation::Collections::ValueSet& recipe,
                                           uint32_t columns,
@@ -327,13 +377,46 @@ namespace winrt::TerminalApp::implementation
             wil::unique_threadpool_work_nowait work;
             static void CALLBACK Run(PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) noexcept;
         };
+        enum class Presentation
+        {
+            Unbound,
+            Claimed,
+            Bound
+        };
+        struct IndependentView
+        {
+            Presentation phase{ Presentation::Unbound };
+            uint64_t generation{ 1 };
+            uint64_t ticket{};
+            uint64_t claimedAtMs{};
+            bool finalAtClaim{};
+            IndependentTarget target;
+            bool Pinned(uint64_t now) const noexcept;
+            void Unbind() noexcept;
+        };
         struct IndependentSlot
         {
             uint64_t contentId;
             std::unique_ptr<IndependentCleanup> cleanup;
             IndependentPhase phase{ IndependentPhase::Starting };
             uint64_t finalizedAtMs{};
+            IndependentView view{};
+            bool Matches(const IndependentClaim& claim) const noexcept
+            {
+                return phase == IndependentPhase::Available && contentId == claim.contentId &&
+                       view.phase == Presentation::Claimed && view.ticket == claim.ticket;
+            }
+            bool Matches(const IndependentBinding& binding) const noexcept
+            {
+                return phase == IndependentPhase::Available && contentId == binding.contentId &&
+                       view.phase == Presentation::Bound && view.generation == binding.generation;
+            }
         };
+        winrt::guid _viewOwner{};
+        uint64_t _lastClaim{};
+        static constexpr uint64_t _claimLifetimeMs = 30000;
+        bool _available(const IndependentSlot& slot, uint64_t now) const noexcept;
+        static HRESULT _viewAccess(const Microsoft::Terminal::Control::ControlInteractivity& content, const winrt::guid& sessionId, bool& readOnly);
         // Only _content owns the control. The address stays reserved during
         // teardown, even after removal from all lookups.
         std::unordered_map<winrt::guid, IndependentSlot> _independent;
@@ -354,10 +437,17 @@ namespace winrt::TerminalApp::implementation
         static constexpr uint64_t _ownerRowLimit = 128ull * 1024 * 1024;
         static constexpr uint32_t _recordLimit = 16;
         uint32_t _retentionMs{ 10 * 60 * 1000 };
+        IndependentClock _now{ []() noexcept -> uint64_t { return GetTickCount64(); } };
         Windows::System::DispatcherQueueTimer _retentionTimer{ nullptr };
         void _ensureRetentionTimer();
         bool _expired(uint64_t finalizedAtMs, uint64_t now) const noexcept;
-        bool _retireIndependent(const winrt::guid& sessionId, IndependentPhase expected, uint64_t contentId = 0);
+        enum class Retirement
+        {
+            StartupFailure,
+            Close,
+            Sweep
+        };
+        bool _retireIndependent(const winrt::guid& sessionId, Retirement reason, uint64_t contentId = 0);
         static void _FenceReplacedNativeAgentProgress(TerminalContent& content);
         static void _ConfirmNativeAgentOwner(TerminalContent& content, const winrt::hstring& providerId, const std::string& sessionId, const std::string& location);
         bool _UsesNativeAgentFallback(const TerminalContent& content) const noexcept;

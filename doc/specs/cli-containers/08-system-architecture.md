@@ -65,7 +65,7 @@ second public execution address.
 
 ### Internal ownership experiment
 
-The M1.2b [owner entry](../../../src/cascadia/TerminalApp/ContentManager.cpp#L280)
+The M1.2b [owner entry](../../../src/cascadia/TerminalApp/ContentManager.cpp#L290)
 is C++ only. It runs on the `ContentManager` dispatcher, not through the shell,
 a protocol verb or the kept-tab UI. Reserve record and grid capacity before
 allocation. Activate `ControlInteractivity` and query the [private grid interface](../../../src/cascadia/TerminalControl/HeadlessControl.h)
@@ -83,13 +83,47 @@ is released. This accounts for the grid, an executing observer, an outstanding
 final-screen reference and deferred connection destruction. It is not a process
 keep-alive or a byte quota.
 
-The [owner sweep](../../../src/cascadia/TerminalApp/ContentManager.cpp#L447)
+The [owner sweep](../../../src/cascadia/TerminalApp/ContentManager.cpp#L458)
 orders finalized, detached records by monotonic seal time, then content ID.
 Lookup enforces the original deadline even if the dispatcher tick is late.
 A timer reclaims expired records; an explicit pressure target can retire older
 eligible records sooner. This target is an internal input, not an OS memory
-pressure detector. Admission never sweeps to make room. No M1 record has a
-view or claim. M2 must exempt both and recheck the pin at retirement.
+pressure detector. Admission never sweeps to make room. The [owner-only bind
+experiment](12-validation-and-proof.md#b1-owner-only-binding) adds a separate
+presentation slot to the record, not a second content owner. The ordinary
+preview does not use this slot.
+
+### Owner-only binding experiment
+
+A [claim](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2025) carries
+only the session, content ID and an owner-issued ticket. Its target is stored
+by the owner. The ticket is not a reference to the control, a grant or a view
+generation. Aborting preparation discards that ticket without changing the
+unbound interval. A competing claim cannot steal it. Only a matching
+[commit](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2082) publishes
+a binding and increments the generation. [Detach](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2135)
+increments it again. A stale completion, abort, detach or lookup cannot change
+or resolve a successor.
+
+Each [window witness](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1920)
+belongs to one manager. The slot keeps only a weak reference. Before commit
+compare the exact object, layout revision and planned tab and leaf identities
+with the staged destination. A layout change invalidates pending plans, not
+existing bindings. Explicit window close retires committed leaves and cancels
+preparation without closing the unbound client. Loss of a witness alone is
+not consent to terminate work. A future adapter must own the witness in the
+real window, advance it on every relevant change, report close before releasing
+it and derive staged facts from the actual tree. A test witness cannot prove
+the existence, eligibility or layout of a real window.
+
+Both [live claims and bindings](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1971)
+protect final content against expiry and pressure. The 30-second claim deadline
+is independent of the retention deadline. Lookups use the pin even if the
+retention timer is late. Check it at candidate selection and again at
+[retirement](../../../src/cascadia/TerminalApp/ContentManager.cpp#L521).
+Unpinning never restarts retention. Explicit Close wins over either pin.
+Starting Quit cancels pending placements; cancelling Quit permits fresh claims
+without reviving an old ticket.
 
 ### Three different retention rules
 
@@ -154,7 +188,7 @@ entry point.
   host in the routing array. A worker releasing the last charge never posts
   `WM_QUIT`. While waiting for shutdown, the preview arms a one-shot 250 ms
   recheck on the owner dispatcher. Every tick checks the current windows and
-  reservations, not a cached count. The [quit commit](../../../src/cascadia/TerminalApp/ContentManager.cpp#L247)
+  reservations, not a cached count. The [quit commit](../../../src/cascadia/TerminalApp/ContentManager.cpp#L257)
   fences admission before the host leaves its message loop.
 - **Explicit Quit.** [Page confirmation](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L16096)
   used to lead to a direct quit message. [AppHost](../../../src/cascadia/WindowsTerminal/AppHost.cpp#L1124)
@@ -251,7 +285,7 @@ admission. Reclaiming content removes the screen, not the separate, bounded
 operation outcome. Explicit close removes access to the screen without waiting
 for expiry. Removal from lookup is not proof of disposal:
 [`ControlInteractivity::Close`](../../../src/cascadia/TerminalControl/ControlInteractivity.cpp#L131)
-raises `Closed` before closing the core, and the [ordinary close handler](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1434)
+raises `Closed` before closing the core, and the [ordinary close handler](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1462)
 can remove the table entry then. For managed content keep the lifetime reference
 and charges until callbacks, I/O and presentation resources are released.
 

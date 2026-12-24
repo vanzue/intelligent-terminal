@@ -61,6 +61,12 @@ namespace TerminalAppUnitTests
         TEST_METHOD(OwnerPageBudget);
         TEST_METHOD(OwnerImageBudget);
         TEST_METHOD(OwnerRowBudget);
+        TEST_METHOD(OwnerClaimCompetition);
+        TEST_METHOD(OwnerClaimRetention);
+        TEST_METHOD(OwnerClaimInvalidation);
+        TEST_METHOD(OwnerClaimLayout);
+        TEST_METHOD(OwnerBoundExit);
+        void _claimCompetition(bool bindBeforeExit);
         void _resourceStress(int cycles);
 
         struct Owner
@@ -1287,6 +1293,14 @@ namespace TerminalAppUnitTests
                 const auto text = core.ReadEntireBuffer();
                 VERIFY_IS_TRUE(std::wstring_view{ text }.starts_with(L"A\u0301B"));
                 VERIFY_ARE_EQUAL(!refused, std::wstring_view{ text }.find(L"END-ROW") != std::wstring_view::npos);
+                if (refused)
+                {
+                    const auto window = owner.manager->CreateIndependentWindow(1);
+                    const Manager::IndependentTarget target{ window, window->Revision(), ::Microsoft::Console::Utils::CreateGuid(), ::Microsoft::Console::Utils::CreateGuid() };
+                    Manager::IndependentClaim claim;
+                    VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NO_DATA), owner.manager->ClaimIndependent(receipt.launch.sessionId, target, claim));
+                    VERIFY_ARE_EQUAL(0ull, claim.ticket);
+                }
             });
             return receipt;
         };
@@ -1312,6 +1326,363 @@ namespace TerminalAppUnitTests
         VERIFY_ARE_EQUAL(0ull, usage.rowBytes);
         VERIFY_ARE_EQUAL(0ull, usage.cells);
         VERIFY_ARE_EQUAL(0u, usage.records);
+    }
+
+    namespace
+    {
+        using Claim = Manager::IndependentClaim;
+        using Binding = Manager::IndependentBinding;
+        using Target = Manager::IndependentTarget;
+        using Window = Manager::IndependentWindow;
+
+        Target newTab(const std::shared_ptr<Window>& window)
+        {
+            return { window, window->Revision(), ::Microsoft::Console::Utils::CreateGuid(), ::Microsoft::Console::Utils::CreateGuid() };
+        }
+
+        // Advance on the owner dispatcher only. The core still records its real
+        // monotonic seal time, which is the origin for the retention checks.
+        thread_local uint64_t testTime{};
+        uint64_t ownerTime() noexcept
+        {
+            return testTime;
+        }
+    }
+
+    void HeadlessContentTests::OwnerClaimCompetition()
+    {
+        _claimCompetition(false);
+    }
+
+    void HeadlessContentTests::OwnerBoundExit()
+    {
+        _claimCompetition(true);
+    }
+
+    void HeadlessContentTests::_claimCompetition(const bool bindBeforeExit)
+    {
+        Owner owner;
+        const auto nonce = ::Microsoft::Console::Utils::GuidToPlainString(::Microsoft::Console::Utils::CreateGuid());
+        const auto prefix = L"Local\\WT.Grid." + nonce;
+        wil::unique_event ack;
+        wil::unique_event resume;
+        ack.create(wil::EventOptions::None, (prefix + L".ack").c_str());
+        resume.create(wil::EventOptions::None, (prefix + L".resume").c_str());
+        const auto release = wil::scope_exit([&]() noexcept { resume.SetEvent(); });
+        Manager::IndependentStart receipt;
+        wil::unique_handle root;
+        wil::shared_event ready;
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            settings->HistorySize(20);
+            const auto launch = recipe(L"owner fixture");
+            const winrt::hstring environment[]{ L"GRID_PROBE=120x40", L"GRID_LITERAL=%SystemRoot%", L"GRID_EMPTY=", L"tmp", winrt::hstring{ L"GRID_OWNER_BARRIER=" + nonce } };
+            launch.Insert(L"nativeEnvironment", winrt::Windows::Foundation::PropertyValue::CreateStringArray(environment));
+            receipt = owner.manager->StartIndependent(*settings, launch, 120, 40);
+            VERIFY_ARE_EQUAL(S_OK, receipt.launch.result);
+            const auto content = owner.manager->TryLookupIndependent(receipt.launch.sessionId);
+            ready = finalized(content);
+            VERIFY_SUCCEEDED(content.Core().Connection().as<TerminalConnection::IConptyLaunch>()->DuplicateRootProcess(root.addressof()));
+        });
+        VERIFY_IS_TRUE(ack.wait(8000)); // The real client has already read the first CPR.
+        const auto id = receipt.launch.sessionId;
+        Claim pending;
+        Target selected;
+        std::shared_ptr<Window> first;
+        std::shared_ptr<Window> second;
+        owner.run([&] {
+            first = owner.manager->CreateIndependentWindow(1);
+            second = owner.manager->CreateIndependentWindow(2);
+            selected = newTab(first);
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, selected, pending));
+        });
+        Binding ending;
+        VERIFY_ARE_EQUAL(RPC_E_WRONG_THREAD, owner.manager->CommitIndependent(pending, selected, ending));
+        VERIFY_ARE_EQUAL(RPC_E_WRONG_THREAD, owner.manager->AbortIndependent(pending));
+        owner.run([&] {
+            const auto original = owner.manager->TryLookupIndependent(id);
+            const auto core = original.Core();
+            const auto connection = core.Connection();
+            VERIFY_IS_TRUE(std::wstring_view{ core.ReadEntireBuffer() }.find(L"ABxyE") != std::wstring_view::npos);
+            const auto generation = owner.manager->IndependentViewGeneration(id);
+            Claim loser;
+            VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_BUSY), owner.manager->ClaimIndependent(id, newTab(second), loser));
+            VERIFY_ARE_EQUAL(S_FALSE, owner.manager->AbortIndependent(loser));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->AbortIndependent(pending)); // Failed preparation.
+            VERIFY_ARE_EQUAL(generation, owner.manager->IndependentViewGeneration(id));
+            const auto old = pending;
+            selected = newTab(second);
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, selected, pending));
+            VERIFY_ARE_EQUAL(S_FALSE, owner.manager->AbortIndependent(old));
+            Binding stale;
+            VERIFY_FAILED(owner.manager->CommitIndependent(old, selected, stale));
+            Binding binding;
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->CommitIndependent(pending, selected, binding));
+            VERIFY_ARE_EQUAL(generation + 1, binding.generation);
+            VERIFY_ARE_EQUAL(S_FALSE, owner.manager->AbortIndependent(pending));
+            VERIFY_FAILED(owner.manager->CommitIndependent(pending, selected, stale));
+            VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_ALREADY_ASSIGNED), owner.manager->ClaimIndependent(id, newTab(first), loser));
+            bool readOnly{};
+            VERIFY_IS_TRUE(owner.manager->ResolveIndependentView(binding, readOnly) == original);
+            VERIFY_IS_FALSE(readOnly);
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->DetachIndependent(binding));
+            VERIFY_ARE_EQUAL(generation + 2, owner.manager->IndependentViewGeneration(id));
+            VERIFY_IS_FALSE(static_cast<bool>(owner.manager->ResolveIndependentView(binding, readOnly)));
+            selected = newTab(first);
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, selected, pending));
+            Binding replacement;
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->CommitIndependent(pending, selected, replacement));
+            VERIFY_ARE_EQUAL(generation + 3, replacement.generation);
+            VERIFY_ARE_EQUAL(S_FALSE, owner.manager->DetachIndependent(binding));
+            VERIFY_IS_TRUE(owner.manager->ResolveIndependentView(replacement, readOnly).Core() == core);
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->DetachIndependent(replacement));
+            VERIFY_IS_TRUE(core.Connection() == connection && connection.SessionId() == id);
+            VERIFY_IS_TRUE(connection.State() == TerminalConnection::ConnectionState::Connected);
+            VERIFY_ARE_EQUAL(receipt.launch.rootPid, GetProcessId(root.get()));
+            VERIFY_ARE_EQUAL(static_cast<DWORD>(WAIT_TIMEOUT), WaitForSingleObject(root.get(), 0));
+            VERIFY_ARE_EQUAL(0ull, core.SwapChainHandle());
+            VERIFY_IS_TRUE(std::wstring_view{ core.ReadEntireBuffer() }.find(L"ABxyE") != std::wstring_view::npos);
+            VERIFY_ARE_EQUAL(12000ull, owner.manager->IndependentCharges().peakCells);
+            selected = newTab(second);
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, selected, pending));
+            if (bindBeforeExit)
+            {
+                VERIFY_ARE_EQUAL(S_OK, owner.manager->CommitIndependent(pending, selected, ending));
+                VERIFY_IS_TRUE(owner.manager->ResolveIndependentView(ending, readOnly) == original);
+                VERIFY_IS_FALSE(readOnly);
+            }
+        });
+        resume.SetEvent(); // The second CPR must progress while claimed or bound.
+        VERIFY_IS_TRUE(ready.wait(8000));
+        VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 5000));
+        DWORD code{};
+        VERIFY_WIN32_BOOL_SUCCEEDED(GetExitCodeProcess(root.get(), &code));
+        VERIFY_ARE_EQUAL(0u, code);
+        owner.run([&] {
+            if (!bindBeforeExit)
+            {
+                VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_RETRY), owner.manager->CommitIndependent(pending, selected, ending));
+                VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, selected, pending));
+                VERIFY_ARE_EQUAL(S_OK, owner.manager->CommitIndependent(pending, selected, ending));
+            }
+            VERIFY_ARE_EQUAL(0u, owner.manager->SweepIndependent(16));
+            bool readOnly{};
+            const auto content = owner.manager->ResolveIndependentView(ending, readOnly);
+            VERIFY_IS_TRUE(static_cast<bool>(content));
+            const auto core = content.Core();
+            VERIFY_IS_TRUE(readOnly);
+            VERIFY_IS_TRUE(std::wstring_view{ core.ReadEntireBuffer() }.find(L"END-42") != std::wstring_view::npos);
+            VERIFY_THROWS(core.SendInput(L"late"), winrt::hresult_error);
+            VERIFY_IS_TRUE(owner.manager->CloseIndependent(id));
+            VERIFY_ARE_EQUAL(S_FALSE, owner.manager->DetachIndependent(ending));
+            VERIFY_IS_FALSE(static_cast<bool>(owner.manager->ResolveIndependentView(ending, readOnly)));
+        });
+        VERIFY_IS_TRUE(receipt.released.wait(8000));
+        VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
+    }
+
+    void HeadlessContentTests::OwnerClaimRetention()
+    {
+        Owner owner;
+        Manager::IndependentStart records[2];
+        owner.run([&] {
+            testTime = GetTickCount64();
+            owner.manager = winrt::make_self<Manager>(60000u, &ownerTime);
+        });
+        for (auto& record : records)
+        {
+            wil::shared_event ready;
+            owner.run([&] {
+                const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+                record = owner.manager->StartIndependent(*settings, recipe(L"final screen"), 120, 40);
+                VERIFY_ARE_EQUAL(S_OK, record.launch.result);
+                ready = finalized(owner.manager->TryLookupIndependent(record.launch.sessionId));
+            });
+            VERIFY_IS_TRUE(ready.wait(8000));
+        }
+        owner.run([&] {
+            const auto id = records[0].launch.sessionId;
+            const auto window = owner.manager->CreateIndependentWindow(1);
+            const auto target = newTab(window);
+            const auto at = owner.manager->TryLookupIndependent(id).Core().as<Control::IHeadlessControl>()->FinalizedAtMs();
+            testTime = at;
+            Claim abandoned;
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, target, abandoned));
+            VERIFY_ARE_EQUAL(1u, owner.manager->SweepIndependent(1));
+            VERIFY_IS_TRUE(static_cast<bool>(owner.manager->TryLookupIndependent(id)));
+            VERIFY_IS_FALSE(static_cast<bool>(owner.manager->TryLookupIndependent(records[1].launch.sessionId)));
+            Claim next;
+            testTime = at + 29999;
+            VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_BUSY), owner.manager->ClaimIndependent(id, target, next));
+            testTime = at + 30000; // No dispatcher tick between expiry and the new claim.
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, target, next));
+            Binding binding;
+            VERIFY_FAILED(owner.manager->CommitIndependent(abandoned, target, binding));
+            VERIFY_ARE_EQUAL(S_FALSE, owner.manager->AbortIndependent(abandoned));
+            testTime = at + 59999;
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->AbortIndependent(next));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, target, next));
+            testTime = at + 60000;
+            VERIFY_ARE_EQUAL(0u, owner.manager->SweepIndependent(16));
+            VERIFY_IS_TRUE(owner.manager->IndependentSessions() == std::vector{ id });
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->CommitIndependent(next, target, binding));
+            testTime += 60000;
+            VERIFY_ARE_EQUAL(0u, owner.manager->SweepIndependent(16));
+            bool readOnly{};
+            VERIFY_IS_TRUE(static_cast<bool>(owner.manager->ResolveIndependentView(binding, readOnly)));
+            VERIFY_IS_TRUE(readOnly);
+            winrt::com_ptr<Control::IFinalScreen> screen;
+            VERIFY_SUCCEEDED(owner.manager->GetIndependentFinalScreen(id, screen.put()));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->DetachIndependent(binding));
+            VERIFY_IS_FALSE(static_cast<bool>(owner.manager->TryLookupIndependent(id)));
+            VERIFY_IS_TRUE(owner.manager->IndependentSessions().empty());
+            VERIFY_ARE_EQUAL(1u, owner.manager->SweepIndependent());
+        });
+        for (const auto& record : records)
+        {
+            VERIFY_IS_TRUE(record.released.wait(8000));
+        }
+        VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
+    }
+
+    void HeadlessContentTests::OwnerClaimInvalidation()
+    {
+        Owner owner;
+        Manager::IndependentStart record;
+        wil::shared_event ready;
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            record = owner.manager->StartIndependent(*settings, recipe(L"final screen"), 120, 40);
+            VERIFY_ARE_EQUAL(S_OK, record.launch.result);
+            ready = finalized(owner.manager->TryLookupIndependent(record.launch.sessionId));
+        });
+        VERIFY_IS_TRUE(ready.wait(8000));
+        owner.run([&] {
+            const auto id = record.launch.sessionId;
+            const auto first = owner.manager->CreateIndependentWindow(2);
+            const auto selected = newTab(first);
+            Claim claim;
+            Binding binding;
+            for (const bool changeTab : { false, true })
+            {
+                VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, selected, claim));
+                auto other = selected;
+                (changeTab ? other.tabId : other.leafId) = ::Microsoft::Console::Utils::CreateGuid();
+                VERIFY_FAILED(owner.manager->CommitIndependent(claim, other, binding));
+                VERIFY_ARE_EQUAL(S_FALSE, owner.manager->AbortIndependent(claim));
+            }
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, selected, claim));
+            owner.manager->InvalidateIndependentLayout(first, false);
+            VERIFY_FAILED(owner.manager->CommitIndependent(claim, selected, binding));
+            VERIFY_FAILED(owner.manager->ClaimIndependent(id, selected, claim));
+            const auto second = owner.manager->CreateIndependentWindow(2);
+            const auto current = newTab(first);
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, current, claim));
+            owner.manager->InvalidateIndependentLayout(first, true);
+            auto reused = current;
+            reused.window = second;
+            owner.manager->InvalidateIndependentLayout(second, false);
+            VERIFY_ARE_EQUAL(current.revision, second->Revision());
+            VERIFY_FAILED(owner.manager->CommitIndependent(claim, reused, binding));
+            VERIFY_FAILED(owner.manager->ClaimIndependent(id, current, claim));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, reused, claim));
+            const auto host = owner.manager.as<::Microsoft::Terminal::IIndependentHost>();
+            VERIFY_ARE_EQUAL(S_OK, host->BeginQuit());
+            Claim loser;
+            VERIFY_FAILED(owner.manager->ClaimIndependent(id, reused, loser));
+            VERIFY_FAILED(owner.manager->CommitIndependent(claim, reused, binding));
+            VERIFY_ARE_EQUAL(S_OK, host->FinishQuit(FALSE));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, reused, claim));
+            VERIFY_IS_TRUE(owner.manager->CloseIndependent(id));
+            VERIFY_FAILED(owner.manager->CommitIndependent(claim, reused, binding));
+            VERIFY_ARE_EQUAL(S_FALSE, owner.manager->AbortIndependent(claim));
+        });
+        VERIFY_IS_TRUE(record.released.wait(8000));
+    }
+
+    void HeadlessContentTests::OwnerClaimLayout()
+    {
+        Owner owner;
+        Manager::IndependentStart records[2];
+        owner.run([&] {
+            testTime = GetTickCount64();
+            owner.manager = winrt::make_self<Manager>(120000u, &ownerTime);
+        });
+        for (auto& record : records)
+        {
+            wil::shared_event ready;
+            owner.run([&] {
+                const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+                record = owner.manager->StartIndependent(*settings, recipe(L"final screen"), 120, 40);
+                VERIFY_ARE_EQUAL(S_OK, record.launch.result);
+                ready = finalized(owner.manager->TryLookupIndependent(record.launch.sessionId));
+            });
+            VERIFY_IS_TRUE(ready.wait(8000));
+        }
+        owner.run([&] {
+            const auto a = records[0].launch.sessionId;
+            const auto b = records[1].launch.sessionId;
+            const auto window = owner.manager->CreateIndependentWindow(7);
+            const auto selected = newTab(window);
+            Claim first;
+            Claim second;
+            Binding binding;
+            Binding rejected;
+            const auto foreign = winrt::make_self<Manager>()->CreateIndependentWindow(7);
+            VERIFY_ARE_EQUAL(E_INVALIDARG, owner.manager->ClaimIndependent(a, newTab(foreign), first));
+            VERIFY_ARE_EQUAL(E_INVALIDARG, owner.manager->ClaimIndependent(a, {}, first));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(a, selected, first));
+            testTime += 30000;
+            VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_TIMEOUT), owner.manager->CommitIndependent(first, selected, rejected));
+            VERIFY_ARE_EQUAL(0ull, rejected.generation);
+            auto temporary = owner.manager->CreateIndependentWindow(8);
+            const auto vanished = newTab(temporary);
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(a, vanished, first));
+            temporary.reset();
+            VERIFY_IS_TRUE(vanished.window.expired());
+            VERIFY_FAILED(owner.manager->CommitIndependent(first, vanished, rejected));
+            const auto other = newTab(window);
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(a, selected, first));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(b, other, second));
+            auto forged = first;
+            forged.contentId = records[1].contentId;
+            VERIFY_ARE_EQUAL(S_FALSE, owner.manager->AbortIndependent(forged));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->CommitIndependent(first, selected, binding));
+            VERIFY_FAILED(owner.manager->CommitIndependent(second, other, rejected)); // Layout changed.
+            for (const bool duplicateTab : { true, false })
+            {
+                auto duplicate = newTab(window);
+                if (duplicateTab)
+                {
+                    duplicate.tabId = selected.tabId;
+                }
+                else
+                {
+                    duplicate.leafId = selected.leafId;
+                }
+                VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(b, duplicate, second));
+                VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_ALREADY_ASSIGNED), owner.manager->CommitIndependent(second, duplicate, rejected));
+            }
+            const auto waiting = newTab(window);
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(b, waiting, second));
+            owner.manager->InvalidateIndependentLayout(window, true);
+            VERIFY_IS_FALSE(static_cast<bool>(owner.manager->TryLookupIndependent(a))); // Committed leaf closed.
+            VERIFY_IS_TRUE(static_cast<bool>(owner.manager->TryLookupIndependent(b))); // Candidate survived.
+            VERIFY_FAILED(owner.manager->CommitIndependent(second, waiting, rejected));
+            const auto replacement = owner.manager->CreateIndependentWindow(7);
+            const auto fresh = newTab(replacement);
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(b, fresh, second));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->CommitIndependent(second, fresh, binding));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->BeginQuit());
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->FinishQuit(TRUE));
+            VERIFY_ARE_EQUAL(S_FALSE, owner.manager->DetachIndependent(binding));
+            VERIFY_IS_TRUE(owner.manager->IndependentSessions().empty());
+        });
+        for (const auto& record : records)
+        {
+            VERIFY_IS_TRUE(record.released.wait(8000));
+        }
+        owner.run([&] { VERIFY_ARE_EQUAL(S_OK, owner.manager->TryCommitQuit()); });
     }
 
     void HeadlessContentTests::OwnerRejectsBeforeLaunch()

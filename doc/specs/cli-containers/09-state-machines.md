@@ -89,6 +89,24 @@ unbound. The first round trip can instead use two explicit operations, detach
 and attach, with a visible unbound interval and no promise to restore the old
 location.
 
+### What the owner slot proves
+
+The [B1 experiment](12-validation-and-proof.md#b1-owner-only-binding) orders
+claims, commit and detach on the existing owner dispatcher. Projected control
+and final-screen calls are outside the registry mutex. The owner checks the
+same record and ticket again before publication. An expired or superseded
+ticket cannot withdraw the current reservation. The [pin model](13-interleavings.md#owner-only-bind-experiment-retention-and-stale-tickets)
+checks the ordering even if a sweep is split across two dispatcher turns.
+
+The [access probe](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1999)
+requires a connected transport and pending parser, or a sealed screen for the
+same session. If a live claim becomes final, fail the old commit and require
+a fresh read-only selection. If a bound session later seals, resolving the
+same generation yields read-only content. A failure without a screen is not
+viewable. This is a lookup result, **not** authority for a later input write.
+A presentation adapter still has to fence actual UI callbacks at delivery,
+including the interval between transport termination and owner notification.
+
 ## Thread and I/O rules
 
 - Bind queued callbacks to the original connection object and generation.
