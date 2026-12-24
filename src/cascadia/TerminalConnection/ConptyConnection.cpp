@@ -4,6 +4,9 @@
 #include "pch.h"
 #include "ConptyConnection.h"
 #include "ConptyOutput.h"
+#ifdef WT_TEST_COLD_BIND
+#include "../ut_app/HeadlessContent/ColdBindTrace.h"
+#endif
 
 #include <conpty-static.h>
 #include <winmeta.h>
@@ -517,6 +520,9 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
     {
         if (_applicationOutputOnly)
         {
+#ifdef WT_TEST_COLD_BIND
+            ++coldTrace().starts;
+#endif
             THROW_HR_IF(E_ILLEGAL_METHOD_CALL, State() != ConnectionState::NotConnected || _nativeStartClaimed.exchange(true));
             const auto guard = _evidenceLock.lock_exclusive();
             _evidence.columns = _cols;
@@ -738,6 +744,12 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 
     void ConptyConnection::WriteInput(const winrt::array_view<const char16_t> buffer)
     {
+#ifdef WT_TEST_COLD_BIND
+        if (_applicationOutputOnly)
+        {
+            ++coldTrace().writes;
+        }
+#endif
         const auto data = winrt_array_to_wstring_view(buffer);
 
         if (_applicationOutputOnly)
@@ -796,6 +808,12 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 
     void ConptyConnection::Resize(uint32_t rows, uint32_t columns)
     {
+#ifdef WT_TEST_COLD_BIND
+        if (_applicationOutputOnly)
+        {
+            ++coldTrace().resizes;
+        }
+#endif
         if (_reservation && _nativeStartClaimed.load())
         {
             // A disconnected managed session cannot cache a resize for a

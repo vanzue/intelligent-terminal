@@ -67,6 +67,9 @@
 #include "SnippetsPaneContent.h"
 #include "TabRowControl.h"
 #include "TerminalSettingsCache.h"
+#ifdef WT_TEST_COLD_BIND
+#include "../ut_app/HeadlessContent/ColdBindHost.h"
+#endif
 
 #include "LaunchPositionRequest.g.cpp"
 #include "WindowListEntry.g.cpp"
@@ -575,12 +578,16 @@ namespace winrt::TerminalApp::implementation
 #ifdef _DEBUG
         if (get_self<ContentManager>(_manager)->PreviewEnabled())
         {
+#ifdef WT_TEST_COLD_BIND
+            ColdBindHost::Install(*this);
+#else
             IndependentPreview::Install(InfoBarsPanel(), _manager, _settings, [weak = get_weak()] {
                 if (const auto page = weak.get())
                 {
                     page->RequestQuit();
                 }
             });
+#endif
         }
 #endif
         _tabContent = this->TabContent();

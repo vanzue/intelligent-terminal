@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- One-shot Debug fixture only. Never put the instrumented modules in the
+     normal build output or in the portable counter preview. -->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug' and ('$(MSBuildProjectName)' == 'TerminalApp' or '$(MSBuildProjectName)' == 'TerminalAppLib' or '$(MSBuildProjectName)' == 'TerminalControl' or '$(MSBuildProjectName)' == 'TerminalControlLib' or '$(MSBuildProjectName)' == 'TerminalConnection' or '$(MSBuildProjectName)' == 'atlas')">
+    <ColdBindFixture>true</ColdBindFixture>
+    <OutDir>$(OpenConsoleCommonOutDir)ColdBind\$(ProjectName)\</OutDir>
+    <OutputPath>$(OutDir)</OutputPath>
+    <IntDir>$(SolutionDir)obj\$(Platform)\$(Configuration)\ColdBind-$(ProjectName)\</IntDir>
+    <IntermediateOutputPath>$(IntDir)</IntermediateOutputPath>
+    <GeneratedFilesDir>$(IntDir)Generated\</GeneratedFilesDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(ColdBindFixture)' == 'true'">
+    <ClCompile>
+      <PreprocessorDefinitions>WT_TEST_COLD_BIND;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <!-- The DLL links TerminalPage from a static library and has an explicit
+         .def. Export the observation block at the final link, not in the lib. -->
+    <Link Condition="'$(MSBuildProjectName)' == 'TerminalApp'">
+      <AdditionalOptions>/EXPORT:ColdBindObservations,DATA %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+</Project>

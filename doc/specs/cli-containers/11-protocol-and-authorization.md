@@ -183,7 +183,7 @@ if removal wins, report removal. A waiter does not pin the screen. Return the
 available facts separately, including unknown root status.
 Surface removal, replacement, timeout, cancellation and owner loss distinctly.
 Do not block connection finalization forever on a root that detached from its
-console. [Disconnect](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L718)
+console. [Disconnect](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L724)
 resets the original process handles. The [private launch evidence](../../../src/cascadia/TerminalConnection/ConptyLaunch.h)
 keeps the root PID and a limited wait/query handle independently of that reset.
 The handle is never a protocol result. Neither this evidence nor the

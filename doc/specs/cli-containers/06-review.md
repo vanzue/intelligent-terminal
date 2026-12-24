@@ -42,7 +42,7 @@ who can run the model next. Review these scenarios before choosing a transport.
 M0 reviewed the branch at `983da8d85` (code from `e81b04d2e`). Current
 [content retention](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1661),
 [owner shutdown](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1195)
-and [control transfer](../../../src/cascadia/TerminalControl/TermControl.cpp#L515)
+and [control transfer](../../../src/cascadia/TerminalControl/TermControl.cpp#L549)
 are reusable, but none proves a cold headless start. In particular, the
 [current split caller](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L849)
 focuses the anchor, reads the PID before layout and does not check the split

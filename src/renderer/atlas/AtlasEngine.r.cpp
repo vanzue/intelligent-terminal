@@ -7,6 +7,9 @@
 #include "BackendD2D.h"
 #include "BackendD3D.h"
 #include "BottomGutter.h"
+#ifdef WT_TEST_COLD_BIND
+#include "../../cascadia/ut_app/HeadlessContent/ColdBindFrame.h"
+#endif
 
 // #### NOTE ####
 // If you see any code in here that contains "_api." you might be seeing a race condition.
@@ -501,7 +504,21 @@ void AtlasEngine::_present()
         }
     }
 
+#ifdef WT_TEST_COLD_BIND
+    auto& trace = coldTrace();
+    const auto first = trace.atlas.load() == this && ++trace.attempts == 1;
+    if (first)
+    {
+        trace.readback = checkColdFrame(_p, trace);
+    }
+#endif
     auto hr = _p.swapChain.swapChain->Present1(1, 0, &params);
+#ifdef WT_TEST_COLD_BIND
+    if (first)
+    {
+        trace.presented.store(hr);
+    }
+#endif
     if constexpr (Feature_AtlasEnginePresentFallback::IsEnabled())
     {
         if (FAILED(hr) && params.DirtyRectsCount != 0)

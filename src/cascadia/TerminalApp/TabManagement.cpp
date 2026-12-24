@@ -10,6 +10,9 @@
 
 #include "pch.h"
 #include "TerminalPage.h"
+#ifdef WT_TEST_COLD_BIND
+#include "../ut_app/HeadlessContent/ColdBindTrace.h"
+#endif
 #include "AppLogic.h"
 #include "ContentManager.h"
 #include "../inc/AgentRegistry.h"
@@ -152,6 +155,9 @@ namespace winrt::TerminalApp::implementation
     // - insertPosition: Optional parameter to indicate the position of tab.
     void TerminalPage::_InitializeTab(winrt::com_ptr<Tab> newTabImpl, uint32_t insertPosition, bool openInBackground)
     {
+#ifdef WT_TEST_COLD_BIND
+        ++coldTrace().tabs;
+#endif
         newTabImpl->Initialize();
 
         // If insert position is not passed, calculate it

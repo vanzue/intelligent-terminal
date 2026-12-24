@@ -62,9 +62,9 @@ boundary. Supply the absolute executable explicitly; encode `argv[0]` and the
 ordered arguments once using the qualified Windows C runtime convention. The
 `args` array excludes `argv[0]`. A literal `%TEST_LABEL%` stays literal even
 when the host or child environment defines `TEST_LABEL`. Do not route the
-encoded line through [legacy environment expansion](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L361)
-or [shell](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L206)
-and [WSL rewriting](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L224).
+encoded line through [legacy environment expansion](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L364)
+or [shell](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L209)
+and [WSL rewriting](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L227).
 Retain those behaviors for existing profile launches. Reject before handoff
 if only the legacy path is available. Test the child-observed values, not the
 string produced by the encoder.
@@ -130,7 +130,7 @@ unsupported; do not fall back to typing a command into another shell.
 
 ### Internal creation evidence
 
-The [native connection](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L227)
+The [native connection](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L230)
 supplies `lpApplicationName` explicitly. It records the PID at `CreateProcessW`
 success and keeps a wait/query-only handle until explicit close, independent of
 last-client disconnect. [LaunchEvidence](../../../src/cascadia/TerminalConnection/ConptyLaunch.h)

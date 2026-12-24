@@ -9,7 +9,8 @@ param(
     [switch] $WaitForExpiry,
     [switch] $Recovery,
     [switch] $RecoverySoak,
-    [switch] $Capacity
+    [switch] $Capacity,
+    [switch] $ColdBind
 )
 $ErrorActionPreference = 'Stop'
 if (($RecoverySoak -or $Capacity) -and ($Recovery -or $WaitForExpiry -or ($RecoverySoak -and $Capacity))) {
@@ -20,6 +21,9 @@ $layout = Split-Path $Executable
 if ($Executable -notmatch '\\HeadlessPreview-[0-9a-f]{12}\\WindowsTerminal\.exe$' -or
     !(Test-Path "$layout\.portable") -or !(Test-Path "$layout\.headless-preview") -or
     !(Test-Path "$layout\HeadlessCounter.exe")) { throw 'Expected a disposable portable preview layout.' }
+if ($ColdBind -and ($Recovery -or $RecoverySoak -or $Capacity -or $WaitForExpiry -or !(Test-Path "$layout\.cold-bind-test"))) {
+    throw 'Use Test-ColdBind.ps1 to stage a dedicated instrumented host.'
+}
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 if (!('PreviewWindows' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -382,7 +386,52 @@ function Test-Capacity {
     }
 }
 
-$scenarios = if ($Capacity) { 'Capacity' } elseif ($RecoverySoak) { 'RecoverySoak' } elseif ($Recovery) { @('RecoveryClose', 'RecoveryRepair') } else { @('Reopen', 'Quit') }
+function Test-ColdFrame {
+    if (Test-Path "$layout\.cold-bind-mismatch") {
+        $rejected = Wait-Preview 'explicit postcommit size refusal' {
+            $text = (Find-Preview 'ColdResult').Current.Name
+            if ($text -like 'FAIL*' -or $text -like 'FRAME*') { throw $text }
+            if ($text -like 'PASS rejected END-42 closed *') { $text }
+        }
+        Write-Host $rejected
+        Assert-Owner
+        if ([PreviewWindows]::Hosts($owner.Id).Count -ne 1 -or !$owner.CloseMainWindow()) { throw 'Expected a single test window.' }
+        return
+    }
+    $frame = Wait-Preview 'Atlas first frame' {
+        $text = (Find-Preview 'ColdResult').Current.Name
+        if ($text -like 'FAIL*') { throw $text }
+        if ($text -like 'FRAME *') { $text }
+    }
+    Write-Host $frame
+    if ($frame -notmatch 'pid=(\d+) id=(\{[^}]+\})') { throw 'Missing original client identity.' }
+    $id = $Matches[2]
+    $client = Get-Process -Id $Matches[1]
+    if ($client.Path -ne "$layout\HeadlessConptyClient.exe" -or $client.StartTime -lt $owner.StartTime) { throw 'Foreign client.' }
+    $terminal = Wait-Preview 'visible terminal control in the selected tab' { Find-Preview 'ColdTerminal' }
+    if ($terminal.Current.ClassName -ne 'TermControl') { throw 'Expected the real terminal automation peer.' }
+    $pattern = $terminal.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
+    $text = $pattern.DocumentRange.GetText(512)
+    if ($text -cnotmatch 'ABxyE') { throw 'Marker missing from UIA text.' }
+    Write-Host 'Visible TermControl UIA text contains ABxyE while the client is parked.'
+    $terminal = $pattern = $null
+    if ($client.HasExited) { throw 'The fixture left the silent barrier before detach.' }
+    Invoke-Preview 'ColdRelease'
+    $result = Wait-Preview 'detach, second reply and owner release' {
+        $text = (Find-Preview 'ColdResult').Current.Name
+        if ($text -like 'FAIL*') { throw $text }
+        if ($text -like 'PASS *') { $text }
+    }
+    Write-Host $result
+    if (!$result.Contains("pid=$($client.Id) id=$id ") -or !$client.WaitForExit(5000) -or $client.ExitCode -or (Find-Preview 'ColdTerminal')) {
+        throw 'Client identity, exit or removal check failed.'
+    }
+    if ($frame -notmatch 'glyphs=1F ink=3E cursor=8,2$') { throw "Wrong first-frame glyphs, pixels or cursor: $frame" }
+    Assert-Owner
+    if ([PreviewWindows]::Hosts($owner.Id).Count -ne 1 -or !$owner.CloseMainWindow()) { throw 'Expected a single test window.' }
+}
+
+$scenarios = if ($ColdBind) { 'ColdBind' } elseif ($Capacity) { 'Capacity' } elseif ($RecoverySoak) { 'RecoverySoak' } elseif ($Recovery) { @('RecoveryClose', 'RecoveryRepair') } else { @('Reopen', 'Quit') }
 if ($WaitForExpiry) { $scenarios += 'Expiry' }
 foreach ($scenario in $scenarios) {
     if (Get-Process WindowsTerminal -ErrorAction SilentlyContinue | Where-Object Path -eq $Executable) { throw 'Layout is already in use.' }
@@ -391,8 +440,8 @@ foreach ($scenario in $scenarios) {
         # Get-Process can return an empty image path during initial loader work.
         # Wait on our own process handle before checking the PID and path.
         if (!$owner.WaitForInputIdle(20000)) { throw 'Preview did not initialize its message loop.' }
-        if ($scenario -like 'Recovery*' -or $Capacity) {
-            if ($Capacity) { Test-Capacity } elseif ($RecoverySoak) { Test-RecoverySoak } else { Test-Recovery ($scenario -eq 'RecoveryRepair') }
+        if ($ColdBind -or $scenario -like 'Recovery*' -or $Capacity) {
+            if ($ColdBind) { Test-ColdFrame } elseif ($Capacity) { Test-Capacity } elseif ($RecoverySoak) { Test-RecoverySoak } else { Test-Recovery ($scenario -eq 'RecoveryRepair') }
             if (!$owner.WaitForExit(15000) -or $owner.ExitCode) { throw "$scenario owner did not exit normally." }
             Write-Host "$scenario passed."
             continue

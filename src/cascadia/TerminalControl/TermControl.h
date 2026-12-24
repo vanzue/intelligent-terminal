@@ -382,7 +382,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         void _initializeForAttach();
 
         void _UpdateSettingsFromUIThread();
-        void _UpdateAppearanceFromUIThread(Control::IControlAppearance newAppearance);
+        void _UpdateAppearanceFromUIThread(Control::IControlAppearance newAppearance, bool applyToCore = true);
 
         void _ApplyUISettings();
         void UpdateAppearance(Control::IControlAppearance newAppearance);
@@ -394,9 +394,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         static bool _isColorLight(til::color bg) noexcept;
         void _changeBackgroundOpacity();
 
-        enum InitializeReason : bool
+        enum InitializeReason : uint8_t
         {
             Create,
+            Cold,
             Reattach
         };
         bool _InitializeTerminal(const InitializeReason reason);

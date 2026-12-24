@@ -15,8 +15,8 @@ or a provider qualification. See the [M1.1 grid tests](#m11-recording-connection
 [M1.2c portable preview](#m12c-portable-preview), [M1.2d deferred reflow](#m12d-deferred-reflow),
 [M1.2e recovery loss](#m12e-local-recovery-loss), [M1.2f managed output](#m12f-managed-output-limits),
 [M1.2g DEC pages](#m12g-dec-page-capacity), [M1.2h images](#m12h-decoded-images),
-[M1.2i rows](#m12i-variable-row-storage) and [B1 binding](#b1-owner-only-binding)
-for the actual native runs.
+[M1.2i rows](#m12i-variable-row-storage), [B1 binding](#b1-owner-only-binding)
+and [B2 first frame](#b2-silent-first-frame) for the actual native runs.
 
 ## Safety arguments and their limits
 
@@ -87,8 +87,8 @@ evidence, not a process count, a grant, a drain acknowledgment or a result.
 ### M1.1 recording connection
 
 **G1 passed for the internal S1/S2 grid cases.** Windows 11 build 26300,
-ARM64 Debug, MSBuild 18.13, TAEF 10.100k. The [cell path](../../../src/cascadia/TerminalControl/ControlCore.cpp#L767)
-ran with a [recording connection](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L706),
+ARM64 Debug, MSBuild 18.13, TAEF 10.100k. The [cell path](../../../src/cascadia/TerminalControl/ControlCore.cpp#L792)
+ran with a [recording connection](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L707),
 not a native child process. Source: `56abd49b3`.
 
 | TAEF suite | Passed / total | Notes |
@@ -106,21 +106,21 @@ not a native child process. Source: `56abd49b3`.
   during handoff initially leaked an old VT notification; the regression now
   verifies no stale notification and correct delivery to the successor. A full
   deferred queue fails the reply stream rather than emitting a truncated batch.
-- A [blocked VT observer](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L835)
+- A [blocked VT observer](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L911)
   saw no early writes, then both ordered replies before it returned. Readiness
   was published on another thread. This does not prove the output reader can
   make progress past a stalled observer or a blocked pipe write.
 - **INV-07, protocol:** the initial test exposed a hold surviving disconnect.
-  The [clock test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1048)
+  The [clock test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1124)
   now observes `ESC[?2026;1$y` at 99 ms despite repeated set and `ESC[?2026;2$y`
   at 100 ms. Registering a non-painting engine halfway through another interval
   did not extend it. Reset, retirement, late output and replacement released it.
 - **INV-07, glyphs:** a late engine initially received no definition despite a
-  `U+EF23` cell. The [engine probe](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1126)
+  `U+EF23` cell. The [engine probe](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1202)
   now receives the completed bitmap, dimensions and centering hint, not a
   partial replacement. A failed registration leaves no duplicate subscriber.
   RIS clears the font even for an engine removed and later registered again.
-- The [visible control path](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L668)
+- The [visible control path](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L669)
   waited for nonzero pixels, created Atlas, started at 30 × 20 and resized to
   50 × 20. An initial test timeout was a dispatcher assertion: dispatching
   the resize to the owning queue fixed the test without disabling checks.
@@ -180,7 +180,7 @@ a memory or handle budget test.
   The caller received the original HRESULT, `Failed`, `ProcessStarted=false`
   and zero output. The internal `applicationOutputOnly` option keeps localized
   launch and exit notices out of the stream. The ordinary profile retains them.
-- **[Native arguments](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1864):**
+- **[Native arguments](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1940):**
   the client verified its CRT argv including an empty value, spaces, a tab,
   Unicode, quotes, backslashes, a semicolon and literal `%SystemRoot%`. Both
   the executable path and cwd contained spaces. Clearing the request after
@@ -188,13 +188,13 @@ a memory or handle budget test.
   entries were distinct. Relative paths, scripts, WSL, mixed command strings,
   invalid types, NULs, oversized commands and conflicting or reserved environment
   names failed before root creation. Legacy command expansion still worked.
-- **[Fast exit](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1920):**
+- **[Fast exit](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1996):**
   a root exited with code 37 before the test requested its process handle.
   The original handle had already been cleared. The creation-time PID matched
   the wait/query-only duplicate; the application failed but transport startup
   succeeded. A second start was rejected. Close released the connection's
   retained handle, not the recorded PID or the test's existing duplicate.
-- **[Round trip](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2053):**
+- **[Round trip](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2129):**
   the client checked `WT_SESSION` and a 120 × 40 console despite 80 × 24
   connection defaults. It read
   `ESC[3;9R` from console input, signaled a named event and stayed silent while
@@ -208,7 +208,7 @@ a memory or handle budget test.
   zero and checked that the original connection was still `Connected`. Only
   then did it release the last client to perform the second query and burst.
   The root handle came from the [private evidence interface](../../../src/cascadia/TerminalConnection/ConptyLaunch.h).
-- **[Pipe regression](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1180):**
+- **[Pipe regression](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1256):**
   split writes by a console client do not guarantee separate reads. A separate
   test forces the UTF-8 split across two overlapped pipe reads. With the old
   order a synchronously broken next read delivered `A` instead of `A中!`.
@@ -217,30 +217,30 @@ a memory or handle budget test.
 
 #### Backpressure, cancellation and output evidence
 
-- **[Optional VT observer](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1972):**
+- **[Optional VT observer](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2048):**
   the original callback blocked the next read. With a dedicated logical queue,
   the second query, tagged burst and drain completed while the callback was
-  still blocked. [Control tests](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L879)
+  still blocked. [Control tests](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L955)
   also checked dispatcher progress, count and byte limits, reentrant ordering,
   the gap flag and suppression of stale deliveries after replacement. This is
   one internal stream per connection, not individual external subscriptions.
-- **[Blocked writer](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1267):**
+- **[Blocked writer](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1343):**
   a 64 KiB write into a 4 KiB duplex pipe remained outstanding after the peer
   read one byte. The reverse-direction query still reached the reader, which
   submitted another reply without waiting for capacity. Retirement cancelled
   the pending I/O, rejected further submissions and joined the writer. Separate
   cases checked UTF-8 ordering, a full 256 KiB budget and a zero-budget write
   timeout. The small pipe is real, not a claim about when OpenConsole stalls.
-- **[Output end](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1231):**
+- **[Output end](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1307):**
   truncated UTF-8, read failure, cancellation and a rejected delivery cannot
-  become clean EOF. The [parser test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1337)
+  become clean EOF. The [parser test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1413)
   rejects unfinished CSI, OSC and DCS sequences, unissued replies and an
   unverified close. A completed split CSI can drain even if the application
   failed. Only `TransportEof` plus clean parser and reply state yields `Complete`.
-- **[Native cancellation](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2033):**
+- **[Native cancellation](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2109):**
   interrupt a read while the live client is parked. Verify `Cancelled` in the
   transport and the control, then separately wait for the root process.
-- **[Native deadline](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2043):**
+- **[Native deadline](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2119):**
   hold a real output callback at the marker. A forced stop with zero wait
   budget returned `ERROR_TIMEOUT`, not a disconnect. The transport reported
   `DeadlineExpired`; the core still reported `Pending`. A late write failed.
@@ -253,7 +253,7 @@ or a sealed production grid. Owner behavior is tested separately below.
 
 ### M1.2b handoff
 
-**Internal owner experiment, not a G2 pass.** The [projected grid test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1824)
+**Internal owner experiment, not a G2 pass.** The [projected grid test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1900)
 uses the staged control factory, not a cast to a locally linked implementation.
 It failed with the old DLL at `QueryInterface`. The new DLL rejects insufficient
 history reservations and invalid sizes before resize. Successful initialization
@@ -331,7 +331,7 @@ of a live process tree or replay protection for a logical request.
 
 #### Retention and resource samples
 
-- **[Final screen](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1377):**
+- **[Final screen](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1453):**
   the initial read returned `E_PENDING` even after EOF. The sealed copy now
   preserves alternate-buffer identity, cursor, blank rows, forced wraps, a
   combining sequence and a wide continuation. A scrolled main buffer uses its
@@ -509,14 +509,14 @@ then grows again and seals `RESIZED-42` on the original connection.
 | Release second, grow first to 1,000 | 10,080,000 | Verify dimensions on the same native client. |
 | Normal retirement or cancellation during the first shrink | 0 | A borrowed grid held the full outstanding charge across close until released. |
 
-The [signal test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1432)
+The [signal test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1508)
 initially admitted input while issuing the signal. Reentrant input and nested
 resize now fail busy; a queued CPR follows the signal. Injected signal failure
 retains the actual local allocation but prevents a complete final screen.
-The [EOF test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1485)
+The [EOF test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1561)
 initially returned `S_OK` after transport EOF but before the state event. The
 new precheck preserves the original grid. EOF during submission yields no
-screen. The [alternate test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1536)
+screen. The [alternate test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1612)
 checks cancellation of a pending resize, repeated alternate replacement and
 exit/re-entry within one parse batch.
 
@@ -575,7 +575,7 @@ $exe = & "$tools\New-HeadlessPreview.ps1"
 .\src\cascadia\UnitTests_Control\Run-HeadlessConpty.ps1 -Owner -Repeat 3
 ```
 
-The [fault](../../../src/cascadia/ut_app/HeadlessContent/Test-HeadlessPreview.ps1#L145)
+The [fault](../../../src/cascadia/ut_app/HeadlessContent/Test-HeadlessPreview.ps1#L149)
 takes an exclusive read handle on **only the disposable preview executable**.
 Both a fresh file open and a direct attempt to start the launcher must fail
 with `ERROR_SHARING_VIOLATION`. Dispose the handle to repair the route.
@@ -585,7 +585,7 @@ also injects route loss between reservation and process handoff: the result is
 `ERROR_NOT_READY`, no PID or published content, and a full refund on cleanup.
 No new launch is attempted on repair.
 
-The [UIA scenarios](../../../src/cascadia/ut_app/HeadlessContent/Test-HeadlessPreview.ps1#L173)
+The [UIA scenarios](../../../src/cascadia/ut_app/HeadlessContent/Test-HeadlessPreview.ps1#L177)
 passed in three consecutive runs across two layouts. UI Automation checks the
 original executable, process start time and HWND owner. The ordinary window
 shows the warning and disables both starts while preserving existing Close
@@ -630,7 +630,7 @@ shell availability or dispatcher health. A healthy check is not a guarantee.
 
 Follow up the 40-second samples with two independent probes of the M1.2e
 binary. Use a fresh disposable layout for each test series. The [repeatable
-soak](../../../src/cascadia/ut_app/HeadlessContent/Test-HeadlessPreview.ps1#L271)
+soak](../../../src/cascadia/ut_app/HeadlessContent/Test-HeadlessPreview.ps1#L275)
 uses the original process handle and window enumeration during the cycles,
 not retained UI Automation elements. The counter must survive 24 outages,
 recover under its original session and PID, and exit on explicit close.
@@ -688,11 +688,11 @@ It does not count bulk printable runs against an aggregate stream allowance.
 The [parser test](../../../src/terminal/parser/ut_parser/OutputEngineTest.cpp#L685)
 checks C1 expansion, cancellation, a terminator exactly on the boundary,
 fragmented cache release, refusal to flush, and refusal to restart a failed
-stream after parser reset. The [control test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1576)
+stream after parser reset. The [control test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1652)
 originally remained `Pending` after an oversized OSC. It now exercises OSC,
 CSI and DCS as whole strings and 257-unit fragments. Two consecutive valid
 sequences and their following query still work. Ordinary, unreserved controls
-are not opted in. An [overrun during resize](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1649)
+are not opted in. An [overrun during resize](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1725)
 initially lost the quota reason; the handoff now preserves it across EOF.
 
 The [link table](../../../src/buffer/out/textBuffer.cpp#L2975) enforces both
@@ -701,8 +701,8 @@ attribute. The initial control continued replying beyond the link budget;
 the legacy split insertion also bypassed charging. [Storage tests](../../../src/buffer/out/ut_textbuffer/ReflowTests.cpp#L743)
 cover exact capacity, repeated custom keys, one-time removal refunds, failed
 insertion and 65,536 remove/reinsert operations without reassigning a live
-numeric ID. [Control tests](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1669)
-exercise reflow and [secondary buffers](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1719).
+numeric ID. [Control tests](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1745)
+exercise reflow and [secondary buffers](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L1795).
 
 The [native owner fixture](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L1056)
 uses real ConPTY writes fragmented at 1,021 bytes. An OSC totaling 65,536
@@ -729,9 +729,9 @@ control cannot silently omit mandatory managed limits.
 
 [Page storage](08-system-architecture.md#buffer-reservations) belongs to the
 terminal, not a view. An uncoupled `CSI 2 SP P` can allocate a 120 × 40 page
-while the original page remains visible. The [first control run](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2250)
+while the original page remains visible. The [first control run](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2326)
 expected 16,800 cells but observed only the 12,000 initial cells. A separate
-[refusal test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2297)
+[refusal test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2373)
 still received a cursor report with a budget one cell short of the operation.
 
 | Action | Observed managed cell charge |
@@ -778,7 +778,7 @@ no public IDL or profile setting changes.
 
 ### M1.2h decoded images
 
-The [Sixel test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2347)
+The [Sixel test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2423)
 sends six units (`ESC P q ~ ESC \`, spaces for readability) on a 256 × 128
 grid. Before the change, the managed and unreserved grids each retained
 26,214,400 pixel bytes. The [decoder](../../../src/terminal/adapter/SixelParser.cpp#L696)
@@ -788,7 +788,7 @@ first test prediction counted one, expecting 49 rows instead of the observed
 allows 17 complete 204,800-byte rows at a 16,588,800-byte peak. Decoder release
 leaves 3,481,600 bytes. The unreserved control still retains all 128 rows.
 
-[Fragmented decoding](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2404)
+[Fragmented decoding](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2480)
 uses a 10 × 4 grid and separates the DCS introducer, first pixel and terminator:
 
 | Limit in bytes | Result |
@@ -802,7 +802,7 @@ A failed [cell copy](../../../src/buffer/out/ut_textbuffer/ReflowTests.cpp#L799)
 originally published an empty image before allocating pixels. A new slice is
 now published only after allocation succeeds. Growth at 3,199 bytes keeps the
 old offset, width and pixel; 3,200 permits the copy. Partial erase retains the
-allocation. [Resize and page tests](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2446)
+allocation. [Resize and page tests](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2522)
 check both main reflow and traditional alternate resize. At 63,999 bytes an
 explicit resize rejects without signaling the client or changing the original
 32,000-byte image. A retry at 64,000 succeeds. A failure during a page switch
@@ -858,14 +858,14 @@ No public protocol or setting opts ordinary terminals in.
 Two failing tests showed that the cell ledger alone could not see [row heap
 storage](08-system-architecture.md#variable-row-storage). On a 16-column row,
 `A` followed by 32 combining marks made one 33-unit glyph and a 48-unit row,
-including the remaining blanks. The [text test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2514)
+including the remaining blanks. The [text test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2590)
 expected 96 bytes but saw zero. Two differently colored cells followed by
-default blanks made three runs. The [attribute test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2549)
+default blanks made three runs. The [attribute test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2625)
 expected 60 bytes but saw zero. Both tests now reject growth one byte below
 the overlap requirement. The failed character write resets its affected row;
 failed attribute growth leaves the three original run lengths intact.
 
-- The [offset test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2582)
+- The [offset test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2658)
   accepts 32,767 UTF-16 units in a row. A 32,768-unit row is refused in a single
   write and across fragments. The oversized suffix cannot issue a cursor query.
 - The [run test](../../../src/til/ut_til/RunLengthEncodingTests.cpp#L198) covers
@@ -876,7 +876,7 @@ failed attribute growth leaves the three original run lengths intact.
 - [Buffer tests](../../../src/buffer/out/ut_textbuffer/ReflowTests.cpp#L847)
   cover the exact 240-byte text overlap, run splitting, scratch copies,
   persistent capacity after clearing a cell, reset and destruction. The
-  [grid tests](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2612)
+  [grid tests](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2688)
   reject main and alternate resize at 227 bytes without signaling the client,
   succeed at 228, retain the combined glyph and account for a hidden DEC page.
 
@@ -903,7 +903,7 @@ No throughput or startup timing claim follows from matching the row size.
 
 ### M1.2i fixed workload at the record limit
 
-Run the [capacity probe](../../../src/cascadia/ut_app/HeadlessContent/Test-HeadlessPreview.ps1#L316)
+Run the [capacity probe](../../../src/cascadia/ut_app/HeadlessContent/Test-HeadlessPreview.ps1#L320)
 serially in a new disposable layout. At each level close the last ordinary
 window, require zero Terminal host windows and wait for the foreground shell's
 OpenConsole to leave. Take five samples one second apart. Reopen via normal
@@ -999,12 +999,111 @@ counter at 11 and the finished counter at 10. Quit, both recovery-loss tests
 and the 1/8/16-client capacity run passed. These UI tests still exercise the
 management list only.
 
-Source: `ab2f9a636` plus these Git blobs:
+Source: `35cc7b55a`.
+
+### B2 silent first frame
+
+**Isolated feasibility experiment, not G2 or G3.** The only route to this
+[cold branch](10-headless-rendering.md#b2-a-same-size-first-presentation) is
+compiled into separate test DLLs with [ColdBind.props](../../../src/cascadia/ut_app/HeadlessContent/ColdBind.props).
+It is absent from the counter preview and ordinary application. On a restored
+native VS developer PowerShell, run the [driver](../../../src/cascadia/ut_app/HeadlessContent/Test-ColdBind.ps1)
+from the repository root. Each trial creates a fresh portable path and uses
+one ordinary window, an initial shell tab and a second, test-only leaf. No
+package registration, global keys or desktop screenshots.
+
+```powershell
+$probe = '.\src\cascadia\ut_app\HeadlessContent\Test-ColdBind.ps1'
+& $probe -Repeat 3
+& $probe -SkipBuild -Mismatch -Repeat 3
+```
+
+The [recording test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L752)
+first failed at `IsTrue(core->Initialize(1080, 760, 1.0f))` on a retained
+120 × 40 grid. That ordinary call must *still* fail. The separate initializer
+rejects a 1-pixel short panel with no engine, then accepts 1080 × 760 using
+the mock 9 × 19 font. Check the same `TextBuffer` address, marker, cursor,
+one initial resize, one start and no close on detach. No legacy resize on a
+later layout notification. Reject duplicate initialization, a first-bind
+attempt after detach and a transport already at EOF.
+
+**Native negative controls.** The first instrumented launch failed fast
+(`0xc0000409`): the test observation block in the static library was missing
+from the DLL export table. Export it at the test DLL link and check with
+`dumpbin` before launch. With instrumentation working but ordinary layout
+initialization, the original client remained live while the second tab had a
+control but no swap chain or submission. The 7.5 s test deadline fired with
+`0x800705B4`, before the client's 10 s barrier. Do not count that as a frame.
+
+**First-frame evidence.** The client signals an event only after reading
+`ESC[3;9R` from its console. It cannot send the next marker until a different
+event. Abort a first candidate before insertion; insert a second inert leaf,
+commit, resolve and only then construct the control. Require one managed
+`Start`, one grid creation, one initial `Resize` in total, zero control input
+and focus acquisitions, and no further connection writes during the barrier.
+The [render-thread probe](../../../src/cascadia/ut_app/HeadlessContent/ColdBindFrame.h)
+selects only this Atlas instance. Immediately before its first `Present1`:
+
+- Match the five DirectWrite glyph indices at zero-based row 2, columns 4–8
+  to `ABxyE` in the run's own face (`0x1F`).
+- Read back seven cells of the BGRA swap-chain buffer. Only the middle five
+  have non-background pixels (`0x3E`). This checks coverage, not a golden
+  bitmap or the compositor's actual scanout.
+- Check the Atlas cursor rectangle origin independently of the logical
+  cursor. The first text-positive run had an empty rectangle `(0,0)` despite
+  logical `(8,2)`. A stricter assertion failed. The host inhibits an unfocused
+  cursor by default. Use the existing `CursorVisibility(Shown)` in this test
+  **after** commit and restore `Default` before detach, not fake keyboard
+  focus or a change to application VT modes. Require `(8,2)` on the first
+  submission, not a later blink.
+
+Require `S_OK` from that submission and the XAML panel handle assignment.
+The visible `TermControl` automation peer must independently return `ABxyE`
+through `TextPattern` before release. Invalidate the binding, detach, remove
+only the test tab, and reject the old lookup and detach. Verify the original
+PID, process handle, session, content, connection, marker, cursor and 120 × 40
+size again, with zero owner HWND and swap-chain handle. Only then release the
+client to require `ESC[4;10R`, `END-42`, exit zero and `Complete`. Explicit
+Close must separately release the reservation and return records and cells to
+zero. A 119-column target instead must report `0x80070018` after commit,
+without registering Atlas, submitting a frame or resizing the grid. Require
+the same detach, resumed client and cleanup checks.
+
+**Results.** Three fresh same-size runs passed. All three first submissions
+were 1080 × 800 (9 × 20 pixels per cell), with `glyphs=1F`, `ink=3E`,
+`cursor=8,2`, panel and presentation `S_OK`, and the marker read through
+UI Automation. Three more fresh runs passed the explicit 119-column refusal
+with no panel or presentation. All six reported `start=1 grid=1 resize=1
+input=0 focus=0`, completed `END-42` after detach and closed normally. These
+are six separate processes, not six reattachments to one session. The final
+instrumented solution build used the x64-hosted ARM64 compiler; the driver
+now selects the native host explicitly to avoid switching compiler caches.
+
+**Regression context.** On Windows 11 build 26300, ARM64 Debug, Control
+passed 88/88 and owner 22/22 in three runs each. Native ConPTY passed 9/9
+twice and the isolated reader failure passed. Terminal Core passed 195/195,
+TIL 279/279, TextBuffer 18/18, adapter 422/422 and parser 765/766 (the existing
+GH-4405 skip). Focused TerminalApp and settings passed 133/133 and 83/83.
+A first settings invocation from the parent Debug directory lost the TAEF
+host (`0xc0000409`, 22 cases before timeout). From `UnitTests_SettingsModel`
+with its local resources, the same selection passed including those 22 cases.
+The ordinary counter preview reopened the same live client at 12 and the
+finished counter at 10. Quit and both recovery-loss scenarios passed.
+
+This fixture uses a dedicated `IPaneContent`, not the interactive pane's
+command, persistence, transfer or close paths. It does not qualify keyboard,
+IME, device loss, cross-window reattach, other DPI or font configurations,
+final read-only presentation or rendering cost. The GPU readback itself
+changes timing. No throughput or startup comparison is implied.
+
+Source: `35cc7b55a` plus these Git blobs:
 
 | Component | Sources |
 | --- | --- |
-| Owner | `ContentManager.cpp` `aa6827413`, `ContentManager.h` `2f522acea` |
-| Fixtures | `HeadlessContentTests.cpp` `4bd6638d4`, `Run-HeadlessConpty.ps1` `bac00cc58` |
+| Presentation | `ControlCore.cpp` `91fa60572`, `ControlCore.h` `d36ec0095`, `TermControl.cpp` `4ac902bdd`, `TermControl.h` `35dec0280` |
+| Host | `TabManagement.cpp` `544ef6e5e`, `TerminalPage.cpp` `2a749e2a7`, `TerminalPage.h` `c67fbd600`, `ColdBindHost.h` `857503667` |
+| Test instrumentation | `ConptyConnection.cpp` `7592e93da`, `AtlasEngine.r.cpp` `b7e6ccf3d`, `ColdBindFrame.h` `656b6fad5`, `ColdBindTrace.h` `6dba97023` |
+| Fixtures | `ControlCoreTests.cpp` `b3ec32b8b`, `ColdBind.props` `2d85d65e9`, `Test-ColdBind.ps1` `6bc38c01d`, `Test-HeadlessPreview.ps1` `3a55f72a7` |
 
 **G2 remains open.** Arena commits, temporary extraction and reflow storage,
 allocator overhead and whole-process pressure need separate qualification.

@@ -165,6 +165,9 @@ namespace winrt::TerminalApp::implementation
 
     struct TerminalPage : TerminalPageT<TerminalPage>
     {
+#ifdef WT_TEST_COLD_BIND
+        friend struct ColdBindHost;
+#endif
     public:
         TerminalPage(TerminalApp::WindowProperties properties, const TerminalApp::ContentManager& manager);
         ~TerminalPage();

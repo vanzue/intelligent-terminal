@@ -126,14 +126,17 @@ as feasibility evidence, not M1 exit or a partial G3 pass.
 | Scope | Entry conditions | Stop condition |
 | --- | --- | --- |
 | [B1: owner-only claim tests](12-validation-and-proof.md#b1-owner-only-binding) | Fixed native fixture, same dispatcher and owner, existing admission and cleanup paths, no UI or external control | Stop if a stale claim can release another claim, if expiry can retire a pinned record, or if abort affects the running client. |
-| First frame in a disposable Debug host | Claim tests pass. One ordinary test window, one destination, same dimensions, [silent oracle](10-headless-rendering.md#deterministic-oracle), separate explicit Close. Instrument start, grid initialization, resize, focus, input and presentation. | Stop on a second start, replacement grid, premature side effect, missing original output or inability to detach and clean up. No live-shell, DPI, split or agent claims follow from this test. |
+| [B2: first frame in a disposable Debug host](12-validation-and-proof.md#b2-silent-first-frame) | Claim tests pass. One ordinary test window, one destination, same dimensions, [silent oracle](10-headless-rendering.md#deterministic-oracle), separate explicit Close. Instrument start, grid initialization, resize, focus, input and presentation. | Stop on a second start, replacement grid, premature side effect, missing original output or inability to detach and clean up. No live-shell, DPI, split or agent claims follow from this test. |
 | Local interactive preview | G2 reviewed and passed for the intended workload. Verify claim, first frame, input revocation, local recovery, close and postcommit failure handling on that exact path. | Keep the entry hidden if any required path is missing. A fixed counter is not qualification for user-selected executables. |
 | General command admission | Qualify actual whole-process costs and pressure policy for the broader workload. Public control also requires G3 and G4. | Do not treat test budgets, a GUID or a successful preview as permission to launch. |
 
-B1 exercises the owner slot against synthetic destinations. It does not insert
-a tab. The next experiment must replace the synthetic placement witness with
-facts from one real test window and prove the [cold-bind entry checks](10-headless-rendering.md#cold-bind-entry-checks-for-m2)
-before requesting a first frame. A returned binding is not a rendered frame.
+B1 exercises the owner slot against synthetic destinations. B2 checks the
+[actual test window and staged leaf](10-headless-rendering.md#b2-a-same-size-first-presentation)
+and samples the first Atlas submission, not just the binding. Before adding
+interactive input, exercise output while detached and a new attachment in a
+second disposable window. Require fresh callbacks, rejection of delayed work
+from the old view and preservation of the new output. Do not reuse the
+first-bind initializer as a reattach shortcut.
 
 ### Binding and detach
 

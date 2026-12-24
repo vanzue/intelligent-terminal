@@ -73,9 +73,9 @@ the point after which a concurrent operation must see the new state.
    report the resulting location. Never re-execute the application. A resize
    or focus report already sent to a TUI cannot be undone by restoring pixels.
 
-**Why not reuse `Prepared` as the boundary?** The current [control factory](../../../src/cascadia/TerminalControl/TermControl.cpp#L523)
-invokes [attach initialization](../../../src/cascadia/TerminalControl/TermControl.cpp#L592),
-which binds a swap chain and registers layout work. [Page setup](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L18698)
+**Why not reuse `Prepared` as the boundary?** The current [control factory](../../../src/cascadia/TerminalControl/TermControl.cpp#L557)
+invokes [attach initialization](../../../src/cascadia/TerminalControl/TermControl.cpp#L626),
+which binds a swap chain and registers layout work. [Page setup](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L18705)
 can set visibility and the owning HWND. A control that is merely *borrowed*
 for cleanup is not inert. Reuse the ownership and undo pattern, not these
 side effects. A placeholder that receives layout may measure itself only.
@@ -104,8 +104,11 @@ same session. If a live claim becomes final, fail the old commit and require
 a fresh read-only selection. If a bound session later seals, resolving the
 same generation yields read-only content. A failure without a screen is not
 viewable. This is a lookup result, **not** authority for a later input write.
-A presentation adapter still has to fence actual UI callbacks at delivery,
-including the interval between transport termination and owner notification.
+The [B2 probe](10-headless-rendering.md#b2-a-same-size-first-presentation)
+rechecks the test destination and binding at layout and swap-chain delivery.
+It uses `Prepared` only as a borrowed cleanup policy **after** commit. A
+production adapter must fence all UI callbacks at delivery, including the
+interval between transport termination and owner notification.
 
 ## Thread and I/O rules
 

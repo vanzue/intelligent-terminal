@@ -5,6 +5,9 @@
 #include "ControlCore.h"
 #include "HeadlessVtQueue.h"
 #include "FinalScreen.h"
+#ifdef WT_TEST_COLD_BIND
+#include "../ut_app/HeadlessContent/ColdBindTrace.h"
+#endif
 
 // MidiAudio
 #include <mmeapi.h>
@@ -484,6 +487,21 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         // for our engines while we're not attached to anything.
         _renderer->TriggerTeardown();
 
+        if (_reservation)
+        {
+            // Join before taking the terminal lock; release graphics outside both locks.
+            std::unique_ptr<Render::AtlasEngine> retired;
+            const auto lock = _terminal->LockForWriting();
+            ++_presentationGeneration;
+            _lastSwapChainHandle.close();
+            if (_renderEngine)
+            {
+                _renderer->RemoveRenderEngine(_renderEngine.get());
+                retired = std::move(_renderEngine);
+            }
+            _panelWidth = _panelHeight = _compositionScale = 0;
+        }
+
         // Clear out any throttled funcs that we had wired up to run on this UI
         // thread. These will be recreated in _setupDispatcherAndCallbacks, when
         // we're re-attached to a new control (on a possibly new UI thread).
@@ -741,6 +759,13 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         {
             _connection.Resize(cells.height, cells.width);
         }
+#ifdef WT_TEST_COLD_BIND
+        if (_reservation)
+        {
+            coldTrace().core = this;
+            ++coldTrace().grids;
+        }
+#endif
         _terminal->Create(cells, history, *_renderer);
         _terminal->UpdateSettings(_settings);
     }
@@ -1008,31 +1033,82 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                                           Utils::ClampToShortMax(vp.Height(), 1) };
             _initializeGridUnderLock(viewportSize, Utils::ClampToShortMax(_settings.HistorySize(), 0));
 
-            // Tell the render engine to notify us when the swap chain changes.
-            // We do this after we initially set the swapchain so as to avoid
-            // unnecessary callbacks (and locking problems)
-            _renderEngine->SetCallback([this](HANDLE handle) {
-                _renderEngineSwapChainChanged(handle);
-            });
-
-            _renderEngine->SetRetroTerminalEffect(_settings.RetroTerminalEffect());
-            _renderEngine->SetPixelShaderPath(_settings.PixelShaderPath());
-            _renderEngine->SetPixelShaderImagePath(_settings.PixelShaderImagePath());
-            _renderEngine->SetGraphicsAPI(parseGraphicsAPI(_settings.GraphicsAPI()));
-            _renderEngine->SetDisablePartialInvalidation(_settings.DisablePartialInvalidation());
-            _renderEngine->SetSoftwareRendering(_settings.SoftwareRendering());
-
-            _updateAntiAliasingMode();
-
-            // GH#5098: Inform the engine of the opacity of the default text background.
-            // GH#11315: Always do this, even if they don't have acrylic on.
-            _renderEngine->EnableTransparentBackground(_isBackgroundTransparent());
-
+            _configureRenderEngine();
             _initializedTerminal.store(true, std::memory_order_relaxed);
         } // scope for TerminalLock
 
         return true;
     }
+
+    void ControlCore::_configureRenderEngine()
+    {
+        // Install the callback only after setting the initial window size.
+        _renderEngine->SetCallback([this](HANDLE handle) {
+            _renderEngineSwapChainChanged(handle);
+        });
+
+        _renderEngine->SetRetroTerminalEffect(_settings.RetroTerminalEffect());
+        _renderEngine->SetPixelShaderPath(_settings.PixelShaderPath());
+        _renderEngine->SetPixelShaderImagePath(_settings.PixelShaderImagePath());
+        _renderEngine->SetGraphicsAPI(parseGraphicsAPI(_settings.GraphicsAPI()));
+        _renderEngine->SetDisablePartialInvalidation(_settings.DisablePartialInvalidation());
+        _renderEngine->SetSoftwareRendering(_settings.SoftwareRendering());
+
+        _updateAntiAliasingMode();
+
+        // GH#5098: Inform the engine of the opacity of the default text background.
+        // GH#11315: Always do this, even if they don't have acrylic on.
+        _renderEngine->EnableTransparentBackground(_isBackgroundTransparent());
+    }
+
+    HRESULT ControlCore::InitializeColdPresentation(const float width, const float height, const float scale) noexcept
+    try
+    {
+        RETURN_HR_IF(RPC_E_WRONG_THREAD, !_dispatcher.HasThreadAccess());
+        const auto w = width * scale;
+        const auto h = height * scale;
+        RETURN_HR_IF(E_INVALIDARG, !(scale >= 0.5f && scale <= 10 && w >= 1 && w <= SHRT_MAX && h >= 1 && h <= SHRT_MAX));
+        const til::size pixels{ til::math::rounding, w, h };
+        const auto lock = _terminal->LockForWriting();
+        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, !_reservation || !_headlessVt || !_initializedTerminal.load() || _renderEngine || _resizingGrid);
+        using Status = TerminalConnection::DrainStatus;
+        RETURN_HR_IF(RO_E_CLOSED, _closing.load() || _finalizedAtMs.load() || _drainStatus.load() != Status::Pending);
+        RETURN_HR_IF(RO_E_CLOSED, !_connection || _responseState != TerminalConnection::ConnectionState::Connected);
+        RETURN_HR_IF(RO_E_CLOSED, _connection.as<TerminalConnection::IConptyDrain>()->TransportEnd() != Status::Pending);
+        // Reattachment needs new dispatcher callbacks, not just a new engine.
+        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, _presentationGeneration != 0);
+
+        // No grid creation, settings replay, resize or connection start. Reject
+        // a mismatched measurement before publishing an engine or a font.
+        auto engine = std::make_unique<Render::AtlasEngine>();
+        auto font = _actualFont;
+        RETURN_IF_FAILED(_resolveFont(*engine, static_cast<int>(lrint(scale * USER_DEFAULT_SCREEN_DPI)), font));
+        RETURN_IF_FAILED(engine->SetWindowSize(pixels));
+        const auto vp = engine->GetViewportInCharacters(Viewport::FromDimensions({ 0, 0 }, pixels));
+        const auto current = _terminal->GetBufferAndViewport().viewport;
+        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_BAD_LENGTH), vp.Width() != current.width() || vp.Height() != current.height());
+        engine->SetWarningCallback([this](HRESULT hr, wil::zwstring_view parameter) {
+            _rendererWarning(hr, parameter);
+        });
+        _renderEngine = std::move(engine);
+        auto discard = wil::scope_exit([&]() noexcept { _renderEngine.reset(); });
+        _configureRenderEngine();
+        _renderer->AddRenderEngine(_renderEngine.get()); // Includes retained DRCS.
+        discard.release();
+        _actualFont = std::move(font);
+        _terminal->SetFontInfo(_actualFont);
+        _panelWidth = width;
+        _panelHeight = height;
+        _compositionScale = scale;
+        _renderer->TriggerRedrawAll(true, true);
+#ifdef WT_TEST_COLD_BIND
+        coldTrace().atlas = _renderEngine.get();
+#endif
+        const auto size = _actualFont.GetSize();
+        FontSizeChanged.raise(*this, winrt::make<FontSizeChangedArgs>(size.width, size.height));
+        return S_OK;
+    }
+    CATCH_RETURN()
 
     // Method Description:
     // - Tell the renderer to start painting.
@@ -1063,6 +1139,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     {
         if (_reservation)
         {
+#ifdef WT_TEST_COLD_BIND
+            ++coldTrace().inputs;
+#endif
             const auto lock = _terminal->LockForReading();
             THROW_HR_IF(RO_E_CLOSED, _closing.load() || _finalizedAtMs.load() || _drainStatus.load() != TerminalConnection::DrainStatus::Pending);
             THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), _resizingGrid);
@@ -1724,32 +1803,37 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
         if (_renderEngine)
         {
-            static constexpr auto cloneMap = [](const auto& map) {
-                std::unordered_map<std::wstring_view, float> clone;
-                if (map)
-                {
-                    clone.reserve(map.Size());
-                    for (const auto& [tag, param] : map)
-                    {
-                        clone.emplace(tag, param);
-                    }
-                }
-                return clone;
-            };
-
-            const auto fontFeatures = _settings.FontFeatures();
-            const auto fontAxes = _settings.FontAxes();
-            const auto featureMap = cloneMap(fontFeatures);
-            const auto axesMap = cloneMap(fontAxes);
-
-            // TODO: MSFT:20895307 If the font doesn't exist, this doesn't
-            //      actually fail. We need a way to gracefully fallback.
-            LOG_IF_FAILED(_renderEngine->UpdateDpi(newDpi));
-            LOG_IF_FAILED(_renderEngine->UpdateFont(_desiredFont, _actualFont, featureMap, axesMap));
+            LOG_IF_FAILED(_resolveFont(*_renderEngine, newDpi, _actualFont));
         }
-
         const auto actualNewSize = _actualFont.GetSize();
         FontSizeChanged.raise(*this, winrt::make<FontSizeChangedArgs>(actualNewSize.width, actualNewSize.height));
+    }
+
+    HRESULT ControlCore::_resolveFont(Render::AtlasEngine& engine, const int dpi, FontInfo& actual)
+    {
+        static constexpr auto cloneMap = [](const auto& map) {
+            std::unordered_map<std::wstring_view, float> clone;
+            if (map)
+            {
+                clone.reserve(map.Size());
+                for (const auto& [tag, param] : map)
+                {
+                    clone.emplace(tag, param);
+                }
+            }
+            return clone;
+        };
+
+        const auto fontFeatures = _settings.FontFeatures();
+        const auto fontAxes = _settings.FontAxes();
+        const auto featureMap = cloneMap(fontFeatures);
+        const auto axesMap = cloneMap(fontAxes);
+
+        // TODO: MSFT:20895307 If the font doesn't exist, this doesn't
+        //      actually fail. We need a way to gracefully fallback.
+        const auto dpiResult = engine.UpdateDpi(dpi);
+        const auto fontResult = engine.UpdateFont(_desiredFont, actual, featureMap, axesMap);
+        return FAILED(dpiResult) ? dpiResult : fontResult;
     }
 
     // Method Description:
@@ -1821,7 +1905,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     // - <none>
     void ControlCore::_refreshSizeUnderLock()
     {
-        if (!_renderEngine || _IsClosing())
+        // Retained content never uses the legacy UI-thread resize signal.
+        if (!_renderEngine || _IsClosing() || _reservation)
         {
             return;
         }
@@ -2665,14 +2750,13 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
         const auto weakThis{ get_weak() };
 
+        const auto presentation = _presentationGeneration;
         // Concurrent read of _dispatcher is safe, because Detach() calls TriggerTeardown()
         // which blocks until this call returns. _dispatcher will only be changed afterwards.
         co_await wil::resume_foreground(_dispatcher);
 
-        if (auto core{ weakThis.get() })
+        if (const auto core = weakThis.get(); core && presentation == core->_presentationGeneration)
         {
-            // `this` is safe to use now
-
             _lastSwapChainHandle = std::move(duplicatedHandle);
             // Now bubble the event up to the control.
             SwapChainChanged.raise(*this, winrt::box_value<uint64_t>(reinterpret_cast<uint64_t>(_lastSwapChainHandle.get())));
@@ -3118,7 +3202,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         {
             // A parser failure cannot be repaired by a later clean pipe EOF.
             const auto lock = _terminal->LockForWriting();
-            if (generation == _connectionGeneration.load() && !_renderEngine)
+            if (generation == _connectionGeneration.load() && (_headlessVt || !_renderEngine))
             {
                 if (_headlessVt)
                 {
@@ -3535,6 +3619,12 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     // - This is related to work done for GH#2988.
     void ControlCore::GotFocus()
     {
+#ifdef WT_TEST_COLD_BIND
+        if (_reservation)
+        {
+            ++coldTrace().focus;
+        }
+#endif
         const auto shared = _shared.lock_shared();
         if (shared->focusChanged)
         {

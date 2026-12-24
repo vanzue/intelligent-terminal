@@ -190,7 +190,7 @@ entry point.
   recheck on the owner dispatcher. Every tick checks the current windows and
   reservations, not a cached count. The [quit commit](../../../src/cascadia/TerminalApp/ContentManager.cpp#L257)
   fences admission before the host leaves its message loop.
-- **Explicit Quit.** [Page confirmation](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L16096)
+- **Explicit Quit.** [Page confirmation](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L16103)
   used to lead to a direct quit message. [AppHost](../../../src/cascadia/WindowsTerminal/AppHost.cpp#L1124)
   now routes this to the emperor, preserving immediate quit outside the
   preview. Freeze new independent admissions while

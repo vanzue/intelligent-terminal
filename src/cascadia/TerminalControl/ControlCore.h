@@ -123,6 +123,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         uint64_t STDMETHODCALLTYPE FinalizedAtMs() const noexcept override { return _finalizedAtMs.load(); }
         HRESULT STDMETHODCALLTYPE GetFinalScreen(IFinalScreen** screen) noexcept override;
         bool HeadlessObserverGap() const;
+        // Post-commit, same-grid presentation experiment. Not a projected activation API.
+        [[nodiscard]] HRESULT InitializeColdPresentation(float width, float height, float scale) noexcept;
         void EnablePainting();
 
         void Detach();
@@ -374,6 +376,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
         bool _setFontSizeUnderLock(float fontSize);
         void _updateFont();
+        void _configureRenderEngine();
+        [[nodiscard]] HRESULT _resolveFont(::Microsoft::Console::Render::Atlas::AtlasEngine& engine, int dpi, FontInfo& actual);
         void _refreshSizeUnderLock();
         void _updateSelectionUI();
         bool _shouldTryUpdateSelection(const WORD vkey);
@@ -498,6 +502,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         bool _inUnitTests{ false };
         std::atomic<bool> _closing{ false };
         std::atomic<uint64_t> _connectionGeneration{ 0 };
+        uint64_t _presentationGeneration{}; // Written after the renderer joins, on the owner dispatcher.
         std::atomic<uint64_t> _lastProgramStatusSnapshotRevision{ 0 };
         std::atomic<uint64_t> _programStatusPublication{ 0 };
         std::atomic<std::shared_ptr<ProgramStatusNotification>> _programStatusNotification;

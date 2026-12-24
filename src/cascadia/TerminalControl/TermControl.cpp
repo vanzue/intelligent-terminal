@@ -3,6 +3,9 @@
 
 #include "pch.h"
 #include "TermControl.h"
+#ifdef WT_TEST_COLD_BIND
+#include "../ut_app/HeadlessContent/ColdBindTrace.h"
+#endif
 
 #include <inputpaneinterop.h>
 #include <winrt/Windows.Data.Json.h>
@@ -281,6 +284,15 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         InitializeComponent();
 
         _core = _interactivity.Core();
+#ifdef WT_TEST_COLD_BIND
+        if (get_self<ControlCore>(_core) == coldTrace().core.load())
+        {
+            // Borrowed by the single post-commit fixture. Close must detach,
+            // never close the owner's live connection on a failed presentation.
+            _contentState = ContentState::Prepared;
+            ++coldTrace().controls;
+        }
+#endif
 
         // If high contrast mode was changed, update the appearance appropriately.
         _core.SetHighContrastMode(_GetAccessibilitySettings().HighContrast());
@@ -344,6 +356,28 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         // Initialize the terminal only once the swapchainpanel is loaded - that
         //      way, we'll be able to query the real pixel size it got on layout
         _layoutUpdatedRevoker = SwapChainPanel().LayoutUpdated(winrt::auto_revoke, [this](auto /*s*/, auto /*e*/) {
+#ifdef WT_TEST_COLD_BIND
+            if (get_self<ControlCore>(_core) == coldTrace().core.load())
+            {
+                // No production activation entry until the full view lifetime
+                // and admission contract is in place. Never fall back to Create.
+                try
+                {
+                    THROW_IF_FAILED(coldTrace().validate());
+                    if (!_InitializeTerminal(InitializeReason::Cold))
+                    {
+                        return; // Wait for a nonempty panel.
+                    }
+                    coldTrace().layout = S_OK;
+                }
+                catch (...)
+                {
+                    coldTrace().layout = wil::ResultFromCaughtException();
+                }
+                _layoutUpdatedRevoker.revoke();
+                return;
+            }
+#endif
             // This event fires every time the layout changes, but it is always the last one to fire
             // in any layout change chain. That gives us great flexibility in finding the right point
             // at which to initialize our renderer (and our terminal).
@@ -974,7 +1008,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     // - INVARIANT: This method must be called from the UI thread.
     // Arguments:
     // - newAppearance: the new appearance to set
-    void TermControl::_UpdateAppearanceFromUIThread(Control::IControlAppearance newAppearance)
+    void TermControl::_UpdateAppearanceFromUIThread(Control::IControlAppearance newAppearance, const bool applyToCore)
     {
         if (_IsClosing())
         {
@@ -996,7 +1030,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         SelectionStartMarker().Fill(cursorColorBrush);
         SelectionEndMarker().Fill(cursorColorBrush);
 
-        _core.ApplyAppearance(_focused);
+        if (applyToCore)
+        {
+            _core.ApplyAppearance(_focused);
+        }
     }
 
     // Method Description:
@@ -1456,6 +1493,15 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     void TermControl::_AttachDxgiSwapChainToXaml(HANDLE swapChainHandle)
     {
         auto nativePanel = SwapChainPanel().as<ISwapChainPanelNative2>();
+#ifdef WT_TEST_COLD_BIND
+        if (get_self<ControlCore>(_core) == coldTrace().core.load())
+        {
+            const auto current = coldTrace().validate();
+            ++coldTrace().panels;
+            coldTrace().panel = FAILED(current) ? current : nativePanel->SetSwapChainHandle(swapChainHandle);
+            return;
+        }
+#endif
         nativePanel->SetSwapChainHandle(swapChainHandle);
     }
 
@@ -1501,15 +1547,25 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                 _core.Connection().Start();
             }
         }
+        else if (reason == InitializeReason::Cold)
+        {
+            THROW_HR_IF(E_INVALIDARG, panelScaleX != panelScaleY);
+            THROW_IF_FAILED(get_self<ControlCore>(_core)->InitializeColdPresentation(panelWidth, panelHeight, panelScaleX));
+            _interactivity.Initialize();
+            // Replaying terminal appearance here can overwrite VT palette and
+            // cursor changes. Only initialize the destination's XAML brushes.
+            _UpdateAppearanceFromUIThread(_core.FocusedAppearance(), false);
+        }
         else
         {
             _core.SizeOrScaleChanged(panelWidth, panelHeight, panelScaleX);
         }
 
         _core.EnablePainting();
-
-        // Now that the renderer is set up, update the appearance for initialization
-        _UpdateAppearanceFromUIThread(_core.FocusedAppearance());
+        if (reason != InitializeReason::Cold)
+        {
+            _UpdateAppearanceFromUIThread(_core.FocusedAppearance());
+        }
 
         _initializedTerminal = true;
         // Reattachment must not turn scrollbar initialization into user input
@@ -2964,6 +3020,12 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         {
             return;
         }
+#ifdef WT_TEST_COLD_BIND
+        if (get_self<ControlCore>(_core) == coldTrace().core.load())
+        {
+            _layoutUpdatedRevoker.revoke();
+        }
+#endif
         _revokers = {};
 
         Control::ControlInteractivity old{ nullptr };
