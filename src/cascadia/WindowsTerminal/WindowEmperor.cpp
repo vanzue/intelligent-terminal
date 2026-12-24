@@ -272,22 +272,22 @@ AppHost* WindowEmperor::GetWindowByName(std::wstring_view name) const noexcept
 
 void WindowEmperor::CreateNewWindow(winrt::TerminalApp::WindowRequestedArgs args)
 {
+    CreateNewWindow(std::move(args), ActivationIntent::Ordinary);
+}
+
+void WindowEmperor::CreateNewWindow(winrt::TerminalApp::WindowRequestedArgs args, ActivationIntent intent)
+{
     _assertIsMainThread();
 
-    // Our first window makes this process the owner of the persisted layout:
-    // _persistState() will replace it with whatever we have open. So whatever
-    // brought us here — a defterm handoff, a global hotkey, the notification
-    // icon — a layout that a headless COM activation deferred has to come back
-    // first, or it is lost. Every window creation funnels through here, so this
-    // is the one place that can make that promise.
-    if (_deferPersistedLayoutRestore)
+    // External consoles request only their own UI. Ordinary window creation
+    // settles the deferred startup policy before taking ownership of history.
+    if (intent == ActivationIntent::Ordinary && _deferPersistedLayoutRestore)
     {
         // Restore with the context of the activation that is creating this
         // window rather than the one COM started us with. For an ordinary
         // launch the startup context *is* the activation context, and that
         // parity is what the deferral exists to preserve. Fall back field by
-        // field: a window dragged out carries no Command at all, and a defterm
-        // handoff fills in only the show command.
+        // field: a window dragged out carries no Command at all.
         std::wstring currentDirectory{ _startupCurrentDirectory };
         std::wstring environment{ _startupEnvironment };
         auto showWindowCommand = _startupShowWindowCommand;
@@ -334,9 +334,6 @@ void WindowEmperor::CreateNewWindow(winrt::TerminalApp::WindowRequestedArgs args
         _windows.emplace_back(host);
     }
     _lastClosedWindow = {};
-    // A window exists now, so this process owns the persisted layout and there
-    // is nothing left to defer.
-    _deferPersistedLayoutRestore = false;
 
     // Wire the new window's TerminalPage::ProtocolVtSequenceReceived
     // into the COM fan-out so events emitted by panes in this window
@@ -411,7 +408,7 @@ void WindowEmperor::OpenWindow(const winrt::hstring& name)
 // build a WindowRequestedArgs for a new window and, if the request carries a
 // name, atomically claim any persisted workspace stored under that name so
 // it's restored here and no subsequent caller can pick up the same entry.
-void WindowEmperor::_createWindowMaybeRestoringWorkspace(uint64_t windowId, const winrt::hstring& windowName, winrt::TerminalApp::CommandlineArgs args)
+void WindowEmperor::_createWindowMaybeRestoringWorkspace(uint64_t windowId, const winrt::hstring& windowName, winrt::TerminalApp::CommandlineArgs args, ActivationIntent intent)
 {
     winrt::TerminalApp::WindowRequestedArgs request{ windowId, std::move(args) };
     request.WindowName(windowName);
@@ -424,7 +421,7 @@ void WindowEmperor::_createWindowMaybeRestoringWorkspace(uint64_t windowId, cons
         }
     }
 
-    CreateNewWindow(std::move(request));
+    CreateNewWindow(std::move(request), intent);
 }
 
 AppHost* WindowEmperor::_mostRecentWindow() const noexcept
@@ -719,7 +716,7 @@ void WindowEmperor::HandleCommandlineArgs(int nCmdShow)
             TerminalApp::CommandlineArgs args;
             args.ShowWindowCommand(conn.ShowWindow());
             args.Connection(std::move(conn));
-            _dispatchCommandline(std::move(args));
+            _dispatchCommandline(std::move(args), ActivationIntent::ConsoleHandoff);
             _summonWindow(SummonWindowSelectionArgs{
                 .SummonBehavior = nullptr,
             });
@@ -897,7 +894,7 @@ void WindowEmperor::_dispatchSpecialKey(const MSG& msg) const
     window->OnDirectKeyEvent(vkey, scanCode, keyDown);
 }
 
-void WindowEmperor::_dispatchCommandline(winrt::TerminalApp::CommandlineArgs args)
+void WindowEmperor::_dispatchCommandline(winrt::TerminalApp::CommandlineArgs args, ActivationIntent intent)
 {
     _assertIsMainThread();
 
@@ -966,7 +963,7 @@ void WindowEmperor::_dispatchCommandline(winrt::TerminalApp::CommandlineArgs arg
             window = _mostRecentWindow();
             break;
         case WindowingMode::UseExisting:
-            _dispatchCommandlineCurrentDesktop(std::move(args));
+            _dispatchCommandlineCurrentDesktop(std::move(args), intent);
             return;
         default:
             break;
@@ -979,7 +976,7 @@ void WindowEmperor::_dispatchCommandline(winrt::TerminalApp::CommandlineArgs arg
     }
     else
     {
-        _createWindowMaybeRestoringWorkspace(windowId, windowName, std::move(args));
+        _createWindowMaybeRestoringWorkspace(windowId, windowName, std::move(args), intent);
     }
 }
 
@@ -994,7 +991,7 @@ void WindowEmperor::_dispatchCommandlineCommon(winrt::array_view<const winrt::hs
 }
 
 // This is an implementation-detail of _dispatchCommandline().
-safe_void_coroutine WindowEmperor::_dispatchCommandlineCurrentDesktop(winrt::TerminalApp::CommandlineArgs args)
+safe_void_coroutine WindowEmperor::_dispatchCommandlineCurrentDesktop(winrt::TerminalApp::CommandlineArgs args, ActivationIntent intent)
 {
     std::shared_ptr<AppHost> mostRecent;
     AppHost* window = nullptr;
@@ -1030,7 +1027,7 @@ safe_void_coroutine WindowEmperor::_dispatchCommandlineCurrentDesktop(winrt::Ter
     }
     else
     {
-        CreateNewWindow(winrt::TerminalApp::WindowRequestedArgs{ 0, std::move(args) });
+        CreateNewWindow(winrt::TerminalApp::WindowRequestedArgs{ 0, std::move(args) }, intent);
     }
 }
 
@@ -1627,6 +1624,7 @@ LRESULT WindowEmperor::_messageHandler(HWND window, UINT const message, WPARAM c
 bool WindowEmperor::_restorePersistedWindows(wil::zwstring_view currentDirectory, wil::zwstring_view envString, uint32_t showWindowCommand)
 try
 {
+    const auto restoreLayouts = _app.Logic().Settings().GlobalSettings().ShouldUsePersistedLayout();
     const auto previousWindowCount = _windows.size();
 
     const auto state = ApplicationState::SharedInstance();
@@ -1637,6 +1635,13 @@ try
     }
 
     _needsPersistenceCleanup = true;
+
+    // Keep cleanup eligibility for the saved session, even when its UI restore
+    // is disabled. Merely having unrelated buffers must not opt into cleanup.
+    if (!restoreLayouts)
+    {
+        return false;
+    }
 
     for (uint32_t index = 0; index < layouts.Size(); ++index)
     {
@@ -1651,14 +1656,9 @@ catch (...)
     return false;
 }
 
-// Runs the layout restore that a headless COM activation skipped. Returns false
-// when there was nothing deferred or nothing came back, so callers can fall back
-// to their usual behavior.
-//
-// Note that _deferPersistedLayoutRestore stays set until a window actually
-// joins _windows, so that a restore which opens nothing leaves the saved layout
-// protected. That means the restore below re-enters this function through
-// CreateNewWindow(), hence the separate recursion guard.
+// An ordinary activation settles startup once, even if restoration is disabled
+// or creates no windows. Keep history protected throughout synchronous restore,
+// which re-enters through CreateNewWindow().
 bool WindowEmperor::_restoreDeferredPersistedLayouts(wil::zwstring_view currentDirectory, wil::zwstring_view envString, uint32_t showWindowCommand)
 {
     if (!_deferPersistedLayoutRestore || _restoringPersistedLayouts)
@@ -1668,7 +1668,9 @@ bool WindowEmperor::_restoreDeferredPersistedLayouts(wil::zwstring_view currentD
 
     _restoringPersistedLayouts = true;
     const auto clearGuard = wil::scope_exit([this]() noexcept { _restoringPersistedLayouts = false; });
-    return _restorePersistedWindows(currentDirectory, envString, showWindowCommand);
+    const auto restored = _restorePersistedWindows(currentDirectory, envString, showWindowCommand);
+    _deferPersistedLayoutRestore = false;
+    return restored;
 }
 
 void WindowEmperor::_setupSessionPersistence(bool enabled)
@@ -1715,9 +1717,8 @@ void WindowEmperor::_finalizeSessionPersistence() const
 
     if (_deferPersistedLayoutRestore)
     {
-        // We never left the headless COM-activation state, so there is no
-        // arrangement of ours to persist and the saved layout still belongs to
-        // the session that wrote it.
+        // Handoff windows do not claim the previous session's saved layout.
+        // An ordinary activation must settle startup before we persist or clean.
         return;
     }
 

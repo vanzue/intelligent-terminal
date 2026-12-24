@@ -104,8 +104,8 @@ namespace ItE2E {
         $requestLog = Join-Path $TestDrive ("keep-running-acp-{0}.log" -f [guid]::NewGuid().ToString('N'))
         $invocation = "& '$($fixture.Replace("'", "''"))' -LogPath '$($requestLog.Replace("'", "''"))'"
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($invocation))
-        $script:app = Start-Terminal -Package (Get-ItTestPackage) -PassFre $true -State @{
-            featureRolloutId = '{00000000-0000-0000-0000-000000000001}'; sidebarRolloutVersion = 1; sidebarRolloutAssignment = 'Sidebar'; sidebarLayoutMigrationCompleted = $true; sidebarIntroductionShown = $true
+        $script:app = Start-Terminal -Package (Get-ItTestPackage) -State @{
+            featureRolloutId = '{00000000-0000-0000-0000-000000000001}'; sidebarRolloutVersion = 1; sidebarRolloutAssignment = 'Sidebar'; sidebarLayoutMigrationCompleted = $true
         } -Settings @{
             language = 'en-US'
             tabLayout = 'vertical'
@@ -116,6 +116,7 @@ namespace ItE2E {
             startupActions = ''
             windowingBehavior = 'useNew'
             autoErrorDetectionEnabled = $false
+            agentPanePrewarmEnabled = $true
             acpAgent = 'custom:keep-running-fixture'
             acpCustomCommand = "pwsh -NoProfile -EncodedCommand $encoded"
             acpModel = ''

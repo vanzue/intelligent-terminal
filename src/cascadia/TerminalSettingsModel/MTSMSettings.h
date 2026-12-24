@@ -46,7 +46,8 @@ Author(s):
     X(int32_t, TabLayoutVerticalWidth, "tabLayoutVerticalWidth", 220)                                                                                                                                 \
     X(bool, SidebarCollapsed, "sidebarCollapsed", false)                                                                                                                                              \
     X(bool, SidebarShowAgentsOnly, "sidebarShowAgentsOnly", false)                                                                                                                                   \
-    X(bool, SidebarShowRecentAgentSessions, "sidebarShowRecentAgentSessions", true)                                                                                                                   \
+    X(bool, SidebarSessionAutoDiscoveryEnabled, "sidebarSessionAutoDiscoveryEnabled", false)                                                                                                            \
+    X(bool, SidebarShowRecentAgentSessions, "sidebarShowRecentAgentSessions", false)                                                                                                                   \
     X(bool, UseAcrylicInTabRow, "useAcrylicInTabRow", true)                                                                                                                                           \
     X(bool, ShowTabsInTitlebar, "showTabsInTitlebar", true)                                                                                                                                           \
     X(bool, InputServiceWarning, "warning.inputService", true)                                                                                                                                        \
@@ -87,6 +88,7 @@ Author(s):
     X(bool, AutoErrorDetectionEnabled, "autoErrorDetectionEnabled", true)                                                                                                                               \
     X(bool, AutoFixEnabled, "autoFixEnabled", false)                                                                                                                                                    \
     X(bool, AgentSessionManagementEnabled, "agentSessionManagementEnabled", true)                                                                                                                       \
+    X(bool, ShowAgentBottomBar, "showAgentBottomBar", false)                                                                                                                                             \
     X(bool, ShowTokenUsageAndCost, "showTokenUsageAndCost", true)                                                                                                                                       \
     X(bool, RenderAgentMarkdown, "renderAgentMarkdown", true)                                                                                                                                           \
     X(hstring, AcpCustomCommand, "acpCustomCommand", L"")                                                                                                                                              \
@@ -94,6 +96,7 @@ Author(s):
     X(hstring, DelegateCustomCommand, "delegateCustomCommand", L"")                                                                                                                                    \
     X(winrt::Windows::Foundation::Collections::IVector<winrt::hstring>, DelegateCustomCommands, "delegateCustomCommands", winrt::single_threaded_vector<winrt::hstring>())                               \
     X(hstring, AgentPanePosition, "agentPanePosition", L"bottom")                                                                                                                                       \
+    X(bool, AgentPanePrewarmEnabled, "agentPanePrewarmEnabled", false)                                                                                                                                 \
     X(bool, AgentPaneYoloMode, "agentPane.yoloMode", false)                                                                                                                                             \
     X(bool, AiCoordinatorEnabled, "aiIntegration.coordinator.enabled", false)                                                                                                                          \
     X(hstring, AiCoordinatorCommandline, "aiIntegration.coordinator.commandline", L"wta")                                                                                                                     \

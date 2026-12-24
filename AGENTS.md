@@ -11,7 +11,7 @@ fork-specific context.
 WindowsTerminal.exe
   |-- TerminalProtocolComServer (COM, discovered through WT_COM_CLSID)
   |-- SharedWta --> wta-master --> agent CLI pool (ACP over stdio)
-  +-- one wta-helper pane per tab
+  +-- at most one wta-helper pane per tab, on demand
                        |
                        +-- helper/master ACP over a named pipe
                        +-- session-scoped MCP tools
@@ -23,10 +23,9 @@ Agent or human CLI --> wta/wtcli --> COM IProtocolServer --> Windows Terminal
 - **ACP** means Agent Client Protocol. `wta-master` owns a pool of agent
   CLI processes keyed by agent identity, execution source, and command; helpers
   using the same key share one process and multiplex sessions through it.
-  Installed, policy-allowed native host agents other than Gemini and Antigravity
-  initialize in the background at master startup and remain resident. Gemini and
-  Antigravity are excluded from automatic sidebar discovery; explicit selections
-  initialize on demand.
+  Background sidebar discovery is opt-in. With it enabled, installed, policy-allowed
+  native host agents other than Gemini and Antigravity initialize at master startup
+  and remain resident. Explicit selections still initialize on demand.
 - **WT Protocol** is the terminal-control boundary. `wtcli.exe` activates
   `IProtocolServer` through the package COM registration.
 - **Session MCP** exposes `run_command_in_current_shell`, `create_workspace`,
@@ -54,6 +53,10 @@ matching custom command setting.
     "delegateModel": "",
     "delegateCustomCommand": "",
     "agentPanePosition": "bottom",
+    "agentPanePrewarmEnabled": false,
+    "sidebarSessionAutoDiscoveryEnabled": false,
+    "sidebarShowRecentAgentSessions": false,
+    "showAgentBottomBar": false,
     "autoErrorDetectionEnabled": true,
     "autoFixEnabled": false,
     "aiIntegration.coordinator.enabled": false,
@@ -80,16 +83,20 @@ The settings model is authoritative; check
 
 Important invariants:
 
-- Each eligible tab pre-warms one stashed helper. Skip pre-warm when WTA is
-  unavailable, policy blocks all agents, the tab has no active terminal, or a
-  dragged-in agent pane already exists.
+- Shell tabs start without a helper or ACP session. `agentPanePrewarmEnabled`
+  opts new tabs into one stashed helper. Skip pre-warm when WTA is unavailable,
+  policy blocks all agents, the tab has no active terminal, or an agent pane
+  was restored, transferred or explicitly closed.
+- `sidebarSessionAutoDiscoveryEnabled` controls background provider startup and
+  history polling, not live tracking, explicit refreshes or sidebar visibility.
 - Toggling an agent pane stashes/restores it; it does not destroy the helper,
   ACP session, or chat history.
 - Per-tab events carry tab and window identity. Route responses to the owning
   tab instead of broadcasting across panes or windows.
 - Autofix detection and its actionable hint do not wait for ACP readiness.
-  The running helper captures failures and queues fix requests until connected;
-  events missed before the helper subscribed are not recovered.
+  Before the first helper exists, the tab holds the latest failure's pane ID
+  and exit code. A manual or automatic fix starts the helper; it takes over
+  when subscribed and queues requests until connected.
 - Terminal mutation requested by an agent goes through the confirmation-gated
   session MCP action path. Agent-owned shell tools are a separate execution
   path.

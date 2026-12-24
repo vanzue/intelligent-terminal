@@ -532,14 +532,6 @@ namespace TerminalAppLocalTests
         TEST_METHOD(AgentCompliancePopupPreservesSettingsTheme);
 
         TEST_METHOD(TryInitializePage);
-        TEST_METHOD(FreHidesAndRestoresTabChrome);
-        TEST_METHOD(FreTabModeSelectionDoesNotMutateSettings);
-        TEST_METHOD(FreSetupProgressIndicatorMatchesChecklistScale);
-        TEST_METHOD(FreIllustrationsFollowThemeWithoutChangingChrome);
-        TEST_METHOD(FreWelcomeDefaultLayoutMatchesDesign);
-        TEST_METHOD(FreWelcomeMinimumLayoutScrollsWithStickyFooter);
-        TEST_METHOD(FreWelcomeLayoutSupportsEnlargedText);
-        TEST_METHOD(FreWelcomeCardRadiusUsesInitialWindowScale);
         TEST_METHOD(EmptyTabLayoutChangeCompletesBeforeStartup);
         TEST_METHOD(VerticalLayoutMirrorsForRtl);
         TEST_METHOD(VerticalLayoutUsesFirstPreferredResourceLanguage);
@@ -573,6 +565,7 @@ namespace TerminalAppLocalTests
         TEST_METHOD(SidebarRailHintsTrackBindings);
         TEST_METHOD(VerticalTabChromeBackgroundTracksTheme);
         TEST_METHOD(NewTabButtonSharesChromeBackdrop);
+        TEST_METHOD(NewTabFlyoutPopulatesOncePerSettingsSnapshot);
         TEST_METHOD(NewTabFlyoutAgentIconsAdaptToTheme);
         TEST_METHOD(SettingsProfileAgentIconAdaptsToTheme);
         TEST_METHOD(AgentProfileCommandlineCopies);
@@ -688,13 +681,6 @@ namespace TerminalAppLocalTests
         TEST_METHOD(VerticalTabSearchTracksActivePaneMetadata);
         TEST_METHOD(VerticalTabAgentStatusIgnoresAssistantFocus);
         TEST_METHOD(VerticalTabSearchUiState);
-        TEST_METHOD(SidebarIntroductionAnchorMatchesDesign);
-        TEST_METHOD(SidebarIntroductionContentMatchesDesign);
-        TEST_METHOD(SidebarIntroductionPopupMatchesDesign);
-        TEST_METHOD(SidebarIntroductionSurvivesHostPopupDismissal);
-        TEST_METHOD(AgentProfilesIntroductionHostOverlayGate);
-        TEST_METHOD(HorizontalTabsIntroductionPopupMatchesDesign);
-        TEST_METHOD(HorizontalTabsIntroductionPopupMatchesDesignRtl);
         TEST_METHOD(LiteralSearchHighlighting);
         TEST_METHOD(VerticalTabAgentsOnlyHasNoStatusFooter);
         TEST_METHOD(VerticalTabStaticHeaderAndIndependentFilterMenu);
@@ -1011,6 +997,9 @@ namespace TerminalAppLocalTests
         TEST_METHOD(ContentTransferReviewSinglePaneKeepsSuppressedDestination);
         TEST_METHOD(DetachLastTerminalPaneClosesAgentOnlyTab);
         TEST_METHOD(DetachTerminalPanePreservesRemainingFocus);
+        TEST_METHOD(AgentPrewarmRespectsSettingDuringStartup);
+        TEST_METHOD(ColdAutofixWaitsForTheOwningHelper);
+        TEST_METHOD(ColdAutofixUsesOneSurfaceAndKeepsDismissedDiagnostic);
         TEST_METHOD(ClosingAgentPaneSuppressesPrewarm);
         TEST_METHOD(HiddenAgentPrewarmPreservesFullSize);
         TEST_METHOD(StashingAgentPanePreservesTabFocus);
@@ -1091,7 +1080,6 @@ namespace TerminalAppLocalTests
         void _verifyContentTransferReviewScroll(bool transfer, bool reject = true);
         void _verifyContentTransferReviewSuppression(bool singlePane, bool destinationSuppressed = false);
         void _waitForContentTransferReviewUI(const std::function<bool()>& predicate);
-        void _verifyTabIntroductionPopup(const bool vertical, const wchar_t* language, ElementTheme theme);
         TransferTabSnapshot _snapshotTransferTab(const winrt::com_ptr<winrt::TerminalApp::implementation::TerminalPage>& page,
                                                const winrt::com_ptr<winrt::TerminalApp::implementation::Tab>& tab);
         void _verifyTransferTabUnchanged(const winrt::com_ptr<winrt::TerminalApp::implementation::TerminalPage>& page,
@@ -4456,7 +4444,6 @@ namespace TerminalAppLocalTests
                 const auto groups = winrt::single_threaded_vector<winrt::guid>({ firstGroup, secondGroup });
                 window->SetStartupKeptGroups(groups.GetView(), bounds);
                 VERIFY_ARE_EQUAL(bounds.Width, window->GetLaunchDimensions(96).Width);
-                VERIFY_IS_FALSE(window->ShouldConstrainFreLaunchToWorkArea());
                 const auto titlebarHeight = fixture->source->_settings.GlobalSettings().ShowTabsInTitlebar() ? 40.0f : 0.0f;
                 VERIFY_ARE_EQUAL(bounds.Height + titlebarHeight, window->GetLaunchDimensions(96).Height);
                 VERIFY_ARE_EQUAL(bounds.Width * 1.5f, window->GetLaunchDimensions(144).Width);
@@ -4538,7 +4525,6 @@ namespace TerminalAppLocalTests
                         const auto size = window->GetLaunchDimensions(dpi);
                         VERIFY_ARE_EQUAL(bounds.Width * scale, size.Width);
                         VERIFY_ARE_EQUAL((bounds.Height + chromeHeight) * scale, size.Height);
-                        VERIFY_IS_FALSE(window->ShouldConstrainFreLaunchToWorkArea());
                     }
                     VERIFY_SUCCEEDED(window->Initialize(nullptr));
                     for (const auto dpi : { 96u, 144u })
@@ -4557,10 +4543,14 @@ namespace TerminalAppLocalTests
     {
         const auto page = _commonSetup();
         TestOnUIThread([&]() {
+            page->_settings.GlobalSettings().ShowAgentBottomBar(true);
+            page->_UpdateBottomBarState();
             page->Width(900);
             page->Height(600);
             page->Measure({ 900, 600 });
             page->Arrange({ 0, 0, 900, 600 });
+            page->UpdateLayout();
+            VERIFY_ARE_EQUAL(Visibility::Visible, page->BottomBarRoot().Visibility());
             VERIFY_IS_TRUE(page->BottomBarRoot().ActualHeight() > 0);
             VERIFY_IS_TRUE(page->_tabContent.ActualHeight() < page->ActualHeight());
             const auto layout = WindowLayout::FromJson(WindowLayout::ToJson(page->GetWindowLayout()));
@@ -4775,15 +4765,6 @@ namespace TerminalAppLocalTests
     {
         using State = winrt::Microsoft::Terminal::TerminalConnection::ConnectionState;
         using Stage = winrt::TerminalApp::implementation::TerminalPage::ContentTransferStage;
-        const auto applicationState = ApplicationState::SharedInstance();
-        bool freCompleted{};
-        TestOnUIThread([&]() {
-            freCompleted = applicationState.AgentFreCompleted();
-            applicationState.AgentFreCompleted(true);
-        });
-        const auto restoreFre = wil::scope_exit([&]() {
-            TestOnUIThread([&]() { applicationState.AgentFreCompleted(freCompleted); });
-        });
         enum class Outcome
         {
             Restore,
@@ -7012,15 +6993,6 @@ namespace TerminalAppLocalTests
                                            winrt::Microsoft::Terminal::TerminalConnection::ITerminalConnection connection,
                                            Grid layoutHost)
     {
-        // A fresh TestHostApp has not completed onboarding. Its first layout
-        // otherwise defers tab creation but still raises Initialized.
-        const auto applicationState = ApplicationState::SharedInstance();
-        const auto freCompleted = applicationState.AgentFreCompleted();
-        const auto restoreFreCompleted = wil::scope_exit([&]() {
-            applicationState.AgentFreCompleted(freCompleted);
-        });
-        applicationState.AgentFreCompleted(true);
-
         // This is super wacky, but we can't just initialize the
         // com_ptr<impl::TerminalPage> in the lambda and assign it back out of
         // the lambda. We'll crash trying to get a weak_ref to the TerminalPage
@@ -7933,10 +7905,10 @@ namespace TerminalAppLocalTests
             VERIFY_IS_TRUE(page->_tabSearchActive);
             VERIFY_IS_TRUE(page->_tabStrip.SidebarFilters().ShowAgentsOnly());
             VERIFY_IS_FALSE(page->_tabStrip.SidebarFilters().AgentsOnlyEffective());
-            VERIFY_IS_TRUE(page->_tabStrip.SidebarFilters().RecentAgentSessionsVisible());
-            VERIFY_IS_NOT_NULL(strip->HistorySection());
-            VERIFY_IS_TRUE(page->_historyRefreshTimer.IsEnabled());
-            VERIFY_ARE_EQUAL(generation, page->_historyRequestGeneration);
+            VERIFY_IS_FALSE(page->_tabStrip.SidebarFilters().RecentAgentSessionsVisible());
+            VERIFY_IS_NULL(strip->HistorySection());
+            VERIFY_IS_FALSE(page->_historyRefreshTimer.IsEnabled());
+            VERIFY_IS_TRUE(page->_historyRequestGeneration > generation);
 
             VERIFY_IS_TRUE(terminal.Focus(FocusState::Programmatic));
             page->_tabStrip.HistoryActive(true);
@@ -8029,7 +8001,7 @@ namespace TerminalAppLocalTests
                     const auto verifyValues = [&]() {
                         VERIFY_ARE_EQUAL(!filters.SearchQuery().empty(), filters.HasSearchQuery());
                         VERIFY_ARE_EQUAL(filters.ShowAgentsOnly() && !filters.HasSearchQuery(), filters.AgentsOnlyEffective());
-                        VERIFY_ARE_EQUAL(filters.ShowRecentAgentSessions() || filters.HasSearchQuery(), filters.RecentAgentSessionsVisible());
+                        VERIFY_ARE_EQUAL(filters.ShowRecentAgentSessions(), filters.RecentAgentSessionsVisible());
                     };
                     std::vector<winrt::hstring> notifications;
                     const auto changed = filters.PropertyChanged(winrt::auto_revoke, [&](auto&&, const auto& args) {
@@ -8054,7 +8026,7 @@ namespace TerminalAppLocalTests
                     VERIFY_ARE_EQUAL(agentsOnly, filters.ShowAgentsOnly());
                     VERIFY_ARE_EQUAL(recentSessions, filters.ShowRecentAgentSessions());
                     VERIFY_IS_FALSE(filters.AgentsOnlyEffective());
-                    VERIFY_IS_TRUE(filters.RecentAgentSessionsVisible());
+                    VERIFY_ARE_EQUAL(recentSessions, filters.RecentAgentSessionsVisible());
                     filters.SearchQuery(L"global query");
                     verifyNotifications({});
                     filters.SearchQuery(L"another query");
@@ -8065,7 +8037,7 @@ namespace TerminalAppLocalTests
                     filters.ShowRecentAgentSessions(!recentSessions);
                     verifyNotifications({ L"ShowRecentAgentSessions", L"RecentAgentSessionsVisible" });
                     VERIFY_IS_FALSE(filters.AgentsOnlyEffective());
-                    VERIFY_IS_TRUE(filters.RecentAgentSessionsVisible());
+                    VERIFY_ARE_EQUAL(!recentSessions, filters.RecentAgentSessionsVisible());
                     filters.ShowAgentsOnly(!agentsOnly);
                     filters.ShowRecentAgentSessions(!recentSessions);
                     verifyNotifications({});
@@ -8089,6 +8061,7 @@ namespace TerminalAppLocalTests
             "showTabsInTitlebar": false,
             "tabLayout": "vertical",
             "sidebarShowAgentsOnly": true,
+            "sidebarShowRecentAgentSessions": true,
             "profiles": [{
                 "name": "profile0",
                 "guid": "{6239a42c-1111-49a3-80bd-e8fdd045185c}",
@@ -8096,11 +8069,9 @@ namespace TerminalAppLocalTests
             }]
         })",
                                          {} };
-        const auto connection = winrt::make_self<TestConnection>(
-            winrt::guid{ L"{6239a42c-eeee-49a3-80bd-e8fdd045185c}" },
-            winrt::Microsoft::Terminal::TerminalConnection::ConnectionState::Connected);
+        // x:Bind on the filter flyout is initialized by the loaded page.
         winrt::com_ptr<winrt::TerminalApp::implementation::TerminalPage> page;
-        _initializeTerminalPage(page, settings, *connection);
+        _initializeTerminalPage(page, settings, nullptr);
         const auto uiThreadCleanup = wil::scope_exit([&]() {
             RunOnUIThread([&]() { page = nullptr; });
         });
@@ -8134,7 +8105,7 @@ namespace TerminalAppLocalTests
                     VERIFY_ARE_EQUAL(agentsOnly ? TabStripFilterMode::AgentsOnly : TabStripFilterMode::AllTabs, page->_tabFilterMode);
                     VERIFY_ARE_EQUAL(winrt::hstring{ L"temporary global query" }, filters.SearchQuery());
                     VERIFY_IS_FALSE(filters.AgentsOnlyEffective());
-                    VERIFY_IS_TRUE(filters.RecentAgentSessionsVisible());
+                    VERIFY_ARE_EQUAL(recentSessions, filters.RecentAgentSessionsVisible());
                     VERIFY_ARE_EQUAL(before, til::io::read_file_as_utf8_string_if_exists(settingsPath));
                 }
             }
@@ -8335,14 +8306,17 @@ namespace TerminalAppLocalTests
                 });
                 _waitForContentTransferReviewUI([&]() {
                     page->UpdateLayout();
-                    return strip->HistorySection() != nullptr;
+                    return recentSessions == (strip->HistorySection() != nullptr);
                 });
                 TestOnUIThread([&]() {
                     VERIFY_ARE_EQUAL(agentConnection->SessionId(), agent->GetActivePane()->GetSessionId());
                     VERIFY_IS_TRUE(page->_paneAgentSessions.contains(paneId));
                     VERIFY_IS_TRUE(page->_MatchesTabScope(agent));
-                    VERIFY_IS_NOT_NULL(strip->HistorySection());
-                    VERIFY_IS_TRUE(strip->HistoryHeaderButton().IsExpanded());
+                    VERIFY_ARE_EQUAL(recentSessions, strip->HistorySection() != nullptr);
+                    if (recentSessions)
+                    {
+                        VERIFY_IS_TRUE(strip->HistoryHeaderButton().IsExpanded());
+                    }
                     VERIFY_ARE_EQUAL(Visibility::Visible, page->_tabStrip.ContainerFromIndex(0).as<ListViewItem>().Visibility());
                     VERIFY_ARE_EQUAL(Visibility::Visible, page->_tabStrip.ContainerFromIndex(1).as<ListViewItem>().Visibility());
 
@@ -8505,10 +8479,10 @@ namespace TerminalAppLocalTests
                 VERIFY_ARE_EQUAL(enable, strip->_agentFilterTelemetryPending);
                 VERIFY_ARE_EQUAL(winrt::hstring{ L"retained query" }, filters.SearchQuery());
                 VERIFY_IS_FALSE(filters.AgentsOnlyEffective());
-                VERIFY_IS_TRUE(filters.RecentAgentSessionsVisible());
+                VERIFY_ARE_EQUAL(enable, filters.RecentAgentSessionsVisible());
             }
             ActionEventArgs aliasArgs;
-            page->_HandleOpenAgentSessions(nullptr, aliasArgs);
+            page->_HandleToggleSidebarRecentAgentSessions(nullptr, aliasArgs);
             VERIFY_IS_TRUE(aliasArgs.Handled());
             VERIFY_IS_FALSE(filters.ShowAgentsOnly());
             VERIFY_IS_TRUE(filters.ShowRecentAgentSessions());
@@ -9453,375 +9427,6 @@ namespace TerminalAppLocalTests
             const auto minimizeBounds = minimize.TransformToVisual(titlebar).TransformBounds({ 0, 0, static_cast<float>(minimize.ActualWidth()), static_cast<float>(minimize.ActualHeight()) });
             const auto closeBounds = close.TransformToVisual(titlebar).TransformBounds({ 0, 0, static_cast<float>(close.ActualWidth()), static_cast<float>(close.ActualHeight()) });
             VERIFY_IS_TRUE(closeBounds.X < minimizeBounds.X);
-        });
-    }
-
-    void TabTests::FreHidesAndRestoresTabChrome()
-    {
-        const auto state = ApplicationState::SharedInstance();
-        const auto previousHistoryExpanded = state.SidebarRecentSessionsExpanded();
-        const auto restore = wil::scope_exit([&]() { state.SidebarRecentSessionsExpanded(previousHistoryExpanded); });
-        state.SidebarRecentSessionsExpanded(true);
-        const auto page = _commonSetup(nullptr, nullptr, std::nullopt, true);
-
-        TestOnUIThread([&]() {
-            const auto row = winrt::get_self<winrt::TerminalApp::implementation::TabRowControl>(page->_tabRow);
-            const auto verticalTitlebar = row->VerticalTitleBarContent();
-            const auto strip = winrt::get_self<winrt::TerminalApp::implementation::TabStrip>(page->_tabStrip);
-            page->_tabStrip.HistoryActive(true);
-            VERIFY_IS_TRUE(strip->_historyNode.IsExpanded());
-
-            VERIFY_ARE_EQUAL(Visibility::Visible, page->_tabRow.Visibility());
-            VERIFY_ARE_EQUAL(Visibility::Visible, page->_tabStrip.Visibility());
-            VERIFY_ARE_EQUAL(Visibility::Visible, verticalTitlebar.Visibility());
-
-            page->_SetFreChromeVisible(false);
-            page->_UpdateTabView();
-
-            VERIFY_ARE_EQUAL(Visibility::Collapsed, page->_tabRow.Visibility());
-            VERIFY_ARE_EQUAL(Visibility::Collapsed, page->_tabStrip.Visibility());
-            VERIFY_ARE_EQUAL(Visibility::Collapsed, verticalTitlebar.Visibility());
-
-            strip->SetHistoryExpanded(false);
-            page->_SetFreChromeVisible(true);
-
-            VERIFY_ARE_EQUAL(Visibility::Visible, page->_tabStrip.Visibility());
-            VERIFY_ARE_EQUAL(Visibility::Visible, verticalTitlebar.Visibility());
-            VERIFY_IS_FALSE(strip->_historyNode.IsExpanded());
-            VERIFY_IS_FALSE(state.SidebarRecentSessionsExpanded());
-            winrt::TerminalApp::TabStrip restarted;
-            restarted.HistoryActive(true);
-            VERIFY_IS_FALSE(winrt::get_self<winrt::TerminalApp::implementation::TabStrip>(restarted)->_historyNode.IsExpanded());
-        });
-    }
-
-    void TabTests::FreTabModeSelectionDoesNotMutateSettings()
-    {
-        TestOnUIThread([]() {
-            winrt::TerminalApp::FreOverlay fre;
-            for (const auto configured : { std::optional<TabLayout>{}, std::optional{ TabLayout::Horizontal }, std::optional{ TabLayout::Vertical } })
-            {
-                CascadiaSettings settings{ LR"({"profiles":[{"name":"cmd","commandline":"cmd.exe"}]})", {} };
-                const auto globals = settings.GlobalSettings();
-                if (configured)
-                {
-                    globals.TabLayout(*configured);
-                    globals.RenderAgentMarkdown(*configured == TabLayout::Vertical);
-                    globals.ShowTokenUsageAndCost(*configured == TabLayout::Vertical);
-                }
-
-                fre.Initialize(settings);
-                for (const auto name : {
-                         L"TabModeComboBox", L"TabModeDescriptionText",
-                         L"RenderAgentMarkdownToggle", L"RenderAgentMarkdownTitle", L"RenderAgentMarkdownDescription",
-                         L"ShowTokenUsageAndCostToggle", L"TokenUsageDescriptionText" })
-                {
-                    VERIFY_IS_NULL(fre.FindName(name), name);
-                }
-                for (const auto name : { L"AgentComboBox", L"PanePositionComboBox", L"ErrorDetectionComboBox", L"SessionManagementToggle", L"SaveButton" })
-                {
-                    const auto control = fre.FindName(name).as<FrameworkElement>();
-                    VERIFY_IS_NOT_NULL(control);
-                    const auto peer = Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(control);
-                    VERIFY_IS_NOT_NULL(peer);
-                    VERIFY_IS_FALSE(peer.GetName().empty());
-                }
-
-                VERIFY_ARE_EQUAL(configured.has_value(), globals.HasTabLayout());
-                VERIFY_ARE_EQUAL(configured.value_or(TabLayout::Vertical), globals.TabLayout());
-                VERIFY_ARE_EQUAL(configured.has_value(), globals.HasRenderAgentMarkdown());
-                VERIFY_ARE_EQUAL(configured != TabLayout::Horizontal, globals.RenderAgentMarkdown());
-                VERIFY_ARE_EQUAL(configured.has_value(), globals.HasShowTokenUsageAndCost());
-                VERIFY_ARE_EQUAL(configured != TabLayout::Horizontal, globals.ShowTokenUsageAndCost());
-            }
-        });
-    }
-
-    void TabTests::FreSetupProgressIndicatorMatchesChecklistScale()
-    {
-        TestOnUIThread([]() {
-            winrt::TerminalApp::FreOverlay fre;
-            CascadiaSettings settings{ LR"({"profiles":[{"name":"cmd","commandline":"cmd.exe"}]})", {} };
-            fre.Initialize(settings);
-
-            const auto ring = fre.FindName(L"SavingProgressRing").as<winrt::MUX::Controls::ProgressRing>();
-            const auto row = fre.FindName(L"SetupProgressRow").as<Grid>();
-
-            VERIFY_ARE_EQUAL(20.0, ring.Width());
-            VERIFY_ARE_EQUAL(20.0, ring.Height());
-            VERIFY_ARE_EQUAL(48.0, row.MinHeight());
-        });
-    }
-
-    void TabTests::FreIllustrationsFollowThemeWithoutChangingChrome()
-    {
-        ::details::Event loaded;
-        UIElement previousContent{ nullptr };
-        Grid host{ nullptr };
-        winrt::TerminalApp::FreOverlay fre{ nullptr };
-        winrt::event_token loadedToken{};
-        TestOnUIThread([&]() {
-            previousContent = Window::Current().Content();
-            host = Grid{};
-            host.RequestedTheme(ElementTheme::Dark);
-            fre = winrt::TerminalApp::FreOverlay{};
-            loadedToken = fre.Loaded([&](auto&&, auto&&) { loaded.Set(); });
-            host.Children().Append(fre);
-            Window::Current().Content(host);
-            Window::Current().Activate();
-            host.UpdateLayout();
-        });
-        const auto cleanup = wil::scope_exit([&]() {
-            LOG_IF_FAILED(RunOnUIThread([&]() {
-                fre.Loaded(loadedToken);
-                Window::Current().Content(previousContent);
-            }));
-        });
-        VERIFY_ARE_EQUAL(static_cast<DWORD>(WAIT_OBJECT_0), WaitForSingleObject(loaded.m_handle, 10000));
-
-        for (const auto theme : { ElementTheme::Light, ElementTheme::Dark, ElementTheme::Default, ElementTheme::Light })
-        {
-            ::details::Event changed;
-            const auto expectedTheme = theme == ElementTheme::Default ? ElementTheme::Dark : theme;
-            const auto signalReady = [&]() {
-                if (fre.ActualTheme() == expectedTheme &&
-                    fre.FindName(L"SidebarImage").as<Image>().RequestedTheme() == expectedTheme &&
-                    fre.FindName(L"AutofixImage").as<Image>().RequestedTheme() == expectedTheme)
-                {
-                    changed.Set();
-                }
-            };
-            winrt::event_token token{};
-            TestOnUIThread([&]() {
-                token = fre.ActualThemeChanged([&](auto&&, auto&&) { signalReady(); });
-                fre.RequestedTheme(theme);
-                host.UpdateLayout();
-                signalReady();
-            });
-            const auto removeHandler = wil::scope_exit([&]() {
-                LOG_IF_FAILED(RunOnUIThread([&]() { fre.ActualThemeChanged(token); }));
-            });
-            VERIFY_ARE_EQUAL(static_cast<DWORD>(WAIT_OBJECT_0), WaitForSingleObject(changed.m_handle, 10000));
-            TestOnUIThread([&]() {
-                const auto actualTheme = fre.ActualTheme();
-                VERIFY_ARE_EQUAL(expectedTheme, actualTheme);
-                VERIFY_ARE_EQUAL(ElementTheme::Dark, fre.FindName(L"RootGrid").as<Grid>().RequestedTheme());
-                for (const auto name : { L"SidebarImage", L"AutofixImage" })
-                {
-                    const auto image = fre.FindName(name).as<Image>();
-                    VERIFY_ARE_EQUAL(actualTheme, image.RequestedTheme());
-                    const auto source = image.Source().as<Media::Imaging::BitmapImage>().UriSource().AbsoluteUri();
-                    const winrt::hstring expectedSource{ std::wstring_view{ name } == L"SidebarImage" ? L"ms-appx:///FREAssets/Headless-mode.png" : L"ms-appx:///FREAssets/Error-detection.png" };
-                    VERIFY_ARE_EQUAL(expectedSource, source);
-                }
-            });
-        }
-    }
-
-    void TabTests::FreWelcomeDefaultLayoutMatchesDesign()
-    {
-        TestOnUIThread([]() {
-            winrt::TerminalApp::FreOverlay fre;
-            CascadiaSettings settings{ LR"({"profiles":[{"name":"cmd","commandline":"cmd.exe"}]})", {} };
-            fre.Initialize(settings);
-            fre.Measure({ 1130, 695 });
-            fre.Arrange({ 0, 0, 1130, 695 });
-            fre.UpdateLayout();
-
-            const auto contentRoot = fre.FindName(L"FreContentRoot").try_as<Grid>();
-            const auto scroller = fre.FindName(L"WelcomeContentScroller").try_as<ScrollViewer>();
-            const auto cards = fre.FindName(L"WelcomeCardsGrid").try_as<Grid>();
-            const auto title = fre.FindName(L"WelcomeTitle").try_as<TextBlock>();
-            const auto subtitle = fre.FindName(L"WelcomeSubtitle").try_as<TextBlock>();
-            const auto sidebarCard = fre.FindName(L"SidebarCard").try_as<Border>();
-            const auto autofixCard = fre.FindName(L"AutofixCard").try_as<Border>();
-            const auto sidebarImage = fre.FindName(L"SidebarImage").try_as<Image>();
-            const auto autofixImage = fre.FindName(L"AutofixImage").try_as<Image>();
-            const auto sidebarTitle = fre.FindName(L"SidebarCardTitle").try_as<TextBlock>();
-            const auto sidebarDescription = fre.FindName(L"SidebarCardDescription").try_as<TextBlock>();
-            const auto footer = fre.FindName(L"WelcomeFooter").try_as<Grid>();
-            const auto next = fre.FindName(L"NextButton").try_as<Button>();
-
-            VERIFY_IS_NOT_NULL(contentRoot);
-            VERIFY_IS_NOT_NULL(scroller);
-            VERIFY_IS_NOT_NULL(cards);
-            VERIFY_IS_NOT_NULL(title);
-            VERIFY_IS_NOT_NULL(subtitle);
-            VERIFY_IS_NOT_NULL(sidebarCard);
-            VERIFY_IS_NOT_NULL(autofixCard);
-            VERIFY_IS_NOT_NULL(sidebarImage);
-            VERIFY_IS_NOT_NULL(autofixImage);
-            VERIFY_IS_NOT_NULL(sidebarTitle);
-            VERIFY_IS_NOT_NULL(sidebarDescription);
-            VERIFY_IS_NOT_NULL(footer);
-            VERIFY_IS_NOT_NULL(next);
-
-            VERIFY_IS_TRUE(std::abs(contentRoot.ActualWidth() - 1130.0) <= 0.5);
-            VERIFY_IS_TRUE(std::abs(contentRoot.ActualHeight() - 695.0) <= 0.5);
-            const auto titleOrigin = title.TransformToVisual(fre).TransformPoint({});
-            const auto subtitleOrigin = subtitle.TransformToVisual(fre).TransformPoint({});
-            const auto cardsOrigin = cards.TransformToVisual(fre).TransformPoint({});
-            VERIFY_IS_TRUE(std::abs(titleOrigin.Y - 47.0f) <= 0.5f);
-            VERIFY_IS_TRUE(std::abs(title.ActualHeight() - 36.0) <= 0.5);
-            VERIFY_IS_TRUE(std::abs(subtitleOrigin.Y - 107.0f) <= 0.5f);
-            VERIFY_IS_TRUE(std::abs(subtitle.ActualHeight() - 44.0) <= 0.5);
-            VERIFY_IS_TRUE(std::abs(cardsOrigin.Y - 184.0f) <= 0.5f);
-            VERIFY_ARE_EQUAL(28.0, title.FontSize());
-            VERIFY_ARE_EQUAL(36.0, title.LineHeight());
-            VERIFY_ARE_EQUAL(16.0, subtitle.FontSize());
-            VERIFY_ARE_EQUAL(22.0, subtitle.LineHeight());
-            VERIFY_ARE_EQUAL(TextWrapping::Wrap, title.TextWrapping());
-
-            VERIFY_IS_TRUE(std::abs(cards.ActualWidth() - 1032.0) <= 0.5);
-            VERIFY_ARE_EQUAL(3u, cards.ColumnDefinitions().Size());
-            VERIFY_IS_TRUE(std::abs(cards.ColumnDefinitions().GetAt(0).ActualWidth() - 510.0) <= 0.5);
-            VERIFY_IS_TRUE(std::abs(cards.ColumnDefinitions().GetAt(1).ActualWidth() - 12.0) <= 0.5);
-            VERIFY_IS_TRUE(std::abs(cards.ColumnDefinitions().GetAt(2).ActualWidth() - 510.0) <= 0.5);
-            const auto autofixOrigin = autofixCard.TransformToVisual(cards).TransformPoint({});
-            const auto sidebarOrigin = sidebarCard.TransformToVisual(cards).TransformPoint({});
-            VERIFY_IS_TRUE(std::abs(sidebarOrigin.X) <= 0.5f);
-            VERIFY_IS_TRUE(std::abs(autofixOrigin.X - 522.0f) <= 0.5f);
-
-            const auto cardPadding = sidebarCard.Padding();
-            VERIFY_ARE_EQUAL(20.0, cardPadding.Left);
-            VERIFY_ARE_EQUAL(24.0, cardPadding.Top);
-            VERIFY_ARE_EQUAL(20.0, cardPadding.Right);
-            VERIFY_ARE_EQUAL(24.0, cardPadding.Bottom);
-            const auto imageOrigin = sidebarImage.TransformToVisual(sidebarCard).TransformPoint({});
-            const auto cardTitleOrigin = sidebarTitle.TransformToVisual(sidebarCard).TransformPoint({});
-            const auto cardDescriptionOrigin = sidebarDescription.TransformToVisual(sidebarCard).TransformPoint({});
-            VERIFY_IS_TRUE(std::abs(imageOrigin.X - 22.5f) <= 0.5f);
-            VERIFY_IS_TRUE(std::abs(imageOrigin.Y - 24.0f) <= 0.5f);
-            VERIFY_IS_TRUE(std::abs(sidebarImage.ActualWidth() - 465.0) <= 0.5);
-            VERIFY_IS_TRUE(std::abs(sidebarImage.ActualHeight() - 261.5625) <= 0.5);
-            VERIFY_ARE_EQUAL(Media::Stretch::Uniform, sidebarImage.Stretch());
-            VERIFY_ARE_EQUAL(Media::Stretch::Uniform, autofixImage.Stretch());
-            VERIFY_IS_TRUE(std::abs(cardTitleOrigin.X - 20.0f) <= 0.5f);
-            VERIFY_IS_TRUE(std::abs(cardTitleOrigin.Y - 295.5625f) <= 0.5f);
-            VERIFY_IS_TRUE(std::abs(cardDescriptionOrigin.Y - 333.5625f) <= 0.5f);
-            VERIFY_ARE_EQUAL(20.0, sidebarTitle.FontSize());
-            VERIFY_ARE_EQUAL(28.0, sidebarTitle.LineHeight());
-            VERIFY_ARE_EQUAL(14.0, sidebarDescription.FontSize());
-            VERIFY_ARE_EQUAL(20.0, sidebarDescription.LineHeight());
-
-            VERIFY_IS_TRUE(std::abs(footer.ActualHeight() - 80.0) <= 0.5);
-            VERIFY_IS_TRUE(std::abs(next.ActualWidth() - 120.0) <= 0.5);
-            VERIFY_IS_TRUE(std::abs(next.ActualHeight() - 32.0) <= 0.5);
-            VERIFY_ARE_EQUAL(ScrollBarVisibility::Auto, scroller.VerticalScrollBarVisibility());
-            VERIFY_IS_TRUE(scroller.ScrollableHeight() <= 0.5);
-
-            const auto footerOrigin = footer.TransformToVisual(fre).TransformPoint({});
-            VERIFY_IS_TRUE(std::abs(footerOrigin.Y - 615.0f) <= 0.5f);
-        });
-    }
-
-    void TabTests::FreWelcomeMinimumLayoutScrollsWithStickyFooter()
-    {
-        TestOnUIThread([]() {
-            winrt::TerminalApp::FreOverlay fre;
-            CascadiaSettings settings{ LR"({"profiles":[{"name":"cmd","commandline":"cmd.exe"}]})", {} };
-            fre.Initialize(settings);
-            fre.Measure({ 711, 631 });
-            fre.Arrange({ 0, 0, 711, 631 });
-            fre.UpdateLayout();
-
-            const auto contentRoot = fre.FindName(L"FreContentRoot").try_as<Grid>();
-            const auto scroller = fre.FindName(L"WelcomeContentScroller").try_as<ScrollViewer>();
-            const auto cards = fre.FindName(L"WelcomeCardsGrid").try_as<Grid>();
-            const auto sidebarCard = fre.FindName(L"SidebarCard").try_as<Border>();
-            const auto autofixCard = fre.FindName(L"AutofixCard").try_as<Border>();
-            const auto footer = fre.FindName(L"WelcomeFooter").try_as<Grid>();
-            const auto next = fre.FindName(L"NextButton").try_as<Button>();
-
-            VERIFY_IS_NOT_NULL(contentRoot);
-            VERIFY_IS_NOT_NULL(scroller);
-            VERIFY_IS_NOT_NULL(cards);
-            VERIFY_IS_NOT_NULL(sidebarCard);
-            VERIFY_IS_NOT_NULL(autofixCard);
-            VERIFY_IS_NOT_NULL(footer);
-            VERIFY_IS_NOT_NULL(next);
-
-            VERIFY_IS_TRUE(std::abs(contentRoot.ActualWidth() - 711.0) <= 0.5);
-            VERIFY_IS_TRUE(std::abs(cards.ActualWidth() - 619.0) <= 0.5);
-            VERIFY_IS_TRUE(std::abs(cards.ColumnDefinitions().GetAt(0).ActualWidth() - 303.5) <= 0.5);
-            VERIFY_IS_TRUE(std::abs(cards.ColumnDefinitions().GetAt(1).ActualWidth() - 12.0) <= 0.5);
-            VERIFY_IS_TRUE(std::abs(cards.ColumnDefinitions().GetAt(2).ActualWidth() - 303.5) <= 0.5);
-            VERIFY_IS_TRUE(std::abs(autofixCard.ActualWidth() - 303.5) <= 0.5);
-            VERIFY_IS_TRUE(std::abs(sidebarCard.ActualWidth() - 303.5) <= 0.5);
-            const auto autofixOrigin = autofixCard.TransformToVisual(cards).TransformPoint({});
-            const auto sidebarOrigin = sidebarCard.TransformToVisual(cards).TransformPoint({});
-            VERIFY_IS_TRUE(std::abs(sidebarOrigin.X) <= 0.5f);
-            VERIFY_IS_TRUE(std::abs(autofixOrigin.X - 315.5f) <= 0.5f);
-
-            VERIFY_ARE_EQUAL(ScrollBarVisibility::Auto, scroller.VerticalScrollBarVisibility());
-            VERIFY_ARE_EQUAL(ScrollBarVisibility::Disabled, scroller.HorizontalScrollBarVisibility());
-            VERIFY_IS_TRUE(scroller.ScrollableHeight() > 0);
-            VERIFY_IS_TRUE(scroller.ScrollableWidth() <= 0.5);
-
-            VERIFY_IS_TRUE(std::abs(footer.ActualHeight() - 80.0) <= 0.5);
-            const auto footerOrigin = footer.TransformToVisual(fre).TransformPoint({});
-            VERIFY_IS_TRUE(std::abs(footerOrigin.Y - 551.0f) <= 0.5f);
-
-            const auto nextOrigin = next.TransformToVisual(fre).TransformPoint({});
-            VERIFY_IS_TRUE(nextOrigin.X >= 0);
-            VERIFY_IS_TRUE(nextOrigin.Y >= footerOrigin.Y);
-            VERIFY_IS_TRUE(nextOrigin.X + next.ActualWidth() <= 711.0);
-            VERIFY_IS_TRUE(nextOrigin.Y + next.ActualHeight() <= 631.0);
-        });
-    }
-
-    void TabTests::FreWelcomeLayoutSupportsEnlargedText()
-    {
-        TestOnUIThread([]() {
-            winrt::TerminalApp::FreOverlay fre;
-            CascadiaSettings settings{ LR"({"profiles":[{"name":"cmd","commandline":"cmd.exe"}]})", {} };
-            fre.Initialize(settings);
-
-            const auto title = fre.FindName(L"WelcomeTitle").as<TextBlock>();
-            const auto scroller = fre.FindName(L"WelcomeContentScroller").as<ScrollViewer>();
-            title.FontSize(56);
-            title.LineHeight(72);
-
-            fre.Measure({ 1130, 631 });
-            fre.Arrange({ 0, 0, 1130, 631 });
-            fre.UpdateLayout();
-
-            VERIFY_ARE_EQUAL(TextWrapping::Wrap, title.TextWrapping());
-            VERIFY_IS_TRUE(title.ActualHeight() > 72.0);
-            VERIFY_ARE_EQUAL(ScrollBarVisibility::Auto, scroller.VerticalScrollBarVisibility());
-            VERIFY_IS_TRUE(scroller.ScrollableHeight() > 0);
-        });
-    }
-
-    void TabTests::FreWelcomeCardRadiusUsesInitialWindowScale()
-    {
-        TestOnUIThread([]() {
-            winrt::TerminalApp::FreOverlay fre;
-            CascadiaSettings settings{ LR"({"profiles":[{"name":"cmd","commandline":"cmd.exe"}]})", {} };
-            fre.Initialize(settings);
-
-            fre.Measure({ 990, 590 });
-            fre.Arrange({ 0, 0, 990, 590 });
-            fre.UpdateLayout();
-
-            const auto sidebarCard = fre.FindName(L"SidebarCard").as<Border>();
-            const auto autofixCard = fre.FindName(L"AutofixCard").as<Border>();
-            const auto sidebarImageFrame = fre.FindName(L"SidebarImageFrame").as<Border>();
-            const auto autofixImageFrame = fre.FindName(L"AutofixImageFrame").as<Border>();
-            const auto initialRadius = sidebarCard.CornerRadius().TopLeft;
-            VERIFY_IS_TRUE(std::abs(initialRadius - 6.0) < 0.01);
-            VERIFY_ARE_EQUAL(initialRadius, autofixCard.CornerRadius().TopLeft);
-            VERIFY_ARE_EQUAL(initialRadius, sidebarImageFrame.CornerRadius().TopLeft);
-            VERIFY_ARE_EQUAL(initialRadius, autofixImageFrame.CornerRadius().TopLeft);
-
-            fre.Measure({ 1130, 695 });
-            fre.Arrange({ 0, 0, 1130, 695 });
-            fre.UpdateLayout();
-
-            VERIFY_ARE_EQUAL(initialRadius, sidebarCard.CornerRadius().TopLeft);
-            VERIFY_ARE_EQUAL(initialRadius, autofixCard.CornerRadius().TopLeft);
-            VERIFY_ARE_EQUAL(initialRadius, sidebarImageFrame.CornerRadius().TopLeft);
-            VERIFY_ARE_EQUAL(initialRadius, autofixImageFrame.CornerRadius().TopLeft);
         });
     }
 
@@ -11250,6 +10855,35 @@ namespace TerminalAppLocalTests
         });
     }
 
+    void TabTests::NewTabFlyoutPopulatesOncePerSettingsSnapshot()
+    {
+        auto page = _commonSetup();
+        const auto cleanup = wil::scope_exit([&]() { RunOnUIThread([&]() { page->ShutdownPanes(); page = nullptr; }); });
+        TestOnUIThread([&]() {
+            const auto menu = page->_horizontalNewTabButton.Flyout().as<MenuFlyout>();
+            VERIFY_IS_TRUE(menu == page->_verticalNewTabButton.Flyout().as<MenuFlyout>());
+            VERIFY_ARE_EQUAL(0u, menu.Items().Size());
+
+            page->_PopulateNewTabFlyout(menu);
+            const auto size = menu.Items().Size();
+            VERIFY_IS_TRUE(size >= 4u);
+            const auto settings = menu.Items().GetAt(size - 3).as<MenuFlyoutItem>();
+            VERIFY_ARE_EQUAL(RS_(L"SettingsMenuItem"), settings.Text());
+            page->_PopulateNewTabFlyout(menu);
+            VERIFY_ARE_EQUAL(size, menu.Items().Size());
+            VERIFY_IS_TRUE(settings == menu.Items().GetAt(size - 3).as<MenuFlyoutItem>());
+
+            // A reload must not reuse an already populated menu with stale profiles.
+            page->_CreateNewTabFlyout();
+            const auto replacement = page->_verticalNewTabButton.Flyout().as<MenuFlyout>();
+            VERIFY_IS_TRUE(replacement != menu);
+            VERIFY_IS_TRUE(replacement == page->_horizontalNewTabButton.Flyout().as<MenuFlyout>());
+            VERIFY_ARE_EQUAL(0u, replacement.Items().Size());
+            page->_PopulateNewTabFlyout(replacement);
+            VERIFY_ARE_EQUAL(size, replacement.Items().Size());
+        });
+    }
+
     void TabTests::NewTabFlyoutAgentIconsAdaptToTheme()
     {
         auto page = _commonSetup();
@@ -12470,386 +12104,6 @@ namespace TerminalAppLocalTests
         });
     }
 
-    void TabTests::SidebarIntroductionAnchorMatchesDesign()
-    {
-        TestOnUIThread([&]() {
-            winrt::TerminalApp::TabStrip strip;
-            const auto target = strip.FindName(L"SidebarIntroductionTarget").try_as<FrameworkElement>();
-            VERIFY_IS_NOT_NULL(target);
-
-            for (const auto width : { 272.0f, 340.0f })
-            {
-                strip.Measure({ width, 690.0f });
-                strip.Arrange({ 0, 0, width, 690.0f });
-                strip.UpdateLayout();
-                const auto bounds = target.TransformToVisual(strip).TransformBounds(
-                    { 0, 0, static_cast<float>(target.ActualWidth()), static_cast<float>(target.ActualHeight()) });
-                VERIFY_IS_TRUE(std::abs(bounds.X + bounds.Width - width) <= 0.5);
-            }
-        });
-    }
-
-    void TabTests::SidebarIntroductionContentMatchesDesign()
-    {
-        const auto english = GetLibraryResourceLoader().WithQualifier(L"language", L"en-US");
-        VERIFY_ARE_EQUAL(winrt::hstring{ L"Smarter way to manage tabs" }, english.GetLocalizedString(L"SidebarIntroductionTitle"));
-        VERIFY_ARE_EQUAL(winrt::hstring{ L"Meet the new sidebar for richer tabs and agents. Switch between tab and agent views, or right-click a tab to return to horizontal tabs." },
-                         english.GetLocalizedString(L"SidebarIntroductionDescription"));
-        VERIFY_IS_TRUE(english.HasResourceWithName(L"SidebarIntroductionNewBadge"));
-        VERIFY_ARE_EQUAL(winrt::hstring{ L"New" }, english.GetLocalizedString(L"SidebarIntroductionNewBadge"));
-    }
-
-    void TabTests::SidebarIntroductionPopupMatchesDesign()
-    {
-        for (const auto theme : { ElementTheme::Light, ElementTheme::Dark })
-        {
-            _verifyTabIntroductionPopup(true, L"en-US", theme);
-        }
-    }
-
-    void TabTests::HorizontalTabsIntroductionPopupMatchesDesign()
-    {
-        for (const auto theme : { ElementTheme::Light, ElementTheme::Dark })
-        {
-            _verifyTabIntroductionPopup(false, L"en-US", theme);
-        }
-    }
-
-    void TabTests::AgentProfilesIntroductionHostOverlayGate()
-    {
-        _createContentManager();
-        TestOnUIThread([&]() {
-            const auto properties = winrt::make<winrt::TerminalApp::implementation::WindowProperties>();
-            const winrt::TerminalApp::TerminalPage projected{ properties, *_contentManager };
-            const auto page = winrt::get_self<winrt::TerminalApp::implementation::TerminalPage>(projected);
-            page->_visible = true;
-            page->_activated = true;
-            const auto palette = page->FindName(L"CommandPaletteElement").as<FrameworkElement>();
-            const auto suggestions = page->FindName(L"SuggestionsElement").as<FrameworkElement>();
-            palette.Visibility(Visibility::Collapsed);
-            suggestions.Visibility(Visibility::Collapsed);
-            VERIFY_IS_TRUE(page->_CanShowAgentProfilesIntroduction());
-            for (const auto& overlay : { palette, suggestions })
-            {
-                overlay.Visibility(Visibility::Visible);
-                VERIFY_IS_FALSE(page->_CanShowAgentProfilesIntroduction());
-                overlay.Visibility(Visibility::Collapsed);
-                VERIFY_IS_TRUE(page->_CanShowAgentProfilesIntroduction());
-            }
-            page->_activated = false;
-            VERIFY_IS_FALSE(page->_CanShowAgentProfilesIntroduction());
-        });
-    }
-
-    void TabTests::SidebarIntroductionSurvivesHostPopupDismissal()
-    {
-        const CascadiaSettings settings{ LR"({
-            "defaultProfile": "{6239a42c-1111-49a3-80bd-e8fdd045185c}",
-            "showTabsInTitlebar": false,
-            "tabLayout": "vertical",
-            "profiles": [{
-                "name": "profile0",
-                "guid": "{6239a42c-1111-49a3-80bd-e8fdd045185c}",
-                "closeOnExit": "never"
-            }]
-        })",
-                                         {} };
-        const auto connection = winrt::make_self<TestConnection>(
-            winrt::guid{ L"{6239a42c-aaaa-49a3-80bd-e8fdd045185c}" },
-            winrt::Microsoft::Terminal::TerminalConnection::ConnectionState::Connected);
-        winrt::com_ptr<winrt::TerminalApp::implementation::TerminalPage> page;
-        Grid host{ nullptr };
-        TestOnUIThread([&]() {
-            host = Grid{};
-            host.Width(1300);
-            host.Height(690);
-        });
-        _initializeTerminalPage(page, settings, *connection, host);
-
-        winrt::MUX::Controls::TeachingTip tip{ nullptr };
-        TextBlock title{ nullptr };
-        TestOnUIThread([&]() {
-            if (page->_sidebarIntroductionTimer)
-            {
-                page->_sidebarIntroductionTimer.Stop();
-            }
-            page->_ReleaseSidebarIntroduction(false);
-            page->WindowActivated(true);
-            host.UpdateLayout();
-            tip = page->_PrepareSidebarIntroduction();
-            VERIFY_IS_NOT_NULL(tip);
-            title = tip.Content().as<FrameworkElement>().FindName(L"SidebarIntroductionTitleText").as<TextBlock>();
-            page->_sidebarIntroductionClaim = 42;
-            tip.IsOpen(true);
-        });
-        _waitForContentTransferReviewUI([&]() {
-            host.UpdateLayout();
-            page->_OnSidebarIntroductionPresented();
-            return title.ActualWidth() > 0 && Media::VisualTreeHelper::GetOpenPopupsForXamlRoot(page->XamlRoot()).Size() > 0;
-        });
-        TestOnUIThread([&]() {
-            VERIFY_IS_TRUE(tip.IsOpen());
-            VERIFY_IS_TRUE(page->_sidebarIntroductionPresented);
-            VERIFY_ARE_EQUAL(uint64_t{ 42 }, page->_sidebarIntroductionClaim);
-            VERIFY_IS_NOT_NULL(page->_sidebarIntroductionPopup);
-            page->_sidebarIntroductionPopup.IsOpen(false);
-            page->_TryShowSidebarIntroduction();
-            VERIFY_IS_FALSE(tip.IsOpen());
-        });
-        _waitForContentTransferReviewUI([&]() { return page->_sidebarIntroductionClaim == 0; });
-        TestOnUIThread([&]() {
-            VERIFY_IS_FALSE(page->_sidebarIntroductionPresented);
-            VERIFY_IS_FALSE(tip.IsOpen());
-            page->_sidebarIntroductionClaim = 43;
-            tip.IsOpen(true);
-        });
-        _waitForContentTransferReviewUI([&]() {
-            return tip.IsOpen() && Media::VisualTreeHelper::GetOpenPopupsForXamlRoot(page->XamlRoot()).Size() > 0;
-        });
-        TestOnUIThread([&]() {
-            page->WindowMoved();
-            VERIFY_IS_FALSE(tip.IsOpen());
-            VERIFY_ARE_EQUAL(uint64_t{ 0 }, page->_sidebarIntroductionClaim);
-        });
-    }
-
-    void TabTests::HorizontalTabsIntroductionPopupMatchesDesignRtl()
-    {
-        for (const auto theme : { ElementTheme::Light, ElementTheme::Dark })
-        {
-            _verifyTabIntroductionPopup(false, L"ar-SA", theme);
-        }
-    }
-
-    void TabTests::_verifyTabIntroductionPopup(const bool vertical, const wchar_t* language, const ElementTheme theme)
-    {
-        const auto rtl = std::wstring_view{ language } == L"ar-SA";
-        const auto expectedFlowDirection = rtl ? FlowDirection::RightToLeft : FlowDirection::LeftToRight;
-        const CascadiaSettings settings{ LR"({
-            "defaultProfile": "{6239a42c-1111-49a3-80bd-e8fdd045185c}",
-            "showTabsInTitlebar": false,
-            "tabLayout": "vertical",
-            "tabLayoutVerticalWidth": 272,
-            "profiles": [{
-                "name": "profile0",
-                "guid": "{6239a42c-1111-49a3-80bd-e8fdd045185c}",
-                "closeOnExit": "never"
-            }]
-        })",
-                                         {} };
-        settings.GlobalSettings().TabLayout(vertical ? TabLayout::Vertical : TabLayout::Horizontal);
-        settings.GlobalSettings().Language(language);
-        const auto connection = winrt::make_self<TestConnection>(
-            winrt::guid{ L"{6239a42c-aaaa-49a3-80bd-e8fdd045185c}" },
-            winrt::Microsoft::Terminal::TerminalConnection::ConnectionState::Connected);
-        winrt::com_ptr<winrt::TerminalApp::implementation::TerminalPage> page;
-        Grid host{ nullptr };
-        TestOnUIThread([&]() {
-            host = Grid{};
-            host.RequestedTheme(theme);
-            host.Width(1300);
-            host.Height(690);
-        });
-        _initializeTerminalPage(page, settings, *connection, host);
-        _waitForContentTransferReviewUI([&]() {
-            host.UpdateLayout();
-            return host.ActualTheme() == theme && page->ActualTheme() == theme;
-        });
-
-        winrt::MUX::Controls::TeachingTip tip{ nullptr };
-        TextBlock title{ nullptr };
-        TextBlock description{ nullptr };
-        TextBlock badge{ nullptr };
-        Border badgeContainer{ nullptr };
-        TestOnUIThread([&]() {
-            VERIFY_ARE_EQUAL(rtl, page->_isRightToLeft);
-            VERIFY_ARE_EQUAL(FlowDirection::LeftToRight, page->FlowDirection());
-            VERIFY_ARE_EQUAL(expectedFlowDirection, page->_tabRow.FlowDirection());
-            VERIFY_ARE_EQUAL(expectedFlowDirection, page->_tabView.FlowDirection());
-            VERIFY_ARE_EQUAL(expectedFlowDirection, page->_tabStrip.FlowDirection());
-            if (page->_sidebarIntroductionTimer)
-            {
-                page->_sidebarIntroductionTimer.Stop();
-            }
-            if (!vertical)
-            {
-                const auto second = winrt::make_self<TestConnection>(
-                    winrt::guid{ L"{6239a42c-aaaa-49a3-80bd-e8fdd045185d}" },
-                    winrt::Microsoft::Terminal::TerminalConnection::ConnectionState::Connected);
-                VERIFY_IS_NOT_NULL(page->_CreateNewTabFromPane(page->_MakePane(nullptr, nullptr, *second)));
-                page->_GetFocusedTabImpl()->SuppressAgentPrewarm();
-                VERIFY_ARE_EQUAL(1, page->_tabView.SelectedIndex());
-            }
-            host.UpdateLayout();
-            const auto tabBar = vertical ? page->_tabStrip.as<FrameworkElement>() : page->_tabRow.as<FrameworkElement>();
-            tabBar.Visibility(Visibility::Collapsed);
-            VERIFY_IS_NULL(page->_PrepareSidebarIntroduction());
-            tabBar.Visibility(Visibility::Visible);
-            host.UpdateLayout();
-            tip = page->_PrepareSidebarIntroduction();
-            VERIFY_IS_NOT_NULL(tip);
-            VERIFY_ARE_EQUAL(theme, tip.ActualTheme());
-            VERIFY_ARE_EQUAL(FlowDirection::LeftToRight, tip.FlowDirection());
-            VERIFY_IS_FALSE(tip.IsLightDismissEnabled());
-            VERIFY_IS_TRUE(tip.Title().empty());
-            VERIFY_IS_TRUE(tip.Subtitle().empty());
-            const auto background = tip.Background();
-            VERIFY_IS_NOT_NULL(background);
-            if (!winrt::Windows::UI::ViewManagement::AccessibilitySettings{}.HighContrast())
-            {
-                const auto acrylic = background.try_as<Media::AcrylicBrush>();
-                VERIFY_IS_NOT_NULL(acrylic);
-                VERIFY_ARE_EQUAL(Media::AcrylicBackgroundSource::Backdrop, acrylic.BackgroundSource());
-                const auto luminosity = acrylic.TintLuminosityOpacity();
-                VERIFY_IS_NOT_NULL(luminosity);
-                if (theme == ElementTheme::Light)
-                {
-                    const auto tint = winrt::Windows::UI::ColorHelper::FromArgb(255, 252, 252, 252);
-                    const auto fallback = winrt::Windows::UI::ColorHelper::FromArgb(255, 249, 249, 249);
-                    VERIFY_ARE_EQUAL(tint, acrylic.TintColor());
-                    VERIFY_ARE_EQUAL(0.0, acrylic.TintOpacity());
-                    VERIFY_ARE_EQUAL(0.85, luminosity.Value());
-                    VERIFY_ARE_EQUAL(fallback, acrylic.FallbackColor());
-                }
-                else
-                {
-                    const auto color = winrt::Windows::UI::ColorHelper::FromArgb(255, 44, 44, 44);
-                    VERIFY_ARE_EQUAL(color, acrylic.TintColor());
-                    VERIFY_ARE_EQUAL(0.15, acrylic.TintOpacity());
-                    VERIFY_ARE_EQUAL(0.96, luminosity.Value());
-                    VERIFY_ARE_EQUAL(color, acrylic.FallbackColor());
-                }
-            }
-            const auto content = tip.Content().try_as<FrameworkElement>();
-            VERIFY_IS_NOT_NULL(content);
-            title = content.FindName(L"SidebarIntroductionTitleText").try_as<TextBlock>();
-            description = content.FindName(L"SidebarIntroductionDescriptionText").try_as<TextBlock>();
-            badge = content.FindName(L"SidebarIntroductionNewBadge").try_as<TextBlock>();
-            badgeContainer = content.FindName(L"SidebarIntroductionNewBadgeContainer").try_as<Border>();
-            VERIFY_IS_NOT_NULL(title);
-            VERIFY_IS_NOT_NULL(description);
-            VERIFY_IS_NOT_NULL(badge);
-            VERIFY_IS_NOT_NULL(badgeContainer);
-            VERIFY_ARE_EQUAL(vertical ? RS_(L"SidebarIntroductionTitle") : RS_(L"HorizontalTabsIntroductionTitle"), title.Text());
-            if (vertical)
-            {
-                VERIFY_ARE_EQUAL(RS_(L"SidebarIntroductionDescription"), description.Text());
-            }
-            else
-            {
-                const auto switchLabel = page->_GetFocusedTabImpl()->_switchTabLayoutMenuItem.Text();
-                VERIFY_IS_FALSE(switchLabel.empty());
-                VERIFY_ARE_EQUAL(winrt::hstring{ RS_fmt(L"HorizontalTabsIntroductionDescription", switchLabel) }, description.Text());
-                VERIFY_IS_TRUE(std::wstring_view{ description.Text() }.find(std::wstring_view{ switchLabel }) != std::wstring_view::npos);
-            }
-            VERIFY_ARE_EQUAL(RS_(L"SidebarIntroductionNewBadge"), badge.Text());
-            const auto target = vertical ? page->_tabStrip.FindName(L"SidebarIntroductionTarget").as<FrameworkElement>() :
-                                           page->_tabRow.FindName(L"HorizontalTabsIntroductionTarget").as<FrameworkElement>();
-            VERIFY_IS_TRUE(tip.Target() == target);
-            if (!vertical)
-            {
-                VERIFY_IS_NOT_NULL(target.Parent().try_as<Canvas>());
-                VERIFY_ARE_EQUAL(FlowDirection::LeftToRight, target.Parent().as<FrameworkElement>().FlowDirection());
-                VERIFY_ARE_EQUAL(FlowDirection::LeftToRight, target.FlowDirection());
-            }
-            tip.IsOpen(true);
-        });
-
-        _waitForContentTransferReviewUI([&]() {
-            host.UpdateLayout();
-            return title.ActualWidth() > 0 && description.ActualWidth() > 0 && badge.ActualWidth() > 0 &&
-                   Media::VisualTreeHelper::GetOpenPopupsForXamlRoot(page->XamlRoot()).Size() > 0;
-        });
-        TestOnUIThread([&]() {
-            FrameworkElement popupContent{ nullptr };
-            for (const auto& popup : Media::VisualTreeHelper::GetOpenPopupsForXamlRoot(page->XamlRoot()))
-            {
-                if (const auto content = popup.Child().try_as<FrameworkElement>();
-                    content && content.ActualWidth() > 0 && content.ActualHeight() > 0)
-                {
-                    popupContent = content;
-                    break;
-                }
-            }
-            VERIFY_IS_NOT_NULL(popupContent);
-            const auto popupBounds = popupContent.TransformToVisual(page->Root()).TransformBounds({ 0, 0, static_cast<float>(popupContent.ActualWidth()), static_cast<float>(popupContent.ActualHeight()) });
-            const auto titleBounds = title.TransformToVisual(page->Root()).TransformBounds({ 0, 0, static_cast<float>(title.ActualWidth()), static_cast<float>(title.ActualHeight()) });
-            const auto badgeBounds = badge.TransformToVisual(page->Root()).TransformBounds({ 0, 0, static_cast<float>(badge.ActualWidth()), static_cast<float>(badge.ActualHeight()) });
-            if (vertical)
-            {
-                VERIFY_IS_TRUE(std::abs(popupBounds.Y - 71.0) <= 2.0);
-            }
-            else
-            {
-                const auto target = tip.Target();
-                const auto targetBounds = target.TransformToVisual(page->Root()).TransformBounds({ 0, 0, static_cast<float>(target.ActualWidth()), static_cast<float>(target.ActualHeight()) });
-                VERIFY_IS_TRUE(popupBounds.Y >= targetBounds.Y + targetBounds.Height);
-            }
-            VERIFY_IS_TRUE(std::abs(popupBounds.Width - (vertical ? 328.41 : 338.41)) <= 6.0);
-            VERIFY_IS_TRUE(std::abs(titleBounds.Y - popupBounds.Y - 16.0) <= 4.0);
-            VERIFY_IS_TRUE(std::abs(badgeBounds.Y - titleBounds.Y) <= 4.0);
-            VERIFY_IS_TRUE(badgeBounds.X > titleBounds.X + titleBounds.Width);
-            const auto badgeColor = badgeContainer.Background().as<Media::SolidColorBrush>().Color();
-            VERIFY_IS_TRUE(badgeColor.B > badgeColor.R && badgeColor.G > badgeColor.R);
-
-            Button closeButton{ nullptr };
-            FrameworkElement tipBox{ nullptr };
-            std::vector<DependencyObject> pending{ popupContent };
-            for (size_t visited = 0; !pending.empty() && visited < 512; ++visited)
-            {
-                const auto element = pending.back();
-                pending.pop_back();
-                if (const auto frame = element.try_as<FrameworkElement>();
-                    frame && frame.Name() == L"ContentRootGrid")
-                {
-                    tipBox = frame;
-                }
-                if (const auto button = element.try_as<Button>();
-                    button && button.Visibility() == Visibility::Visible && button.ActualWidth() > 0 &&
-                    button.ActualHeight() > 0 && button.IsEnabled())
-                {
-                    VERIFY_IS_NULL(closeButton);
-                    closeButton = button;
-                }
-                for (int32_t child = 0; child < Media::VisualTreeHelper::GetChildrenCount(element); ++child)
-                {
-                    pending.emplace_back(Media::VisualTreeHelper::GetChild(element, child));
-                }
-            }
-            VERIFY_IS_NOT_NULL(closeButton);
-            VERIFY_IS_NOT_NULL(tipBox);
-            VERIFY_IS_TRUE(tipBox.as<Grid>().Background() == tip.Background());
-            if (!vertical)
-            {
-                const auto firstTab = page->_tabView.TabItems().GetAt(0).as<FrameworkElement>();
-                VERIFY_ARE_EQUAL(expectedFlowDirection, firstTab.FlowDirection());
-                const auto firstTabBounds = firstTab.TransformToVisual(page->Root()).TransformBounds({ 0, 0, static_cast<float>(firstTab.ActualWidth()), static_cast<float>(firstTab.ActualHeight()) });
-                const auto boxBounds = tipBox.TransformToVisual(page->Root()).TransformBounds({ 0, 0, static_cast<float>(tipBox.ActualWidth()), static_cast<float>(tipBox.ActualHeight()) });
-                const auto firstTabEdge = rtl ? firstTabBounds.X + firstTabBounds.Width : firstTabBounds.X;
-                VERIFY_IS_TRUE(std::abs((rtl ? boxBounds.X + boxBounds.Width : boxBounds.X) - firstTabEdge) <= 1.0);
-                page->_SelectTab(0);
-                VERIFY_ARE_EQUAL(0, page->_tabView.SelectedIndex());
-                host.UpdateLayout();
-                const auto selectedBoxBounds = tipBox.TransformToVisual(page->Root()).TransformBounds({ 0, 0, static_cast<float>(tipBox.ActualWidth()), static_cast<float>(tipBox.ActualHeight()) });
-                const auto selectedFirstTabBounds = firstTab.TransformToVisual(page->Root()).TransformBounds({ 0, 0, static_cast<float>(firstTab.ActualWidth()), static_cast<float>(firstTab.ActualHeight()) });
-                const auto selectedFirstTabEdge = rtl ? selectedFirstTabBounds.X + selectedFirstTabBounds.Width : selectedFirstTabBounds.X;
-                VERIFY_IS_TRUE(std::abs((rtl ? selectedBoxBounds.X + selectedBoxBounds.Width : selectedBoxBounds.X) - selectedFirstTabEdge) <= 1.0);
-            }
-            const auto closeBounds = closeButton.TransformToVisual(page->Root()).TransformBounds({ 0, 0, static_cast<float>(closeButton.ActualWidth()), static_cast<float>(closeButton.ActualHeight()) });
-            VERIFY_IS_TRUE(closeBounds.X > badgeBounds.X + badgeBounds.Width);
-            VERIFY_IS_TRUE(closeBounds.Y < titleBounds.Y + titleBounds.Height);
-            VERIFY_IS_TRUE(tip.IsOpen());
-            const auto peer = Automation::Peers::FrameworkElementAutomationPeer::CreatePeerForElement(closeButton);
-            VERIFY_IS_NOT_NULL(peer);
-            peer.GetPattern(Automation::Peers::PatternInterface::Invoke).as<Automation::Provider::IInvokeProvider>().Invoke();
-            VERIFY_IS_FALSE(tip.IsOpen());
-            tip.IsOpen(true);
-            VERIFY_IS_TRUE(page->_ApplyTabLayout(vertical ? TabLayout::Horizontal : TabLayout::Vertical));
-            VERIFY_IS_FALSE(tip.IsOpen());
-        });
-        _waitForContentTransferReviewUI([&]() { return !page->_changingTabLayout; });
-    }
-
     void TabTests::VerticalTabSearchUiState()
     {
         TestOnUIThread([&]() {
@@ -13118,7 +12372,7 @@ namespace TerminalAppLocalTests
             const auto resources = winrt::Windows::ApplicationModel::Resources::Core::ResourceManager::Current()
                                        .MainResourceMap().GetSubtree(L"TerminalApp/Resources");
             VERIFY_ARE_EQUAL(resources.GetValue(L"VerticalTabsSearchBox/PlaceholderText").ValueAsString(), tabsPlaceholder);
-            VERIFY_ARE_EQUAL(resources.GetValue(L"VerticalTabsAgentsSearch/Text").ValueAsString(), tabsSearchName);
+            VERIFY_ARE_EQUAL(resources.GetValue(L"VerticalTabsSearchButton/[using:Windows.UI.Xaml.Controls]ToolTipService/ToolTip").ValueAsString(), tabsSearchName);
             VERIFY_ARE_EQUAL(tabsSearchName, tabsButtonName);
             VERIFY_ARE_EQUAL(tabsSearchName, tabsTooltip);
             const auto header = strip.FindName(L"VerticalTabsHeader").as<TextBlock>();
@@ -13220,9 +12474,10 @@ namespace TerminalAppLocalTests
             VERIFY_IS_TRUE(strip.HistoryActive());
             VERIFY_ARE_EQUAL(title, header.Text());
             VERIFY_ARE_EQUAL(tabsPlaceholder, stripImpl->SearchTextBox().PlaceholderText());
-            VERIFY_ARE_EQUAL(tabsSearchName, Automation::AutomationProperties::GetName(stripImpl->SearchTextBox()));
-            VERIFY_ARE_EQUAL(tabsButtonName, Automation::AutomationProperties::GetName(stripImpl->SearchTabsButton()));
-            VERIFY_ARE_EQUAL(tabsTooltip, ToolTipService::GetToolTip(stripImpl->SearchTabsButton()).as<ToolTip>().Content().as<StackPanel>().Children().GetAt(0).as<TextBlock>().Text());
+            const auto combinedLabel = resources.GetValue(L"VerticalTabsAgentsSearch/Text").ValueAsString();
+            VERIFY_ARE_EQUAL(combinedLabel, Automation::AutomationProperties::GetName(stripImpl->SearchTextBox()));
+            VERIFY_ARE_EQUAL(combinedLabel, Automation::AutomationProperties::GetName(stripImpl->SearchTabsButton()));
+            VERIFY_ARE_EQUAL(combinedLabel, ToolTipService::GetToolTip(stripImpl->SearchTabsButton()).as<ToolTip>().Content().as<StackPanel>().Children().GetAt(0).as<TextBlock>().Text());
             VERIFY_ARE_EQUAL(winrt::hstring{ L"power" }, strip.SearchQuery());
             VERIFY_IS_TRUE(stripImpl->SearchTextBox().Focus(FocusState::Programmatic));
             strip.UpdateLayout();
@@ -13431,8 +12686,8 @@ namespace TerminalAppLocalTests
             VERIFY_IS_TRUE(winrt::Windows::UI::Xaml::Input::FocusManager::GetFocusedElement(strip.XamlRoot()) == stripImpl->SearchTextBox());
             VERIFY_ARE_EQUAL(Visibility::Collapsed, stripImpl->ItemsList().Visibility());
             VERIFY_ARE_EQUAL(Visibility::Visible, stripImpl->SearchEmptyState().Visibility());
-            VERIFY_IS_TRUE(filters.RecentAgentSessionsVisible());
-            VERIFY_IS_NOT_NULL(stripImpl->HistorySection());
+            VERIFY_IS_FALSE(filters.RecentAgentSessionsVisible());
+            VERIFY_IS_NULL(stripImpl->HistorySection());
             VERIFY_IS_FALSE(recent.IsChecked());
             strip.SearchQuery(L"");
             VERIFY_ARE_EQUAL(Visibility::Visible, stripImpl->ItemsList().Visibility());
@@ -13468,6 +12723,9 @@ namespace TerminalAppLocalTests
             stripImpl->CommitHistorySnapshot({ item });
             for (const auto useAction : { false, true })
             {
+                // Model an outstanding snapshot instead of the unavailable-master
+                // retry interval of an AppContainer with no live WTA.
+                page->_historyRefreshInFlight = true;
                 page->_tabStrip.HistoryActive(true);
                 page->_StartSidebarHistoryRefreshTimer();
                 VERIFY_IS_TRUE(page->_historyRefreshTimer.IsEnabled());
@@ -13477,7 +12735,7 @@ namespace TerminalAppLocalTests
                 if (useAction)
                 {
                     ActionEventArgs args;
-                    page->_HandleOpenAgentSessions(nullptr, args);
+                    page->_HandleToggleSidebarRecentAgentSessions(nullptr, args);
                     VERIFY_IS_TRUE(args.Handled());
                 }
                 else
@@ -13499,9 +12757,19 @@ namespace TerminalAppLocalTests
 
     void TabTests::SessionHistoryFallbackFollowsLayout()
     {
-        const auto page = _commonSetup();
+        auto page = _commonSetup(nullptr, nullptr, std::nullopt, false);
+        std::vector<Json::Value> configs;
+        winrt::event_token subscription{};
+        const auto cleanup = wil::scope_exit([&]() {
+            RunOnUIThread([&]() {
+                page->ProtocolVtSequenceReceived(subscription);
+                page->ShutdownPanes();
+                page = nullptr;
+            });
+        });
         TestOnUIThread([&]() {
-            std::vector<Json::Value> configs;
+            // _commonSetup assigns _settings directly instead of calling SetSettings.
+            page->_EmitAgentRuntimeConfigIfChanged();
             const auto token = page->ProtocolVtSequenceReceived([&](auto&&, const winrt::hstring& payload) {
                 Json::Value event;
                 Json::CharReaderBuilder reader;
@@ -13514,7 +12782,7 @@ namespace TerminalAppLocalTests
                     configs.push_back(event["params"]);
                 }
             });
-            const auto revoke = wil::scope_exit([&]() { page->ProtocolVtSequenceReceived(token); });
+            subscription = token;
             VERIFY_IS_TRUE(page->_agentRuntimeConfigInitialized);
             VERIFY_IS_FALSE(page->_lastAgentRuntimeConfig.sessionsInSidebar);
 
@@ -13522,13 +12790,19 @@ namespace TerminalAppLocalTests
             page->_tabStrip.HistoryActive(true);
             page->_StartSidebarHistoryRefreshTimer();
             VERIFY_IS_TRUE(!page->_historyRefreshTimer || !page->_historyRefreshTimer.IsEnabled());
-            page->_tabStrip.HistoryActive(false);
+            page->_settings.GlobalSettings().SidebarShowRecentAgentSessions(true);
+            page->_historyRefreshInFlight = true;
+        });
 
-            for (const auto vertical : { true, false, true })
-            {
+        // Let XAML finish reparenting tab items before starting the next change.
+        for (const auto vertical : { true, false, true })
+        {
+            TestOnUIThread([&]() {
                 configs.clear();
                 VERIFY_IS_TRUE(page->_ApplyTabLayout(vertical ? TabLayout::Vertical : TabLayout::Horizontal));
-                page->_CompleteTabLayoutChange(page->_tabLayoutGeneration);
+            });
+            _waitForContentTransferReviewUI([&]() { return !page->_changingTabLayout; });
+            TestOnUIThread([&]() {
                 VERIFY_ARE_EQUAL(vertical, page->_isVerticalLayout);
                 VERIFY_ARE_EQUAL(size_t{ 1 }, configs.size());
                 VERIFY_ARE_EQUAL(vertical, configs[0]["sessions_in_sidebar"].asBool());
@@ -13543,24 +12817,38 @@ namespace TerminalAppLocalTests
                 }
                 else
                 {
-                    VERIFY_IS_FALSE(page->_tabStrip.HistoryActive());
+                    // Changing the layout hides the history, not the saved preference.
+                    VERIFY_IS_TRUE(page->_tabStrip.HistoryActive());
+                    VERIFY_IS_FALSE(page->_AreRecentAgentSessionsVisible());
                     VERIFY_IS_FALSE(page->_historyRefreshTimer.IsEnabled());
                     page->_StartSidebarHistoryRefreshTimer();
                     VERIFY_IS_FALSE(page->_historyRefreshTimer.IsEnabled());
                 }
-            }
-            page->_CloseSidebarHistory(false);
-        });
+            });
+        }
+        TestOnUIThread([&]() { page->_CloseSidebarHistory(false); });
     }
 
     void TabTests::SessionHistoryInitialVerticalLayoutConfig()
     {
-        const auto page = _commonSetup(nullptr, nullptr, std::nullopt, true);
+        auto page = _commonSetup(nullptr, nullptr, std::nullopt, true);
+        bool receivedHorizontalLayout = false;
+        winrt::event_token subscription{};
+        const auto cleanup = wil::scope_exit([&]() {
+            RunOnUIThread([&]() {
+                page->ProtocolVtSequenceReceived(subscription);
+                page->ShutdownPanes();
+                page = nullptr;
+            });
+        });
         TestOnUIThread([&]() {
+            page->_EmitAgentRuntimeConfigIfChanged();
             VERIFY_IS_TRUE(page->_agentRuntimeConfigInitialized);
+            VERIFY_IS_FALSE(page->_lastAgentRuntimeConfig.sessionsInSidebar);
+            page->_settings.GlobalSettings().SidebarShowRecentAgentSessions(true);
+            page->_EmitAgentRuntimeConfigIfChanged();
             VERIFY_IS_TRUE(page->_lastAgentRuntimeConfig.sessionsInSidebar);
-            bool receivedHorizontalLayout = false;
-            const auto token = page->ProtocolVtSequenceReceived([&](auto&&, const winrt::hstring& payload) {
+            subscription = page->ProtocolVtSequenceReceived([&](auto&&, const winrt::hstring& payload) {
                 Json::Value event;
                 Json::CharReaderBuilder reader;
                 std::string errors;
@@ -13572,11 +12860,11 @@ namespace TerminalAppLocalTests
                     receivedHorizontalLayout = !event["params"]["sessions_in_sidebar"].asBool();
                 }
             });
-            const auto revoke = wil::scope_exit([&]() { page->ProtocolVtSequenceReceived(token); });
             VERIFY_IS_TRUE(page->_ApplyTabLayout(TabLayout::Horizontal));
-            page->_CompleteTabLayoutChange(page->_tabLayoutGeneration);
-            VERIFY_IS_TRUE(receivedHorizontalLayout);
         });
+        // Let the real XAML reparenting finish before releasing the page.
+        _waitForContentTransferReviewUI([&]() { return !page->_changingTabLayout; });
+        TestOnUIThread([&]() { VERIFY_IS_TRUE(receivedHorizontalLayout); });
     }
 
     void TabTests::VerticalTabFilterPreservesMetadataOptions()
@@ -13788,6 +13076,11 @@ namespace TerminalAppLocalTests
         {
             auto page = _commonSetup(nullptr, nullptr, std::nullopt, vertical);
             TestOnUIThread([&]() {
+                VERIFY_ARE_EQUAL(Visibility::Collapsed, page->BottomBarRoot().Visibility());
+                const auto changed = page->_settings.Copy();
+                changed.GlobalSettings().ShowAgentBottomBar(true);
+                page->SetSettings(changed, false);
+                VERIFY_ARE_EQUAL(Visibility::Visible, page->BottomBarRoot().Visibility());
                 const auto button = page->SessionToggleButton();
                 VERIFY_IS_NOT_NULL(button);
                 VERIFY_ARE_EQUAL(vertical ? Visibility::Collapsed : Visibility::Visible, button.Visibility());
@@ -13815,7 +13108,13 @@ namespace TerminalAppLocalTests
     void TabTests::BottomBarColorsMeetContrastInLightAndDarkThemes()
     {
         ProductionThemeResources productionThemeResources;
-        auto page = _commonSetup();
+        // The sessions icon is only presented in the horizontal layout.
+        auto page = _commonSetup(nullptr, nullptr, std::nullopt, false);
+        TestOnUIThread([&]() {
+            page->_settings.GlobalSettings().ShowAgentBottomBar(true);
+            page->_UpdateBottomBarState();
+            page->UpdateLayout();
+        });
         TestOnUIThread([&]() {
             const auto luminance = [](const winrt::Windows::UI::Color& color) {
                 const auto linearize = [](const uint8_t channel) {
@@ -13856,11 +13155,19 @@ namespace TerminalAppLocalTests
             agentContent.SetSessionsView(false);
             agentContentImpl->ApplyAutofixState(AutofixState::Idle, {}, {}, {}, {}, {});
             page->_UpdateBottomBarState();
+            VERIFY_ARE_EQUAL(Visibility::Collapsed, page->DiagnosticsGroup().Visibility());
 
+            // Collapsed controls do not resolve theme changes until presented.
+            // Measure the actual brushes with both the toolbar and hint visible.
+            agentContentImpl->ApplyAutofixState(AutofixState::Detected, L"test-pane", L"test summary", {}, {}, {});
+            page->_UpdateBottomBarState();
+            page->UpdateLayout();
+            VERIFY_ARE_EQUAL(Visibility::Visible, page->DiagnosticsGroup().Visibility());
             for (const auto theme : { ElementTheme::Light, ElementTheme::Dark })
             {
                 page->RequestedTheme(theme);
                 page->UpdateLayout();
+                page->_UpdateBottomBarState();
                 const auto activeFill = page->AgentToggleButton().Background()
                                             .as<Media::SolidColorBrush>()
                                             .Color();
@@ -13871,8 +13178,6 @@ namespace TerminalAppLocalTests
                 VERIFY_ARE_EQUAL(expectedActiveChannel, activeFill.B);
 
                 agentContent.SetSessionsView(false);
-                agentContentImpl->ApplyAutofixState(AutofixState::Idle, {}, {}, {}, {}, {});
-
                 const auto background = page->BottomBarRoot().Background()
                                             .as<Media::SolidColorBrush>()
                                             .Color();
@@ -13960,6 +13265,7 @@ namespace TerminalAppLocalTests
     {
         auto page = _commonSetup();
         TestOnUIThread([&]() {
+            page->_settings.GlobalSettings().ShowAgentBottomBar(true);
             const auto tab = page->_GetFocusedTabImpl();
             auto agentPane = page->_WrapInAgentPaneContent(page->_MakePane(nullptr, nullptr, nullptr));
             agentPane->IsAgentPane(true);
@@ -16312,6 +15618,10 @@ namespace TerminalAppLocalTests
             VERIFY_IS_TRUE(fallbackCalled);
             VERIFY_IS_TRUE(std::ranges::find(arguments, L"--agent=") != arguments.end());
             VERIFY_IS_TRUE(std::ranges::find(arguments, L"--agent") == arguments.end());
+            VERIFY_IS_TRUE(std::ranges::find(arguments, L"--sidebar-session-auto-discovery") == arguments.end());
+            page->_settings.GlobalSettings().SidebarSessionAutoDiscoveryEnabled(true);
+            const auto optedIn = page->_BuildSharedWtaExtraArgs([]() { return winrt::hstring{}; });
+            VERIFY_IS_TRUE(std::ranges::find(optedIn, L"--sidebar-session-auto-discovery") != optedIn.end());
         });
     }
 
@@ -18747,11 +18057,11 @@ namespace TerminalAppLocalTests
             VERIFY_ARE_EQUAL(winrt::hstring{ L"history query" }, stripImpl->SearchTextBox().Text());
             page->_CloseSidebarHistory(false);
             VERIFY_IS_FALSE(page->_tabStrip.HistoryActive());
-            VERIFY_ARE_EQUAL(10ULL, page->_historyActivationSerial);
+            VERIFY_IS_TRUE(page->_historyActivationSerial > 10);
             VERIFY_ARE_EQUAL(winrt::hstring{ L"history query" }, page->_tabStrip.SearchQuery());
-            VERIFY_IS_TRUE(page->_tabStrip.SidebarFilters().RecentAgentSessionsVisible());
+            VERIFY_IS_FALSE(page->_tabStrip.SidebarFilters().RecentAgentSessionsVisible());
             VERIFY_IS_FALSE(page->_tabStrip.HistoryActivating());
-            VERIFY_IS_TRUE(page->_CompleteSidebarHistoryActivation(10, true, L""));
+            VERIFY_IS_FALSE(page->_CompleteSidebarHistoryActivation(10, true, L""));
             page->_tabStrip.SearchQuery(L"");
             VERIFY_IS_FALSE(page->_CompleteSidebarHistoryActivation(10, true, L""));
             VERIFY_IS_FALSE(page->_tabStrip.HistoryActive());
@@ -33423,6 +32733,7 @@ namespace TerminalAppLocalTests
                 const auto root = tab->GetRootPane()->GetRootElement();
                 root.Measure({ 800, 600 });
                 root.Arrange({ 0, 0, 800, 600 });
+                root.UpdateLayout();
                 VERIFY_ARE_EQUAL(800.0, root.ActualWidth());
                 VERIFY_ARE_EQUAL(600.0, root.ActualHeight());
 
@@ -38222,13 +37533,6 @@ namespace TerminalAppLocalTests
             });
         });
         TestOnUIThread([&]() {
-            const auto applicationState = ApplicationState::SharedInstance();
-            const auto freCompleted = applicationState.AgentFreCompleted();
-            const auto restoreFreCompleted = wil::scope_exit([&]() {
-                applicationState.AgentFreCompleted(freCompleted);
-            });
-            applicationState.AgentFreCompleted(true);
-
             const auto request = _requestContentTransfer(*fixture);
             const auto& destination = fixture->destination;
             const auto actions = ActionAndArgs::Deserialize(request.Content());
@@ -38432,10 +37736,6 @@ namespace TerminalAppLocalTests
             const auto& destination = fixture->destination;
             if (freshReceiver)
             {
-                const auto applicationState = ApplicationState::SharedInstance();
-                const auto freCompleted = applicationState.AgentFreCompleted();
-                const auto restore = wil::scope_exit([&]() { applicationState.AgentFreCompleted(freCompleted); });
-                applicationState.AgentFreCompleted(true);
                 const auto actions = ActionAndArgs::Deserialize(request.Content());
                 destination->SetStartupActions({ actions.begin(), actions.end() });
                 destination->SetStartupTransfer(request.TransferId());
@@ -38934,6 +38234,146 @@ namespace TerminalAppLocalTests
 
             detached->Shutdown();
             _closeContentTransferFixture(*fixture, true);
+        });
+    }
+
+    void TabTests::AgentPrewarmRespectsSettingDuringStartup()
+    {
+        // Use an unrendered page so a real first-layout replay can't race
+        // the simulated startup batch or add its own pending prewarm.
+        using State = winrt::Microsoft::Terminal::TerminalConnection::ConnectionState;
+        const auto initial = winrt::make_self<TestConnection>(Utils::CreateGuid(), State::Connected);
+        auto page = _commonSetup(*initial);
+        const auto cleanup = wil::scope_exit([&]() { RunOnUIThread([&]() { page->ShutdownPanes(); page = nullptr; }); });
+        TestOnUIThread([&]() {
+            const auto globals = page->_settings.GlobalSettings();
+            VERIFY_IS_FALSE(globals.AgentPanePrewarmEnabled());
+            page->_startupActionReplayDepth++;
+            winrt::com_ptr<winrt::TerminalApp::implementation::Tab> shell;
+            VERIFY_SUCCEEDED(page->_OpenNewTab(NewTerminalArgs{}, false, &shell));
+            VERIFY_IS_NOT_NULL(shell);
+            VERIFY_IS_TRUE(page->_tabsAwaitingPrewarm.empty());
+
+            globals.AgentPanePrewarmEnabled(true);
+            winrt::com_ptr<winrt::TerminalApp::implementation::Tab> queued;
+            VERIFY_SUCCEEDED(page->_OpenNewTab(NewTerminalArgs{}, false, &queued));
+            VERIFY_IS_NOT_NULL(queued);
+            VERIFY_ARE_EQUAL(size_t{ 1 }, page->_tabsAwaitingPrewarm.size());
+            VERIFY_IS_TRUE(page->_tabsAwaitingPrewarm.front().get() == queued);
+
+            // A reload while replay is yielding must cancel the pending work.
+            globals.AgentPanePrewarmEnabled(false);
+            page->_startupActionReplayDepth--;
+            page->_PrewarmAgentPanesAfterStartup();
+            VERIFY_IS_TRUE(page->_tabsAwaitingPrewarm.empty());
+            VERIFY_IS_NULL(queued->FindAgentPane());
+            VERIFY_IS_NULL(shell->FindAgentPane());
+
+            // A persisted layout from a prewarming build may still describe
+            // a hidden pane with no resumable ACP conversation.
+            namespace Restore = ::Microsoft::Terminal::AgentPaneRestore;
+            NewTerminalArgs emptyStash;
+            emptyStash.SetContentType(winrt::hstring{ Restore::StashedPaneType });
+            emptyStash.Commandline(winrt::hstring{ Restore::BuildPaneCommandline(L"wta.exe", {}) });
+            VERIFY_IS_FALSE(page->_RestoreAgentPaneFromLayout(shell, emptyStash, SplitDirection::Left, 0.5f));
+            VERIFY_IS_NULL(shell->FindAgentPane());
+            VERIFY_ARE_EQUAL(winrt::hstring{ L"left" }, shell->AgentPanePositionOverride().value());
+        });
+    }
+
+    void TabTests::ColdAutofixUsesOneSurfaceAndKeepsDismissedDiagnostic()
+    {
+        using Diagnostic = ::TerminalApp::Autofix::ColdDiagnostic;
+        const auto shell = winrt::make_self<TestConnection>(Utils::CreateGuid(), winrt::Microsoft::Terminal::TerminalConnection::ConnectionState::Connected);
+        auto page = _commonSetup(*shell);
+        const auto cleanup = wil::scope_exit([&]() { RunOnUIThread([&]() { page->ShutdownPanes(); page = nullptr; }); });
+        TestOnUIThread([&]() {
+            const auto tab = page->_GetFocusedTabImpl();
+            const auto source = page->_FindSessionIdForControl(tab->GetActiveTerminalControl());
+            const auto globals = page->_settings.GlobalSettings();
+            globals.AutoErrorDetectionEnabled(true);
+            globals.ShowAgentBottomBar(false);
+            tab->ColdDiagnostic() = Diagnostic{ source, 7 };
+            page->_UpdateBottomBarState();
+            VERIFY_ARE_EQUAL(Visibility::Collapsed, page->BottomBarRoot().Visibility());
+            VERIFY_ARE_EQUAL(Visibility::Visible, page->AutofixHint().Visibility());
+            VERIFY_IS_TRUE(page->AutofixHintButton().IsEnabled());
+            VERIFY_IS_FALSE(page->AutofixHintLabel().Text().empty());
+            page->_DismissAutofixHint(nullptr, nullptr);
+            page->_UpdateBottomBarState();
+            VERIFY_ARE_EQUAL(Visibility::Collapsed, page->AutofixHint().Visibility());
+            VERIFY_IS_TRUE(tab->ColdDiagnostic().has_value());
+            globals.ShowAgentBottomBar(true);
+            page->_UpdateBottomBarState();
+            VERIFY_ARE_EQUAL(Visibility::Visible, page->DiagnosticsGroup().Visibility());
+            VERIFY_ARE_EQUAL(Visibility::Collapsed, page->AutofixHint().Visibility());
+            globals.ShowAgentBottomBar(false);
+            tab->AutofixHintDismissed(false);
+            tab->ColdDiagnostic()->mode = Diagnostic::Mode::Automatic;
+            page->_UpdateBottomBarState();
+            VERIFY_ARE_EQUAL(Visibility::Visible, page->AutofixHint().Visibility());
+            VERIFY_IS_FALSE(page->AutofixHintButton().IsEnabled());
+            page->_TrackColdAutofix(tab, source, "osc:133;C");
+            VERIFY_ARE_EQUAL(Visibility::Collapsed, page->AutofixHint().Visibility());
+        });
+    }
+
+    void TabTests::ColdAutofixWaitsForTheOwningHelper()
+    {
+        using State = winrt::Microsoft::Terminal::TerminalConnection::ConnectionState;
+        using Diagnostic = ::TerminalApp::Autofix::ColdDiagnostic;
+        const auto shell = winrt::make_self<TestConnection>(Utils::CreateGuid(), State::Connected);
+        const auto helper = winrt::make_self<TestConnection>(Utils::CreateGuid(), State::Connected);
+        auto page = _commonSetup(*shell);
+        const auto cleanup = wil::scope_exit([&]() { RunOnUIThread([&]() { page->ShutdownPanes(); page = nullptr; }); });
+        TestOnUIThread([&]() {
+            const auto tab = page->_GetFocusedTabImpl();
+            const auto source = page->_FindSessionIdForControl(tab->GetActiveTerminalControl());
+            const auto pane = page->_WrapInAgentPaneContent(page->_MakeTerminalPane(NewTerminalArgs{}, nullptr, *helper));
+            // The unrendered test page has no measured space for a UI split.
+            tab->SplitPane(SplitDirection::Down, 0.5f, pane);
+            VERIFY_IS_TRUE(tab->FindAgentPane() == pane);
+            const auto helperId = winrt::to_string(Utils::GuidToPlainString(helper->SessionId()));
+            std::vector<Json::Value> handoffs;
+            const auto token = page->ProtocolVtSequenceReceived([&](auto&&, const winrt::hstring& payload) {
+                Json::Value event;
+                Json::CharReaderBuilder reader;
+                std::string errors;
+                std::istringstream stream{ winrt::to_string(payload) };
+                VERIFY_IS_TRUE(Json::parseFromStream(reader, stream, &event, &errors));
+                if (event["method"] == "autofix_startup")
+                {
+                    handoffs.push_back(event["params"]);
+                }
+            });
+            const auto revoke = wil::scope_exit([&]() { page->ProtocolVtSequenceReceived(token); });
+            tab->ColdDiagnostic() = Diagnostic{ source, 7 };
+            page->_settings.GlobalSettings().ShowAgentBottomBar(false);
+            page->_UpdateBottomBarState();
+            page->_DismissAutofixHint(nullptr, nullptr);
+            // Exercise the real default accelerator and dispatch without
+            // relying on keyboard injection into the foreground desktop.
+            const auto keys = winrt::make_self<winrt::TerminalApp::implementation::AppKeyBindings>();
+            keys->SetActionMap(CascadiaSettings::LoadDefaults().ActionMap());
+            keys->SetDispatch(*page->_actionDispatch);
+            VERIFY_IS_TRUE(keys->TryKeyChord(KeyChordSerialization::FromString(L"ctrl+alt+period")));
+            VERIFY_IS_TRUE(tab->ColdDiagnostic() && tab->ColdDiagnostic()->mode == Diagnostic::Mode::Manual);
+            page->_DeliverColdAutofix(tab, winrt::to_string(Utils::GuidToPlainString(Utils::CreateGuid())));
+            VERIFY_IS_TRUE(handoffs.empty());
+            VERIFY_IS_TRUE(tab->ColdDiagnostic().has_value());
+            page->_DeliverColdAutofix(tab, helperId);
+            page->_DeliverColdAutofix(tab, helperId);
+            VERIFY_ARE_EQUAL(size_t{ 1 }, handoffs.size());
+            VERIFY_ARE_EQUAL(source, handoffs[0]["pane_id"].asString());
+            VERIFY_ARE_EQUAL(helperId, handoffs[0]["helper_pane_id"].asString());
+            VERIFY_ARE_EQUAL(7, handoffs[0]["exit_code"].asInt());
+            VERIFY_IS_TRUE(handoffs[0]["mode"] == "manual");
+
+            tab->ColdDiagnostic() = Diagnostic{ source, 7 };
+            page->_settings.GlobalSettings().AutoErrorDetectionEnabled(false);
+            page->_DeliverColdAutofix(tab, helperId);
+            VERIFY_IS_FALSE(tab->ColdDiagnostic().has_value());
+            VERIFY_ARE_EQUAL(size_t{ 1 }, handoffs.size());
         });
     }
 

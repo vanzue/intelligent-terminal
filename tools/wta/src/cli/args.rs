@@ -132,6 +132,10 @@ pub(crate) struct Cli {
     #[arg(long, hide = true)]
     pub(crate) no_session_management: bool,
 
+    /// Opt the master into automatic provider discovery and sidebar history polling.
+    #[arg(long, hide = true)]
+    pub(crate) sidebar_session_auto_discovery: bool,
+
     /// Ask supported providers to enable their advertised ACP session Yolo mode.
     /// Hidden because Terminal owns this setting.
     #[arg(long, hide = true)]
@@ -497,7 +501,7 @@ pub(crate) enum Command {
         wsl_distro: String,
     },
     /// List built-in ACP agents that WTA can launch on the Windows host.
-    /// Used by FRE, Settings, and automatic agent selection so those surfaces
+    /// Used by Settings and automatic agent selection so those surfaces
     /// share WTA's executable resolution with the actual ACP spawn path.
     #[command(hide = true)]
     ProbeHostAgents,
@@ -641,6 +645,9 @@ impl SessionsOriginArg {
 /// Subcommands for `wta hooks`.
 #[derive(Subcommand, Debug)]
 pub(crate) enum HooksAction {
+    /// Terminal's one-shot maintenance pass when no master is needed.
+    #[command(hide = true)]
+    VerifyStartup,
     /// Ensure the wt-agent-hooks bridge is installed and current. Reconciles
     /// all supported CLIs by default, or a single CLI with `--cli`. Use
     /// `--force` to bypass version checks, while still respecting disabled hooks. With

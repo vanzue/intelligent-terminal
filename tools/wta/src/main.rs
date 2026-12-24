@@ -177,6 +177,7 @@ fn master_config(cli: Cli) -> master::config::MasterConfig {
         agent_id: cli.agent_id,
         allowed_agent_ids: cli.allowed_agent_ids,
         session_management_enabled: !cli.no_session_management,
+        sidebar_session_auto_discovery: cli.sidebar_session_auto_discovery,
     }
 }
 
@@ -263,7 +264,7 @@ fn process_label(cli: &Cli) -> String {
         | Some(Command::ProbeSessions { .. })
         | Some(Command::ProbeHostSessions { .. }) => "probe".to_string(),
         Some(Command::Hooks {
-            action: HooksAction::Install { .. },
+            action: HooksAction::Install { .. } | HooksAction::VerifyStartup,
         }) => "install-hooks".to_string(),
         Some(_) => "cli".to_string(),
     }

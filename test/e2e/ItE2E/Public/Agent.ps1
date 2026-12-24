@@ -19,33 +19,40 @@ function Test-AgentPaneOpen {
         # product-owned state transition so a retry does not toggle a pane that is already open.
         $log = Get-ItLogText -App $App -Name 'terminal-agent-pane.log' -SinceStart
         $states = [regex]::Matches($log, 'OnAgentStateChanged:.*\bpane_open=(true|false)\b')
-        $states.Count -gt 0 -and $states[$states.Count - 1].Groups[1].Value -eq 'true'
+        if (!$states.Count -or $states[$states.Count - 1].Groups[1].Value -ne 'true') { return $false }
+        # A cold tab has no helper to publish pane_open=false when selected.
+        # Never use a different tab's last log entry as evidence for this tab.
+        @(Get-WtTabs -App $App).Count -eq 1 -and @(Get-WtWindows -App $App).Count -eq 1
+    }
+}
+
+function Invoke-ItAgentPaneToggle {
+    param([Parameter(Mandatory)]$App)
+    if (Test-UiElementExists -App $App -Selector AgentToggleButton -TimeoutSec 1) {
+        Invoke-UiElement -App $App -Selector AgentToggleButton -TimeoutSec 8 | Out-Null
+    } else {
+        # Use the owned window's shortcut, never the shell input stream.
+        Send-WtWindowKey -App $App -Vk 0xBE -Ctrl -Shift -RequireForeground | Out-Null
     }
 }
 
 function Open-AgentPane {
     <#
     .SYNOPSIS
-        Open/restore the agent pane via the bottom-bar AgentToggleButton (UIA), re-invoking
+        Open/restore the agent pane via the toolbar or the window shortcut, retrying
         if it doesn't appear in a slice. Self-verifies the agent pane is shown.
     #>
     [CmdletBinding()] param([Parameter(Mandatory, ValueFromPipeline)]$App, [int]$TimeoutSec = 45)
     process {
         if (Test-AgentPaneOpen -App $App) { return $App }
         # Invoke the toggle, then poll; if the pane hasn't appeared within a slice, re-invoke
-        # (the first click can land on a busy frame / before the pre-warm helper is ready,
-        # especially after several consecutive launches under load).
+        # the first click can land on a busy frame during startup.
         $deadline = (Get-Date).AddSeconds($TimeoutSec)
         $attempt = 0
         do {
             $attempt++
-            # The only reliable open is the UIA toggle button; WT's command-palette
-            # accelerator is not reachable from this harness (send-keys reaches the conpty,
-            # not WT's keybinding handler), so there is no send-keys fallback. Re-invoke if
-            # the pane hasn't appeared (the first click can land on a busy frame / before
-            # the pre-warm helper is ready, especially after several launches under load).
-            try { Invoke-UiElement -App $App -Selector 'AgentToggleButton' -TimeoutSec 8 | Out-Null }
-            catch { Write-ItLog -Level WARN -Message "AgentToggleButton invoke failed (attempt $attempt): $_" }
+            try { Invoke-ItAgentPaneToggle -App $App }
+            catch { Write-ItLog -Level WARN -Message "Assistant toggle failed (attempt $attempt): $_" }
             if (Test-Until -TimeoutSec 12 -IntervalSec 1 -Condition { Test-AgentPaneOpen -App $App }) { return $App }
             # If a stray toggle closed it, the next loop's invoke re-opens it.
         } while ((Get-Date) -lt $deadline)
@@ -58,7 +65,7 @@ function Stop-AgentPane {
     [CmdletBinding()] param([Parameter(Mandatory, ValueFromPipeline)]$App, [int]$TimeoutSec = 15)
     process {
         if (-not (Test-AgentPaneOpen -App $App)) { return $App }
-        Invoke-UiElement -App $App -Selector 'AgentToggleButton' -TimeoutSec 8 | Out-Null
+        Invoke-ItAgentPaneToggle -App $App
         Wait-Until -TimeoutSec $TimeoutSec -Quiet -Because "agent pane to stash" -Condition { -not (Test-AgentPaneOpen -App $App) } | Out-Null
         $App
     }
@@ -115,7 +122,7 @@ function Get-WtReswTextRegex {
     .SYNOPSIS
         Case-insensitive regex alternation of a C++ .resw resource key's <value> across EVERY
         bundled TerminalApp locale (src/cascadia/TerminalApp/Resources/*/Resources.resw), so
-        assertions on localized WT/FRE UI text (e.g. FreOverlay_AgentStatusInstalled) work on
+        assertions on localized Terminal UI text work on
         non-en-US machines. Returns $null when the resources/key can't be read so callers can fall
         back to an en-US literal. Cached per key.
     #>

@@ -40,6 +40,8 @@ namespace SettingsModelUnitTests
         TEST_METHOD(GlobalSettings);
         TEST_METHOD(SidebarFilterSettingsRoundtrip);
         TEST_METHOD(SidebarCollapsedRoundtrip);
+        TEST_METHOD(AgentPanePrewarmRoundtrip);
+        TEST_METHOD(SidebarSessionAutoDiscoveryRoundtrip);
         TEST_METHOD(RenderAgentMarkdown);
         TEST_METHOD(Profile);
         TEST_METHOD(ColorScheme);
@@ -128,9 +130,12 @@ namespace SettingsModelUnitTests
             "autoErrorDetectionEnabled",
             "autoFixEnabled",
             "agentSessionManagementEnabled",
+            "sidebarSessionAutoDiscoveryEnabled",
+            "showAgentBottomBar",
             "showTokenUsageAndCost",
             "renderAgentMarkdown",
             "agentPanePosition",
+            "agentPanePrewarmEnabled",
             "agentPane.yoloMode",
             "aiIntegration.coordinator.enabled",
             "aiIntegration.coordinator.commandline",
@@ -318,7 +323,10 @@ namespace SettingsModelUnitTests
     {
         const auto defaults = implementation::GlobalAppSettings::FromJson(VerifyParseSucceeded(R"({})"));
         VERIFY_IS_FALSE(defaults->SidebarShowAgentsOnly());
-        VERIFY_IS_TRUE(defaults->SidebarShowRecentAgentSessions());
+        VERIFY_IS_FALSE(defaults->SidebarShowRecentAgentSessions());
+        VERIFY_IS_FALSE(defaults->ShowAgentBottomBar());
+        RoundtripTest<implementation::GlobalAppSettings>(R"({"actions": [], "keybindings": [], "showAgentBottomBar": true})");
+        RoundtripTest<implementation::GlobalAppSettings>(R"({"actions": [], "keybindings": [], "showAgentBottomBar": false})");
         VERIFY_IS_FALSE(defaults->ToJson().isMember("sidebarShowAgentsOnly"));
         VERIFY_IS_FALSE(defaults->ToJson().isMember("sidebarShowRecentAgentSessions"));
 
@@ -340,6 +348,31 @@ namespace SettingsModelUnitTests
                 VERIFY_ARE_EQUAL(!agentsOnly, settings->ToJson()["sidebarShowAgentsOnly"].asBool());
                 VERIFY_ARE_EQUAL(recentSessions, settings->ToJson()["sidebarShowRecentAgentSessions"].asBool());
             }
+        }
+    }
+
+    void SerializationTests::SidebarSessionAutoDiscoveryRoundtrip()
+    {
+        const auto settings = implementation::GlobalAppSettings::FromJson(VerifyParseSucceeded("{}"));
+        VERIFY_IS_FALSE(settings->SidebarSessionAutoDiscoveryEnabled());
+        VERIFY_IS_TRUE(settings->AgentSessionManagementEnabled());
+        VERIFY_IS_FALSE(settings->SidebarShowRecentAgentSessions());
+        RoundtripTest<implementation::GlobalAppSettings>(R"({"actions": [], "keybindings": [], "sidebarSessionAutoDiscoveryEnabled": true})");
+        RoundtripTest<implementation::GlobalAppSettings>(R"({"actions": [], "keybindings": [], "sidebarSessionAutoDiscoveryEnabled": false})");
+    }
+
+    void SerializationTests::AgentPanePrewarmRoundtrip()
+    {
+        const auto defaults = implementation::GlobalAppSettings::FromJson(VerifyParseSucceeded("{}"));
+        VERIFY_IS_FALSE(defaults->AgentPanePrewarmEnabled());
+        for (const bool enabled : { true, false })
+        {
+            auto json = VerifyParseSucceeded("{}");
+            json["agentPanePrewarmEnabled"] = enabled;
+            const auto settings = implementation::GlobalAppSettings::FromJson(json);
+            VERIFY_ARE_EQUAL(enabled, settings->AgentPanePrewarmEnabled());
+            VERIFY_IS_TRUE(settings->ToJson()["agentPanePrewarmEnabled"].isBool());
+            VERIFY_ARE_EQUAL(enabled, settings->ToJson()["agentPanePrewarmEnabled"].asBool());
         }
     }
 

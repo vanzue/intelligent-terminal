@@ -716,6 +716,35 @@ namespace winrt::TerminalApp::implementation
         return _masterGeneration;
     }
 
+    void SharedWta::UpdateSidebarDiscoveryForRecovery(const bool enabled)
+    {
+        std::lock_guard lock{ _mtx };
+        // This optional switch is always first. Do not search flag values,
+        // which can include arbitrary user-supplied commands or model names.
+        if (!_cachedExtraArgs.empty() && (_cachedExtraArgs.front() == SidebarDiscoveryFlag) != enabled)
+        {
+            if (enabled)
+            {
+                _cachedExtraArgs.emplace(_cachedExtraArgs.begin(), SidebarDiscoveryFlag);
+            }
+            else
+            {
+                _cachedExtraArgs.erase(_cachedExtraArgs.begin());
+            }
+        }
+    }
+
+    bool SharedWta::ClaimStartupHookCheck() noexcept
+    {
+        std::lock_guard lock{ _mtx };
+        if (_standaloneHookCheck || _serviceRequested || !_serviceEnabled || _IsShuttingDownLocked() || _spawnSuppressed)
+        {
+            return false;
+        }
+        _standaloneHookCheck = true;
+        return true;
+    }
+
     bool SharedWta::CanStart() const noexcept
     {
         std::lock_guard lock{ _mtx };
@@ -1030,6 +1059,13 @@ namespace winrt::TerminalApp::implementation
             QuoteAndEscapeCommandlineArg(arg, commandline);
         }
 
+        // This flag only gates startup hook maintenance, not live tracking.
+        // A shell-first launch already owns the check, including on a later restart.
+        if (_standaloneHookCheck && std::ranges::find(extraArgs, L"--no-session-management") == extraArgs.end())
+        {
+            commandline.append(L" --no-session-management");
+        }
+
         STARTUPINFOW si{};
         si.cb = sizeof(si);
         // No stdio inheritance — wta's bytes flow to/from per-pane
@@ -1046,7 +1082,7 @@ namespace winrt::TerminalApp::implementation
 
         // Refresh the current process's PATH from the Windows registry
         // so the master (which inherits our env) sees PATH entries added
-        // after Terminal launched (e.g. WinGet\Links after FRE installs
+        // after Terminal launched (e.g. WinGet\Links after installing
         // copilot). BuildMasterEnvironmentBlock preserves process-only
         // variables (WT_COM_CLSID, etc.) while adding the owned receiver
         // generation without changing Terminal's environment.

@@ -347,8 +347,8 @@ Describe 'Feature: sidebar telemetry' -Tag 'Feature', 'Telemetry', 'SidebarTelem
 
         $trace = Start-TestTelemetryTrace -Directory (Join-Path $script:root 'capture')
         try {
-            $script:app = Start-Terminal -Package Dev -PassFre $true -State @{
-                featureRolloutId = '{00000000-0000-0000-0000-000000000001}'; sidebarRolloutVersion = 1; sidebarRolloutAssignment = 'Sidebar'; sidebarLayoutMigrationCompleted = $true; sidebarIntroductionShown = $true
+            $script:app = Start-Terminal -Package Dev -State @{
+                featureRolloutId = '{00000000-0000-0000-0000-000000000001}'; sidebarRolloutVersion = 1; sidebarRolloutAssignment = 'Sidebar'; sidebarLayoutMigrationCompleted = $true
             } -Settings @{
                 language = 'en-US'; tabLayout = 'horizontal'; confirmOnClose = 'never'
                 defaultProfile = '{f5829e2f-e381-4238-afdd-6f7a9129d409}'
@@ -363,6 +363,8 @@ Describe 'Feature: sidebar telemetry' -Tag 'Feature', 'Telemetry', 'SidebarTelem
                 }
                 sidebarShowAgentsOnly = $false; sidebarShowRecentAgentSessions = $false
                 firstWindowPreference = 'defaultProfile'; startupActions = ''; windowingBehavior = 'useNew'
+                agentPanePrewarmEnabled = $true
+                sidebarSessionAutoDiscoveryEnabled = $true
                 acpAgent = 'custom:sidebar-fixture'; acpCustomCommand = "pwsh -NoProfile -EncodedCommand $encoded"
                 acpModel = ''; autoErrorDetectionEnabled = $false; autoFixEnabled = $false
                 actions = @(

@@ -666,6 +666,35 @@ fn hooks_install_force_is_opt_in() {
 }
 
 #[test]
+fn sidebar_discovery_is_opt_in_and_independent_of_hooks() {
+    let default = Cli::try_parse_from(["wta", "--master", r"\\.\pipe\m"]).unwrap();
+    assert!(!crate::master_config(default).sidebar_session_auto_discovery);
+    let opted_in = Cli::try_parse_from([
+        "wta",
+        "--master",
+        r"\\.\pipe\m",
+        "--sidebar-session-auto-discovery",
+        "--no-session-management",
+    ])
+    .unwrap();
+    let config = crate::master_config(opted_in);
+    assert!(config.sidebar_session_auto_discovery);
+    assert!(!config.session_management_enabled);
+}
+
+#[test]
+fn startup_hook_check_is_a_separate_one_shot_not_a_manual_install() {
+    let check = Cli::try_parse_from(["wta", "hooks", "verify-startup"]).unwrap();
+    assert!(matches!(
+        check.command,
+        Some(Command::Hooks {
+            action: HooksAction::VerifyStartup
+        })
+    ));
+    assert!(Cli::try_parse_from(["wta", "hooks", "verify-startup", "--force"]).is_err());
+}
+
+#[test]
 fn master_session_management_reconciliation_defaults_on_and_can_be_disabled() {
     let default = Cli::try_parse_from(["wta", "--master", r"\\.\pipe\m"]).unwrap();
     assert!(!default.no_session_management);

@@ -166,14 +166,15 @@ exit 124
         $code = "& '$($acp.Replace("'", "''"))' -LogPath '$($script:evidence.Replace("'", "''"))\acp.log' -HistoryPath '$($history.Replace("'", "''"))'"
         $profile = '{' + [guid]::NewGuid().ToString() + '}'
         $script:ownsConfig = $true
-        $script:app = Start-Terminal -Package $env:ITE2E_PACKAGE -PassFre $true -State @{
+        $script:app = Start-Terminal -Package $env:ITE2E_PACKAGE -State @{
             featureRolloutId = '{00000000-0000-0000-0000-000000000001}'
             sidebarRolloutVersion = 1; sidebarRolloutAssignment = 'Sidebar'
-            sidebarLayoutMigrationCompleted = $true; sidebarIntroductionShown = $true
+            sidebarLayoutMigrationCompleted = $true
         } -Settings @{
             language = 'en-US'; tabLayout = 'vertical'; startupActions = ''
             firstWindowPreference = 'defaultProfile'; windowingBehavior = 'useNew'
             agentSessionManagementEnabled = $false; autoErrorDetectionEnabled = $false; autoFixEnabled = $false
+            sidebarSessionAutoDiscoveryEnabled = $true # Exercise ACP inference independently of hooks.
             acpAgent = 'custom:sessions-off-fixture'
             acpCustomCommand = 'pwsh -NoProfile -EncodedCommand ' + [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))
             actions = @(@{ command = 'restartConnection'; keys = 'ctrl+alt+shift+r' })

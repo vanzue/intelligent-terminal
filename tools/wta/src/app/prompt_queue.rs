@@ -643,10 +643,6 @@ impl App {
             tab.prompt_queue.insert(item);
         }
         tab.discard_input();
-        if self.show_welcome_hint {
-            self.show_welcome_hint = false;
-            set_welcome_shown_in_state();
-        }
         self.dispatch_prompt_queues();
         self.notify_queued_input(&tab_id, request_id);
     }
@@ -1051,6 +1047,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cold_diagnostics_require_the_owning_helper_and_explicit_demand() {
+        let _locale = crate::test_support::lock_locale();
+        for (mode, enabled, expected) in [
+            ("detected", true, None),
+            ("automatic", false, None),
+            ("automatic", true, Some(RequestKind::AutomaticFix)),
+            ("manual", false, Some(RequestKind::ManualFix)),
+        ] {
+            let (mut app, _rx) = app();
+            app.owner_tab_id = Some("queue-tab".into());
+            app.window_id = Some("window".into());
+            app.pane_id = Some("helper".into());
+            app.autofix_enabled = enabled;
+            app.state = ConnectionState::Connecting("agent".into());
+            let channel = Arc::new(AdmissionCaptureChannel::new(false));
+            app.shell_mgr = Arc::new(ShellManager::new().with_wt_channel(channel.clone()));
+            let event = |tab: &str, window: &str, helper: &str| AppEvent::WtEvent {
+                method: "autofix_startup".into(),
+                pane_id: "source".into(),
+                tab_id: Some(tab.into()),
+                params: serde_json::json!({
+                    "window_id": window, "helper_pane_id": helper, "exit_code": 7,
+                    "mode": mode, "awaiting_prompt": false,
+                }),
+            };
+            for wrong_owner in [
+                event("other", "window", "helper"),
+                event("queue-tab", "other", "helper"),
+                event("queue-tab", "window", "previous"),
+            ] {
+                app.handle_event_and_capture(wrong_owner).await;
+                assert!(matches!(
+                    app.current_tab().autofix.bar_snapshot,
+                    AutofixBarSnapshot::Idle
+                ));
+            }
+            // Duplicate subscription notifications must not accept a second fix.
+            for _ in 0..2 {
+                app.handle_event_and_capture(event("queue-tab", "window", "helper"))
+                    .await;
+            }
+            let tab = app.current_tab();
+            assert!(tab.autofix.trigger_echo_pane.is_none());
+            assert_eq!(
+                channel.requests.load(Ordering::Relaxed),
+                usize::from(expected.is_some())
+            );
+            assert_eq!(
+                tab.prompt_queue.entries.front().map(|entry| entry.kind),
+                expected
+            );
+            if expected.is_none() {
+                assert!(matches!(
+                    tab.autofix.bar_snapshot,
+                    AutofixBarSnapshot::Detected { .. }
+                ));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn autofix_admission_awaits_capture_even_while_dispatch_is_blocked() {
         let _locale = crate::test_support::lock_locale();
         for kind in [
@@ -1394,7 +1451,6 @@ mod tests {
                         continue;
                     }
                     let (mut app, mut rx) = app();
-                    app.show_welcome_hint = false;
                     app.source_session_id = Some("source".into());
                     match gate {
                         "connecting" => app.state = ConnectionState::Connecting("startup".into()),
@@ -1438,7 +1494,6 @@ mod tests {
     fn preparation_preserves_followers_and_tracks_dispatch_barriers() {
         let _locale = crate::test_support::lock_locale();
         let (mut app, mut rx) = app();
-        app.show_welcome_hint = false;
         app.source_session_id = Some("source".into());
         enter(&mut app, "/fix investigate");
         assert_eq!(queued_info_count(&app), 0);
@@ -1608,7 +1663,6 @@ mod tests {
         ] {
             for automatic in [false, true] {
                 let (mut app, mut rx) = app();
-                app.show_welcome_hint = false;
                 app.autofix_enabled = automatic;
                 let notification = WtNotification {
                     severity: WtEventSeverity::Actionable,
@@ -1700,7 +1754,6 @@ mod tests {
             for with_image in [false, true] {
                 for completed in [false, true] {
                     let (mut app, mut rx) = app();
-                    app.show_welcome_hint = false;
                     app.source_session_id = Some("original-source".into());
                     let tab = app.current_tab_mut();
                     tab.replace_input(input.into());

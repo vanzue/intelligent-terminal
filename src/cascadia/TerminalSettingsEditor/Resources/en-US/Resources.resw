@@ -635,7 +635,7 @@
   </data>
   <data name="Globals_TabLayoutVertical.Content" xml:space="preserve">
     <value>Sidebar</value>
-    <comment>An option to choose from for the "tab layout" setting. When selected, tabs run down the left side of the window in a resizable sidebar. Use the same translation as FreOverlay_TabModeSidebar in TerminalApp.</comment>
+    <comment>An option to choose from for the "tab layout" setting. When selected, tabs run down the left side of the window in a resizable sidebar.</comment>
   </data>
   <data name="Globals_Theme.Header" xml:space="preserve">
     <value>Application Theme</value>
@@ -821,6 +821,18 @@ Alt+Shift+/ enter a prompt; Alt+Shift+B launch without an initial prompt.</value
     <value>Error detection</value>
     <comment>Automation name for the Error detection dropdown in the AI agents settings page.</comment>
   </data>
+  <data name="AIAgents_SidebarShowRecentAgentSessions.Header" xml:space="preserve"><value>Show recent agent sessions in the sidebar</value></data>
+  <data name="AIAgents_SidebarShowRecentAgentSessions.HelpText" xml:space="preserve"><value>Include recent sessions in the vertical tab sidebar and its search results. This does not enable automatic discovery.</value></data>
+  <data name="AIAgents_ShowAgentBottomBar.Header" xml:space="preserve"><value>Show the AI assistant toolbar</value></data>
+  <data name="AIAgents_ShowAgentBottomBar.HelpText" xml:space="preserve"><value>Show assistant controls, error hints and usage below the terminal. Keyboard shortcuts work even when the toolbar is hidden.</value></data>
+  <data name="AIAgents_SidebarSessionAutoDiscovery.Header" xml:space="preserve">
+    <value>Automatically discover past sessions</value>
+    <comment>Toggle for background discovery of AI agent conversations in the sidebar.</comment>
+  </data>
+  <data name="AIAgents_SidebarSessionAutoDiscovery.HelpText" xml:space="preserve">
+    <value>Start available agents in the background to keep session history in the sidebar up to date. This may use the network.</value>
+    <comment>This setting is independent of tracking live agent sessions.</comment>
+  </data>
   <data name="AIAgents_SessionManagement.Header" xml:space="preserve">
     <value>Sessions</value>
     <comment>Title for the setting that controls agent session tracking.</comment>
@@ -833,11 +845,19 @@ Alt+Shift+/ enter a prompt; Alt+Shift+B launch without an initial prompt.</value
   <data name="AIAgents_ShowTokenUsageAndCost.HelpText" xml:space="preserve"><value>Show remaining context and session cost when available</value><comment>Supplementary description for the usage visibility setting. Session cost is reported for the active AI session. Keep 'session cost' generic and do not add a specific unit. Either value may be unavailable.</comment></data>
   <data name="AIAgents_RenderAgentMarkdown.Header" xml:space="preserve">
     <value>Markdown formatting</value>
-    <comment>{Locked="Markdown"} Title of the AI agent reply-formatting toggle, shared by Settings and first-run setup. Markdown is a markup format name.</comment>
+    <comment>{Locked="Markdown"} Title of the AI agent reply-formatting toggle. Markdown is a markup format name.</comment>
   </data>
   <data name="AIAgents_RenderAgentMarkdown.HelpText" xml:space="preserve">
     <value>Format agent replies after streaming stops, including replies in saved history.</value>
-    <comment>Description of the reply-formatting toggle, shared by Settings and first-run setup. Only AI agent replies are formatted; live text stays literal. Stopped replies include completed, canceled, or failed responses. History means saved conversations, not shell command history.</comment>
+    <comment>Description of the reply-formatting toggle. Only AI agent replies are formatted; live text stays literal. Stopped replies include completed, canceled, or failed responses. History means saved conversations, not shell command history.</comment>
+  </data>
+  <data name="AIAgents_AgentPanePrewarm.Header" xml:space="preserve">
+    <value>Preload the AI assistant</value>
+    <comment>Toggle for starting the assistant in the background when a terminal tab opens. Does not show the pane.</comment>
+  </data>
+  <data name="AIAgents_AgentPanePrewarm.HelpText" xml:space="preserve">
+    <value>Start a session in the background for each new tab. Turn this off to wait until you open the assistant or request a fix.</value>
+    <comment>Describes the resource trade-off of preparing an AI assistant session in each new terminal tab.</comment>
   </data>
   <data name="AIAgents_PanePosition.Header" xml:space="preserve">
     <value>Pane position</value>
@@ -851,19 +871,19 @@ In this context, "agent" refers to an AI agent (e.g. Copilot, Claude, Gemini), n
   </data>
   <data name="AIAgents_PanePosition_Bottom" xml:space="preserve">
     <value>Bottom</value>
-    <comment>Value shown in the agent pane position dropdown (selects which side of the terminal the agent pane opens on). Translation should match the existing FreOverlay_PanePositionBottom string used in the first-run experience.</comment>
+    <comment>Value shown in the agent pane position dropdown (selects which side of the terminal the agent pane opens on).</comment>
   </data>
   <data name="AIAgents_PanePosition_Right" xml:space="preserve">
     <value>Right</value>
-    <comment>Value shown in the agent pane position dropdown (selects which side of the terminal the agent pane opens on). Translation should match the existing FreOverlay_PanePositionRight string used in the first-run experience.</comment>
+    <comment>Value shown in the agent pane position dropdown (selects which side of the terminal the agent pane opens on).</comment>
   </data>
   <data name="AIAgents_PanePosition_Top" xml:space="preserve">
     <value>Top</value>
-    <comment>Value shown in the agent pane position dropdown (selects which side of the terminal the agent pane opens on). Translation should match the existing FreOverlay_PanePositionTop string used in the first-run experience.</comment>
+    <comment>Value shown in the agent pane position dropdown (selects which side of the terminal the agent pane opens on).</comment>
   </data>
   <data name="AIAgents_PanePosition_Left" xml:space="preserve">
     <value>Left</value>
-    <comment>Value shown in the agent pane position dropdown (selects which side of the terminal the agent pane opens on). Translation should match the existing FreOverlay_PanePositionLeft string used in the first-run experience.</comment>
+    <comment>Value shown in the agent pane position dropdown (selects which side of the terminal the agent pane opens on).</comment>
   </data>
   <data name="AIAgents_YoloMode.Header" xml:space="preserve">
     <value>Automatic approval</value>
@@ -3117,14 +3137,6 @@ In this context, "agent" refers to an AI agent (e.g. Copilot, Claude, Gemini), n
   <data name="Actions_SplitTypeProfile.Content" xml:space="preserve">
     <value>Use profile split preference</value>
     <comment>Split action mode that uses the current profile's configured split target, or duplicates the profile when no target is configured.</comment>
-  </data>
-  <data name="AgentProfilesIntroductionTitle.Text" xml:space="preserve">
-    <value>Agent profiles added automatically</value>
-    <comment>Title of a one-time guide next to Profiles in Settings. Profiles are terminal launch configurations, not user accounts.</comment>
-  </data>
-  <data name="AgentProfilesIntroductionDescription.Text" xml:space="preserve">
-    <value>Terminal automatically adds your installed agent CLIs as profiles. Open one from the new tab menu to get started.</value>
-    <comment>Explains automatically generated profiles for installed AI command-line tools. The new tab menu is the dropdown beside the new tab button. {Locked="Terminal"}</comment>
   </data>
   <data name="AIAgents_ComplianceInfo.Message" xml:space="preserve">
     <value>The choice of agent and model is entirely yours. You are responsible for validating that your choice is appropriate for use in your region.</value>

@@ -3,6 +3,7 @@
 
 #pragma once
 #include "Pane.h"
+#include "AutofixState.h"
 #include "ColorPickupFlyout.h"
 #include "../RichTabProvider/ProviderBroker.h"
 #include "Tab.h"
@@ -174,7 +175,15 @@ namespace winrt::TerminalApp::implementation
         // original orientation.
         bool RestoreStashedAgentPane(winrt::Microsoft::Terminal::Settings::Model::SplitDirection direction);
         bool HasStashedAgentPane() const;
-        void SuppressAgentPrewarm() noexcept { _agentPrewarmSuppressed = true; }
+        void SuppressAgentPrewarm() noexcept
+        {
+            _agentPrewarmSuppressed = true;
+            _coldDiagnostic.reset();
+        }
+        auto& ColdDiagnostic() noexcept { return _coldDiagnostic; }
+        // Dismissing the overlay never cancels analysis or disables the shortcut.
+        bool AutofixHintDismissed() const noexcept { return _autofixHintDismissed; }
+        void AutofixHintDismissed(bool value) noexcept { _autofixHintDismissed = value; }
         void AllowAgentPrewarm() noexcept { _agentPrewarmSuppressed = false; }
         bool AgentPrewarmSuppressed() const noexcept { return _agentPrewarmSuppressed; }
 
@@ -420,6 +429,8 @@ namespace winrt::TerminalApp::implementation
         bool _iconHidden{ false };
         bool _changingActivePane{ false };
         bool _agentPrewarmSuppressed{ false };
+        std::optional<::TerminalApp::Autofix::ColdDiagnostic> _coldDiagnostic;
+        bool _autofixHintDismissed{ false };
 
         winrt::hstring _stableId{};
         bool _keepRunning{ false };

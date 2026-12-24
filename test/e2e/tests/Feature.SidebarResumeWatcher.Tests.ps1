@@ -83,10 +83,11 @@ Describe 'Feature: Sidebar resume watcher' -Tag @('Feature', 'SidebarResumeWatch
         New-Item -ItemType Directory -Path (Join-Path $script:sandboxHome '.copilot\session-state') -Force | Out-Null
         $profileId = '{907421A8-B17A-469F-8837-9FC25EE81151}'
         $script:app = Start-Terminal -Package $script:package -TimeoutSec 90 -State @{
-            sidebarLayoutMigrationCompleted = $true; sidebarIntroductionShown = $true
+            sidebarLayoutMigrationCompleted = $true
         } -Settings @{
             language = 'en-US'; tabLayout = 'vertical'; tabLayoutVerticalWidth = 420
             sidebarShowRecentAgentSessions = $true
+            sidebarSessionAutoDiscoveryEnabled = $true
             acpAgent = 'copilot'; autoFixEnabled = $false
             startupActions = ''; firstWindowPreference = 'defaultProfile'; windowingBehavior = 'useNew'
             defaultProfile = $profileId; 'warning.confirmOnClose' = 'never'; actions = @()

@@ -10,6 +10,7 @@
 
 #include "pch.h"
 #include "TerminalPage.h"
+#include "AppLogic.h"
 #include "ContentManager.h"
 #include "../inc/AgentRegistry.h"
 #include "../inc/AgentPaneRestore.h"
@@ -104,9 +105,14 @@ namespace winrt::TerminalApp::implementation
     // - existingConnection: An optional connection that is already established to a PTY
     //   for this tab to host instead of creating one.
     //   If not defined, the tab will create the connection.
-    HRESULT TerminalPage::_OpenNewTab(const INewContentArgs& newContentArgs, bool openInBackground)
+    // - createdTab: Optional local result. Elevation may succeed without creating a tab here.
+    HRESULT TerminalPage::_OpenNewTab(const INewContentArgs& newContentArgs, bool openInBackground, winrt::com_ptr<Tab>* createdTab)
     try
     {
+        if (createdTab)
+        {
+            *createdTab = nullptr;
+        }
         if (const auto& newTerminalArgs{ newContentArgs.try_as<NewTerminalArgs>() })
         {
             const auto profile{ _settings.GetProfileForArgs(newTerminalArgs) };
@@ -130,7 +136,12 @@ namespace winrt::TerminalApp::implementation
 
         // This call to _MakePane won't return nullptr, we already checked that
         // case above with the _maybeElevate call.
-        return _CreateNewTabFromPane(_MakePane(newContentArgs, nullptr), -1, openInBackground) ? S_OK : S_FALSE;
+        const auto tab = _CreateNewTabFromPane(_MakePane(newContentArgs, nullptr), -1, openInBackground);
+        if (createdTab && tab)
+        {
+            *createdTab = _GetTabImpl(tab);
+        }
+        return tab ? S_OK : S_FALSE;
     }
     CATCH_RETURN();
 
@@ -142,24 +153,6 @@ namespace winrt::TerminalApp::implementation
     void TerminalPage::_InitializeTab(winrt::com_ptr<Tab> newTabImpl, uint32_t insertPosition, bool openInBackground)
     {
         newTabImpl->Initialize();
-
-        if (_pendingNewTabLoadSession)
-        {
-            auto pending = std::move(*_pendingNewTabLoadSession);
-            _pendingNewTabLoadSession.reset();
-            newTabImpl->SuppressAgentPrewarm();
-            if (!pending.agentId.empty())
-            {
-                newTabImpl->SetAgentOverride(
-                    pending.agentId,
-                    pending.agentModel,
-                    {},
-                    pending.agentSource,
-                    pending.agentWslDistro,
-                    Tab::AgentOverrideOrigin::Restore);
-            }
-            _pendingLoadSessions[newTabImpl->StableId()] = std::move(pending);
-        }
 
         // If insert position is not passed, calculate it
         if (insertPosition == -1)
@@ -362,18 +355,8 @@ namespace winrt::TerminalApp::implementation
             _tabContent.Children().Append(content);
         }
 
-        // Per-tab model: pre-warm a stashed agent pane on every new terminal
-        // tab. The helper conpty child is spawned but the pane is immediately
-        // stashed via `Tab::StashAgentPane`, so the user only sees the
-        // terminal pane. Toggling the agent pane (`Ctrl+Shift+.` /
-        // `Ctrl+Shift+/` / bottom-bar button) is just a stash/restore.
-        // The point of pre-warming is autofix: autofix routes through the
-        // agent helper, and gating it on "user has opened the pane at least
-        // once" silently broke autofix on every fresh tab. With pre-warm,
-        // autofix works on every tab from the moment the tab opens.
-        //
-        // Defer the spawn so tab initialization is not blocked on conpty and
-        // helper startup.
+        // Transfer wiring and CLI tracking run even when the user disables
+        // the per-tab helper and ACP session prewarm.
         if (auto dispatcher = winrt::Windows::System::DispatcherQueue::GetForCurrentThread())
         {
             auto weakSelf = get_weak();
@@ -381,8 +364,8 @@ namespace winrt::TerminalApp::implementation
             // Read now, not in the callback: by the time the low-priority tick
             // runs, the replay may have finished even though this tab's own
             // agent pane is still queued behind it.
-            const auto deferPrewarm =
-                _startupActionReplayDepth > 0 || _pendingFreEnsureAgentPaneVisible;
+            const auto prewarm = _settings.GlobalSettings().AgentPanePrewarmEnabled();
+            const auto deferPrewarm = prewarm && _startupActionReplayDepth > 0;
             if (deferPrewarm)
             {
                 // Queue synchronously. The low-priority callback below runs
@@ -390,7 +373,7 @@ namespace winrt::TerminalApp::implementation
                 // batch, so recording there would miss them entirely.
                 _tabsAwaitingPrewarm.emplace_back(make_weak(newTabImpl));
             }
-            auto initializeDeferred = [weakSelf, weakTab, deferPrewarm]() {
+            auto initializeDeferred = [weakSelf, weakTab, prewarmHere = prewarm && !deferPrewarm]() {
                 const auto self = weakSelf.get();
                 const auto tabImplCom = weakTab.get();
                 if (!self || !tabImplCom || !self->_GetTabIndex(*tabImplCom))
@@ -450,36 +433,30 @@ namespace winrt::TerminalApp::implementation
                     self->_RaiseProtocolEvent("tab_renamed", params);
                 });
 
-                // CLI tracking is a background consumer even if this tab
-                // suppresses assistant pre-warm or restores only shell panes.
-                if (self->_settings.GlobalSettings().EffectiveAgentSessionManagementEnabled())
+                // Ordinary shells don't own sessions. Agent profiles, restores,
+                // helpers and incoming hooks request the service at their source.
+                const auto globals = self->_settings.GlobalSettings();
+                if (globals.SidebarSessionAutoDiscoveryEnabled())
                 {
                     self->_EnsureSharedWtaService();
                 }
 
-                // Pre-warm a stashed agent pane on this tab so the helper is
-                // running from the start (autofix needs it). A transferred
-                // pane keeps its existing helper and skips this path, and a
-                // tab created while a startup batch is replaying skips it so a
-                // blank pre-warm cannot race the agent pane that batch is
-                // about to restore — `_PrewarmAgentPanesAfterStartup` covers
-                // whatever the replay left without one.
-                if (deferPrewarm)
-                {
-                    _agentPaneLog(
-                        std::string{ "_InitializeTab(deferred): startup replay owns the agent pane for tab " } +
-                        winrt::to_string(newTabId));
-                }
-                else if (agentLeavesSeen == 0 && !tabImplCom->AgentPrewarmSuppressed())
-                {
-                    _agentPaneLog(
-                        std::string{ "_InitializeTab(deferred): pre-warming stashed agent pane on tab " } +
-                        winrt::to_string(newTabId));
-                    self->_AutoCreateHiddenAgentPaneShared(tabImplCom, /*intoSessionsView*/ false, /*autoStash*/ true);
-                }
-                else
+                // Never race an explicit restore, transfer or first use. A
+                // settings reload may also have disabled queued prewarming.
+                if (agentLeavesSeen != 0)
                 {
                     self->_UpdateBottomBarState();
+                }
+                else if (prewarmHere)
+                {
+                    self->_TryPrewarmAgentPane(tabImplCom);
+                }
+
+                // Don't require a first hook in order to install the first hook.
+                if (globals.EffectiveAgentSessionManagementEnabled() && AppLogic::Current() &&
+                    SharedWta::Instance().ClaimStartupHookCheck())
+                {
+                    self->_ReconcileAgentHooksAsync(AgentHooksReconciliationScope::Startup, {});
                 }
             };
             if (_receivingContentTransfer)
@@ -569,13 +546,6 @@ namespace winrt::TerminalApp::implementation
     // - Handle changes in tab layout.
     void TerminalPage::_UpdateTabView()
     {
-        if (!_freChromeVisible)
-        {
-            _tabRow.Visibility(Visibility::Collapsed);
-            _tabStrip.Visibility(Visibility::Collapsed);
-            return;
-        }
-
         if (_isVerticalLayout)
         {
             const auto railVisible = !_isInFocusMode &&
@@ -2283,6 +2253,12 @@ namespace winrt::TerminalApp::implementation
             // (helper state diverged from local cache).
             if (auto tabImplForNotify = _GetTabImpl(tab))
             {
+                // A shell-only tab has no helper to send a projection. Clear
+                // the previous tab's highlights, usage and diagnostics now.
+                if (!_settings.GlobalSettings().ShowAgentBottomBar() || !tabImplForNotify->FindAgentPaneContent())
+                {
+                    _UpdateBottomBarState();
+                }
                 _NotifyAgentTabChanged(tabImplForNotify->StableId());
             }
 

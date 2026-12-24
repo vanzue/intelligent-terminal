@@ -13,15 +13,15 @@ Describe 'Feature: Autofix detected action routing' -Tag 'Feature' {
         $invocation = "& '$($fixture.Replace("'", "''"))' -LogPath '$($script:requestLog.Replace("'", "''"))'"
         $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($invocation))
         $command = "pwsh -NoProfile -EncodedCommand $encoded"
-        $script:app = Start-Terminal -Package (Get-ItTestPackage) -PassFre $true -State @{
+        $script:app = Start-Terminal -Package (Get-ItTestPackage) -State @{
             featureRolloutId = '{00000000-0000-0000-0000-000000000001}'
             sidebarRolloutVersion = 1
             sidebarRolloutAssignment = 'Sidebar'
             sidebarLayoutMigrationCompleted = $true
-            sidebarIntroductionShown = $true
         } -Settings @{
             language = 'en-US'
             tabLayout = 'vertical'
+            showAgentBottomBar = $true
             acpAgent = 'custom:autofix-routing-fixture'
             acpCustomCommand = $command
             acpModel = ''
@@ -133,5 +133,27 @@ Describe 'Feature: Autofix detected action routing' -Tag 'Feature' {
         Start-Sleep -Seconds 3
         (Get-RoutingPromptCount $a) | Should -Be 1
         (Get-RoutingPromptCount $b) | Should -Be 1
+    }
+
+    It 'A cold tab detects a failure without a session and hands off exactly one requested fix' {
+        $existing = @(Get-AgentPaneSessions -App $script:app).PaneSessionId
+        $shell = New-WtTab -App $script:app -Command 'pwsh.exe -NoLogo -NoExit' -Title 'cold-autofix'
+        Set-WtPaneFocus -App $script:app -SessionId $shell.session_id
+        $listener = Start-WtEventListener -App $script:app -WaitForReady
+        try {
+            Invoke-RunCommand -App $script:app -SessionId $shell.session_id -Command "throw 'cold-failure'" | Out-Null
+            Wait-WtCommandFailure -Listener $listener -PaneId $shell.session_id -TimeoutSec 20 | Out-Null
+            Wait-UiElement -App $script:app -Selector 'DiagnosticsButton' -TimeoutSec 15 | Out-Null
+            @(Get-AgentPaneSessions -App $script:app) | Should -HaveCount $existing.Count
+            Invoke-UiElement -App $script:app -Selector 'DiagnosticsButton' | Out-Null
+            $agent = Wait-NewAgentPaneSession -App $script:app -ExcludePaneSessionId $existing -TimeoutSec 40
+            $target = [pscustomobject]@{ Shell = $shell; Agent = $agent }
+            Wait-Until -TimeoutSec 30 -Because 'the new helper admits the initial fix' -Condition {
+                (Get-RoutingPromptCount $target) -gt 0
+            } | Out-Null
+            (Get-RoutingPromptCount $target) | Should -Be 1
+            @(Get-AgentPaneSessions -App $script:app) | Should -HaveCount ($existing.Count + 1)
+        }
+        finally { Stop-WtEventListener -Listener $listener }
     }
 }

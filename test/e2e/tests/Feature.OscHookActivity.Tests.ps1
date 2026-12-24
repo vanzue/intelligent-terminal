@@ -93,14 +93,15 @@ Describe 'Feature: native hook and OSC activity arbitration' -Tag @('Feature', '
             $script:originalEnvironment[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
             [Environment]::SetEnvironmentVariable($key, $isolated[$key], 'Process')
         }
-        $script:app = Start-Terminal -Package $script:package -PassFre $true -TimeoutSec 90 -State @{
+        $script:app = Start-Terminal -Package $script:package -TimeoutSec 90 -State @{
             featureRolloutId = '{00000000-0000-0000-0000-000000000001}'
             sidebarRolloutVersion = 1; sidebarRolloutAssignment = 'Sidebar'
-            sidebarLayoutMigrationCompleted = $true; sidebarIntroductionShown = $true
+            sidebarLayoutMigrationCompleted = $true
         } -Settings @{
             language = 'en-US'; tabLayout = 'vertical'; tabLayoutVerticalWidth = 500
             agentSessionManagementEnabled = $true; autoErrorDetectionEnabled = $false; autoFixEnabled = $false
             startupActions = ''; firstWindowPreference = 'defaultProfile'; windowingBehavior = 'useNew'
+            sidebarShowRecentAgentSessions = $true # The fixture queries the registry before the first hook.
             acpAgent = 'custom:osc-hook-fixture'
             acpCustomCommand = "`"$script:pwsh`" -NoProfile -EncodedCommand " +
                 [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($code))

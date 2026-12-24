@@ -118,6 +118,7 @@ impl App {
                 "method": "pane_agent_session_changed",
                 "params": {
                     "event": "restore_bindings_requested",
+                    "helper_pane_id": self.pane_id.as_deref(),
                     "tab_id": self.owner_tab_id.as_deref()?,
                     "window_id": self.window_id.as_deref()?
                 }
@@ -1306,16 +1307,12 @@ impl App {
                     self.mode = AppMode::Chat;
                     self.setup = None;
                 }
-                // Show welcome hint on first-ever connect (persisted in state.json).
                 // The disclaimer card is pushed as a `ChatMessage::Disclaimer`
                 // on every agent-pane startup that lands on an empty chat (no
                 // prior completed turns and no other in-flight messages), so
                 // a session restored with history doesn't get a disclaimer
                 // injected on top. Once shown it's allowed to be cleared by
                 // a subsequent turn — the next startup re-pushes it.
-                if !welcome_shown_in_state() && !self.resume_in_flight() {
-                    self.show_welcome_hint = true;
-                }
                 // Bind the startup session to whichever tab we own.
                 let bind_tab = self
                     .owner_tab_id
@@ -2837,14 +2834,9 @@ impl App {
                     auth_status = ?result.auth_status,
                     "preflight result received"
                 );
-                self.initial_preflight_completed = true;
                 if !result.all_passed() {
                     self.show_preflight_setup(result);
-                    if !self.try_start_automatic_agent_install() {
-                        self.auto_install_selected_agent = false;
-                    }
-                } else {
-                    self.auto_install_selected_agent = false;
+                    self.try_start_automatic_agent_install();
                 }
             }
             AppEvent::AgentReconnectPreflightComplete {
@@ -3154,37 +3146,6 @@ impl App {
                     return;
                 }
 
-                if method == "fre_auto_install_selected_agent" {
-                    let targets_this_helper = tab_id
-                        .as_deref()
-                        .is_some_and(|target| self.agent_routing_tab_id() == Some(target));
-                    if !targets_this_helper
-                        || !matches!(
-                            self.current_agent_source,
-                            crate::agent_source::AgentSource::Host
-                        )
-                        || !self.current_agent_id.eq_ignore_ascii_case("copilot")
-                    {
-                        return;
-                    }
-                    if self.pending_agent_install.is_some()
-                        || self.setup.as_ref().is_some_and(SetupState::is_busy)
-                    {
-                        self.auto_install_selected_agent = false;
-                        return;
-                    }
-                    self.auto_install_selected_agent = true;
-                    if self.try_start_automatic_agent_install() {
-                        tracing::info!(
-                            target: "preflight",
-                            "starting one-shot FRE-requested agent installation"
-                        );
-                    } else if self.initial_preflight_completed {
-                        self.auto_install_selected_agent = false;
-                    }
-                    return;
-                }
-
                 if method == "wt_listener_ready" || method == "restore_bindings_available" {
                     // Availability is scoped to the owning helper. A missed
                     // notification is covered by the next real subscription.
@@ -3309,6 +3270,11 @@ impl App {
                     if suggested.is_some() {
                         self.emit_autofix_state_cleared(&active);
                     }
+                    return;
+                }
+
+                if method == "autofix_startup" {
+                    self.handle_startup_diagnostic(&pane_id, tab_id.as_deref(), &params);
                     return;
                 }
 
@@ -3953,10 +3919,6 @@ impl App {
                     if tab_id == self.active_tab_key() {
                         self.project_active_tab_state();
                     }
-                    // A resume can be requested after the connect that already
-                    // decided this was a first run. Retract the hint rather
-                    // than paint it over a conversation being restored.
-                    self.show_welcome_hint = false;
                     self.project_tab_state(tab_id);
                     let request = LoadSessionForTab {
                         tab_id: tab_id.to_string(),
@@ -4120,12 +4082,6 @@ impl App {
                         );
                         match view_str {
                             "sessions" | "agents" => {
-                                // User entered session management (via shortcut or UI) —
-                                // permanently dismiss the welcome hint.
-                                if self.show_welcome_hint {
-                                    self.show_welcome_hint = false;
-                                    set_welcome_shown_in_state();
-                                }
                                 self.open_agents_view_for_tab(target_tab.clone());
                             }
                             "chat" => {

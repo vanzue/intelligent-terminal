@@ -41,8 +41,21 @@ agent CLI. **N panes ⇒ N helpers + 1 master + 1 agent CLI.**
 
 ### Process-owned background service
 
-`SharedWta` starts the master on first assistant, CLI-tracking, or session-list
-demand. Once started, the master belongs to the Terminal process, not to the
+`SharedWta` starts the master on first assistant, delegation, native agent
+profile, resume, live agent hook, or session-list demand. Background discovery
+and prewarming count as demand. Ordinary Rich Tab reads and local error detection
+do not. With Sessions enabled, a shell-only launch claims a single, job-owned
+`wta hooks verify-startup` pass instead of starting a persistent listener just
+to install hooks. A later master skips the duplicate maintenance pass.
+
+The host orders hook delivery and master subscription under the COM fan-out
+lock. Until the listener subscribes, a bounded FIFO retains recent pane hooks
+and matching retirements (at most 64 events, 512 KiB, 15 seconds of replay).
+Only the master child listener receives the backlog; other subscribers still
+see live events once. History discovery is not involved. Hookless file events
+only supplement sessions with existing ownership, not arbitrary shell commands.
+
+Once started, the master belongs to the Terminal process, not to the
 set of assistant panes. Closing the last helper retires its ACP sessions but
 does not stop CLI tracking or global status aggregation. Hiding an assistant
 only stashes its pane: its helper, ACP session, and chat history remain intact.
@@ -62,8 +75,9 @@ members of the master job.
 
 Policy stops the service only when no built-in agents, custom agents, or
 session hooks remain allowed. Re-enabling policy permits on-demand startup;
-it cannot undo final process shutdown. ACP pool warming and history refresh
-retain their existing policies and are separate from master lifetime.
+it cannot undo final process shutdown. Background ACP pool warming and history
+refresh are opt-in via `sidebarSessionAutoDiscoveryEnabled` and are separate
+from master lifetime and agent-pane prewarming.
 
 ### Non-activating hook delivery
 
@@ -395,6 +409,21 @@ First agent-pane request anywhere in Terminal:
 
 #### Helper spawn (per pane)
 
+`agentPanePrewarmEnabled` defaults to `false`. A normal shell tab has no
+agent pane, helper, or ACP session until an open, focus, resume or fix request.
+SharedWta's background history discovery is separate: initializing a pooled
+CLI isn't a `session/new`. When opted in, only eligible new tabs get a stashed
+helper; disabling prewarm cancels queued work, not existing sessions.
+
+Before first use, a failed command can show the Detected hint without a
+master or helper. With the toolbar off the same action appears over the
+terminal, not in a new layout row. Dismissing it does not clear the shortcut
+or cancel analysis. The tab stores only the source pane ID, exit code and prompt/activation
+state. A manual fix opens chat; automatic suggestions start a stashed helper.
+The helper's `restore_bindings_requested` signals listener readiness. The host
+hands off the current diagnostic once via `autofix_startup`, scoped to the
+window, tab and helper pane. It never replays the original shell event.
+
 ```
 Per agent pane:
  ├─ ConptyConnection with cmdline:
@@ -415,13 +444,12 @@ Per agent pane:
  ├─ helper opens named pipe to master
  │   └─ sends ACP `initialize` (handshake — master responds with cached
  │       initialize state)
- │   └─ sends ACP `session/new` lazily when the first prompt is submitted
- │       (or eagerly if --eager-session is set)
+ │   └─ requests `session/new` for a fresh pane or `session/load` for resume
  │
- └─ helper renders welcome screen; awaits user input
+ └─ helper renders chat; awaits user input
 ```
 
-#### Per-tab session creation (first prompt)
+#### Per-tab prompt dispatch
 
 ```
 User types a prompt, hits Enter:
@@ -1015,8 +1043,8 @@ work:
   (`OnAgentStateChanged`) updates from `agent_state_changed`. Cross-
   tab and cross-window leaks are gated by the `tab_id` / `window_id`
   filters described in §7.
-- **Pre-warming**: not implemented. First user toggle creates the
-  helper on demand.
+- **Pre-warming** is opt-in via `agentPanePrewarmEnabled`. The default is
+  on-demand creation as described under “Helper spawn”.
 
 ### Z-R9. Provider-native Yolo mode
 

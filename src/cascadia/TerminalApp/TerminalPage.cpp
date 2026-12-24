@@ -57,8 +57,6 @@
 #include "App.h"
 #include "AppLogic.h"
 #include "DebugTapConnection.h"
-#include "FreOverlay.h"
-#include "FreLayoutMetrics.h"
 #include "../inc/AgentPaneRestore.h"
 #include "../inc/WindowPersistence.h"
 #include "MarkdownPaneContent.h"
@@ -333,12 +331,6 @@ namespace winrt::TerminalApp::implementation
         winrt::get_self<implementation::ContentManager>(_manager)->KeepRunningTabsChanged(_keepRunningTabsChangedToken);
         winrt::get_self<implementation::ContentManager>(_manager)->PaneWindowChanged(_paneWindowChangedToken);
         winrt::get_self<implementation::ContentManager>(_manager)->AgentCompletionChanged(_agentCompletionChangedToken);
-        _sidebarIntroductionShuttingDown = true;
-        _ReleaseSidebarIntroduction(false);
-        if (_sidebarIntroductionTimer)
-        {
-            _sidebarIntroductionTimer.Stop();
-        }
         _StopSidebarHistoryRefreshTimer();
         if constexpr (Feature_RichTabProviders::IsEnabled())
         {
@@ -421,14 +413,6 @@ namespace winrt::TerminalApp::implementation
         const auto requestedTabLayout = settings.GlobalSettings().TabLayout();
         _settings = settings;
         _SyncNativeAgentStatusMode();
-        if (!firstLoad)
-        {
-            if (const auto overlay = FreOverlayElement();
-                overlay && overlay.Visibility() == Visibility::Visible)
-            {
-                overlay.UpdateSettings(_settings);
-            }
-        }
         if (!firstLoad && needRefreshUI)
         {
             const auto generation =
@@ -456,7 +440,7 @@ namespace winrt::TerminalApp::implementation
         //
         // Fires on first-load AND whenever EffectiveAutoErrorDetectionEnabled
         // changes between settings reloads. This handles two cases that
-        // the explicit FRE/Settings-Save install paths miss:
+        // the explicit Settings install path misses:
         //
         //   1. Toggle-OFF: previously a no-op, leaving our $PROFILE block
         //      in place. We now call UninstallForTarget to strip it.
@@ -465,7 +449,7 @@ namespace winrt::TerminalApp::implementation
         //      ran. First-load reconcile installs based on an explicit
         //      setting value (sync delivers one). When no explicit value
         //      exists (truly fresh user), first-load is a no-op and the
-        //      FRE / Settings Save flow remains the consent path.
+        //      Settings Save flow remains the consent path.
         //
         // Install/Uninstall are both idempotent — when the on-disk state
         // already matches the desired state they return alreadyInstalled
@@ -479,7 +463,7 @@ namespace winrt::TerminalApp::implementation
             //     or local user has already saved) -> reconcile, which installs or removes
             //     to match the user's expressed intent.
             //   - no explicit value (fresh user, default true) -> do NOT install just because
-            //     the default is true. The FRE / Settings Save flow is the explicit consent
+            //     the default is true. The Settings Save flow is the explicit consent
             //     path for first-time PowerShell profile mutation.
             // Subsequent reloads: fire on any change (so explicit toggle in Settings works
             // even when transitioning back to the default value) AND on the false->true
@@ -491,6 +475,17 @@ namespace winrt::TerminalApp::implementation
             _lastAutoErrorDetectionEnabled = currentDetection;
             _lastAutoErrorDetectionHasExplicit = hasExplicit;
             _autoErrorDetectionSnapshotInitialized = true;
+            if (!isFirstLoad && (!currentDetection || _settings.GlobalSettings().IsAutoFixPolicyLocked()))
+            {
+                for (const auto& tab : _RuntimeTabs())
+                {
+                    if (const auto impl = _GetTabImpl(tab))
+                    {
+                        impl->ColdDiagnostic().reset();
+                    }
+                }
+                _UpdateBottomBarState();
+            }
             if (shouldReconcile)
             {
                 // Publish latest desired state BEFORE spawning the
@@ -534,6 +529,10 @@ namespace winrt::TerminalApp::implementation
         }
 
         _ApplySidebarFilterSettings();
+        if (!firstLoad && _tabRow)
+        {
+            _UpdateBottomBarState();
+        }
 
         // Upon settings update we reload the system settings for scrolling as well.
         // TODO: consider reloading this value periodically.
@@ -667,6 +666,10 @@ namespace winrt::TerminalApp::implementation
         _tabRow.FlowDirection(flowDirection);
         _tabStrip.FlowDirection(flowDirection);
         BottomBarRoot().FlowDirection(flowDirection);
+        AutofixHint().FlowDirection(flowDirection);
+        const auto dismiss = RS_(L"WindowCloseButtonToolTip/Text");
+        Automation::AutomationProperties::SetName(DismissAutofixHintButton(), dismiss);
+        ToolTipService::SetToolTip(DismissAutofixHintButton(), box_value(dismiss));
         if (const auto titlebar = tabRowImpl->VerticalTitleBarContent().try_as<FrameworkElement>())
         {
             titlebar.FlowDirection(flowDirection);
@@ -682,7 +685,7 @@ namespace winrt::TerminalApp::implementation
         _isVerticalLayout = _tabRow.IsVerticalLayout();
         _isVerticalRailCollapsed = _startupSidebarCollapsed.value_or(_settings.GlobalSettings().SidebarCollapsed());
         // SetSettings captures the runtime baseline before Create applies the layout.
-        _lastAgentRuntimeConfig.sessionsInSidebar = _isVerticalLayout;
+        _lastAgentRuntimeConfig.sessionsInSidebar = _isVerticalLayout && _settings.GlobalSettings().SidebarShowRecentAgentSessions();
 
         _ApplyVerticalLayoutReshape(true);
         if (_isVerticalLayout)
@@ -1448,137 +1451,6 @@ namespace winrt::TerminalApp::implementation
         return position == L"up" ? winrt::hstring{ L"top" } : position;
     }
 
-    // ── First-run experience ──────────────────────────────────────────────
-
-    bool TerminalPage::_IsFreRequired() const
-    {
-        return !ApplicationState::SharedInstance().AgentFreCompleted();
-    }
-
-    void TerminalPage::_SetFreChromeVisible(const bool visible)
-    {
-        _freChromeVisible = visible;
-        const auto visibility = visible ? Visibility::Visible : Visibility::Collapsed;
-        _tabRow.Visibility(visibility);
-
-        const auto tabRowImpl = winrt::get_self<implementation::TabRowControl>(_tabRow);
-        if (const auto verticalTitlebar = tabRowImpl->VerticalTitleBarContent())
-        {
-            verticalTitlebar.Visibility(visibility);
-        }
-
-        if (!visible)
-        {
-            _tabStrip.Visibility(Visibility::Collapsed);
-        }
-        else
-        {
-            _UpdateTabView();
-        }
-    }
-
-    void TerminalPage::_ShowFreOverlay()
-    {
-        if (auto overlay = FindName(L"FreOverlayElement").try_as<winrt::TerminalApp::FreOverlay>())
-        {
-            overlay.Initialize(_settings);
-            overlay.Completed({ get_weak(), &TerminalPage::_OnFreCompleted });
-            overlay.Visibility(Visibility::Visible);
-
-            // Focus the Next button so Enter triggers it immediately.
-            // Also announce the page title to screen readers via
-            // RaiseNotificationEvent so Narrator reads it on entry.
-            // Dispatched at Low priority so it runs after all pending layout.
-            Dispatcher().RunAsync(winrt::Windows::UI::Core::CoreDispatcherPriority::Low,
-                                  [weak = get_weak()]() {
-                                      auto self = weak.get();
-                                      if (!self)
-                                          return;
-                                      if (auto overlay = self->FreOverlayElement())
-                                      {
-                                          if (auto nextBtn = overlay.FindName(L"NextButton").try_as<Controls::Button>())
-                                          {
-                                              nextBtn.Focus(FocusState::Programmatic);
-
-                                              // Announce page title to screen readers
-                                              if (auto peer = winrt::Windows::UI::Xaml::Automation::Peers::FrameworkElementAutomationPeer::FromElement(nextBtn))
-                                              {
-                                                  peer.RaiseNotificationEvent(
-                                                      winrt::Windows::UI::Xaml::Automation::Peers::AutomationNotificationKind::Other,
-                                                      winrt::Windows::UI::Xaml::Automation::Peers::AutomationNotificationProcessing::ImportantMostRecent,
-                                                      RS_(L"FreOverlay_WelcomeTitle/Text"),
-                                                      L"FreWelcomeAnnouncement");
-                                              }
-                                          }
-                                      }
-                                  });
-
-            // Hide tab creation and sidebar chrome while the wizard owns the
-            // window. Native caption buttons remain available.
-            _SetFreChromeVisible(false);
-        }
-    }
-
-    void TerminalPage::_OnFreCompleted(const winrt::TerminalApp::FreOverlay& sender,
-                                       const winrt::Windows::Foundation::IInspectable& /*args*/)
-    {
-        if (const auto impl = winrt::get_self<implementation::FreOverlay>(sender))
-        {
-            _pendingFreAutoInstallCopilot = impl->ShouldAutoInstallCopilotAfterCompletion();
-        }
-
-        // Hide the FRE overlay
-        if (auto overlay = FreOverlayElement())
-        {
-            overlay.Visibility(Visibility::Collapsed);
-        }
-
-        // Apply the FRE choice before deferred startup creates the first tab.
-        const auto layoutApplied = _ApplyTabLayout(_settings.GlobalSettings().TabLayout());
-        if (const auto infoBar = FindName(L"TabLayoutRestartInfoBar").try_as<MUX::Controls::InfoBar>())
-        {
-            infoBar.IsOpen(!layoutApplied);
-        }
-
-        // Persist: never show FRE again
-        winrt::get_self<implementation::TabStrip>(_tabStrip)->SetHistoryExpanded(false);
-        ApplicationState::SharedInstance().AgentFreCompleted(true);
-        _SetFreChromeVisible(true);
-
-        // Flush settings to disk (FreOverlay already wrote to GlobalSettings
-        // via _OnSaveButtonClick; if the user closed without saving, defaults
-        // are used).
-        _lastAgentSettings = _CaptureAgentSettingsSnapshot();
-        try
-        {
-            _settings.WriteSettingsToDisk();
-        }
-        catch (...)
-        {
-            LOG_CAUGHT_EXCEPTION();
-        }
-
-        // Execute deferred startup actions — tab creation was postponed until
-        // FRE completed so a blocking Node bootstrap can update PATH first.
-        // Agent-pane visibility is settled after the outermost startup replay;
-        // opening it here can race a later persisted-pane restore.
-        _pendingFreEnsureAgentPaneVisible = true;
-        if (_deferredStartupConnection)
-        {
-            CreateTabFromConnection(std::move(_deferredStartupConnection));
-        }
-        else if (!_deferredStartupActions.empty())
-        {
-            ProcessStartupActions(std::move(_deferredStartupActions));
-        }
-        else
-        {
-            // No deferred actions — open a default tab.
-            _OpenNewTab(nullptr);
-            _ScheduleStartupStructureSettled();
-        }
-    }
-
     // Repositions agent panes (one per tab) to match each tab's runtime
     // override or the global AgentPanePosition fallback.
     void TerminalPage::_RepositionAgentPanes()
@@ -2226,6 +2098,13 @@ namespace winrt::TerminalApp::implementation
             tab->AgentPanePositionOverride(savedPosition);
         }
 
+        // Older layouts can include a blank, hidden helper for every shell.
+        // Keep the tab's preferences but don't turn that into session/new.
+        if (stashed && fields.sessionId.empty() && !_settings.GlobalSettings().AgentPanePrewarmEnabled())
+        {
+            return false;
+        }
+
         return _AutoCreateHiddenAgentPaneShared(tab,
                                                 intoSessionsView,
                                                 /*autoStash*/ stashed,
@@ -2397,6 +2276,15 @@ namespace winrt::TerminalApp::implementation
                     tip.IsOpen(true);
                 }
             }
+            return;
+        }
+
+        // Delegation needs a real pipe before constructing the one-shot CLI's
+        // command line. The user has explicitly requested an agent here.
+        auto& service = SharedWta::Instance();
+        if (!service.IsRunning() && !service.EnsureStarted(wtaPath, _BuildSharedWtaExtraArgs(), _BuildSharedWtaEnvironment()))
+        {
+            _agentPaneLog("ABORT: could not start WTA for delegation");
             return;
         }
 
@@ -2740,7 +2628,8 @@ namespace winrt::TerminalApp::implementation
     try
     {
         const auto strong = get_strong();
-        std::wstring args{ L"hooks install" };
+        const bool startup = scope == AgentHooksReconciliationScope::Startup;
+        std::wstring args{ startup ? L"hooks verify-startup" : L"hooks install" };
         if (scope == AgentHooksReconciliationScope::SelectedAgent)
         {
             args.append(L" --cli ");
@@ -2749,7 +2638,7 @@ namespace winrt::TerminalApp::implementation
 
         co_await winrt::resume_background();
 
-        if (scope == AgentHooksReconciliationScope::All)
+        if (startup || scope == AgentHooksReconciliationScope::All)
         {
             namespace HooksRestore = ::Microsoft::Terminal::AgentHooksRestore;
             const auto settingsPath = CascadiaSettings::SettingsPath();
@@ -2774,11 +2663,23 @@ namespace winrt::TerminalApp::implementation
         }
 
         auto envBlock = Wta::BuildExtendedPathEnvBlock();
+        auto* const environment = envBlock.empty() ? nullptr : envBlock.data();
+        if (startup)
+        {
+            // Contain the short-lived check and any plugin CLIs in a kill-on-close
+            // job. A quick Terminal exit must not leave a background service.
+            const auto result = Wta::RunWtaCapture(wtaPath, args, 120'000, environment, false, nullptr, true);
+            if (!result.completed || result.exitCode != 0)
+            {
+                _agentPaneLog("startup hook check unavailable");
+            }
+            co_return;
+        }
         const auto succeeded = Wta::RunWtaAndWait(
             wtaPath,
             args,
             scope == AgentHooksReconciliationScope::All ? 120'000 : 60'000,
-            envBlock.empty() ? nullptr : envBlock.data());
+            environment);
         _agentPaneLog(
             "hook reconciliation " + std::string{ succeeded ? "completed" : "failed" } +
             (scope == AgentHooksReconciliationScope::SelectedAgent && !agentId.empty() ?
@@ -3159,8 +3060,9 @@ namespace winrt::TerminalApp::implementation
             globals.AgentPaneYoloMode(),
             globals.IsYoloModePolicyLocked(),
             AgentPolicyTelemetry::AutoFixPolicyName(AgentPolicy::GetAutoFixPolicy()),
-            _isVerticalLayout,
+            _isVerticalLayout && globals.SidebarShowRecentAgentSessions(),
             globals.RenderAgentMarkdown(),
+            globals.SidebarSessionAutoDiscoveryEnabled(),
         };
     }
 
@@ -3197,6 +3099,7 @@ namespace winrt::TerminalApp::implementation
     //     resolved for that tab's current provider, and the administrative gate.
     //   - sessions_in_sidebar : the active window layout's session-list surface.
     //   - render_agent_markdown : the helper's stopped-reply presentation.
+    //   - sidebar_session_auto_discovery : process-wide master history workers.
     void TerminalPage::_EmitAgentRuntimeConfigIfChanged()
     {
         const auto current = _CaptureAgentRuntimeConfig();
@@ -3226,8 +3129,10 @@ namespace winrt::TerminalApp::implementation
                                  last.yoloPolicyBlocked != current.yoloPolicyBlocked;
         const bool sessionsLayoutChanged = last.sessionsInSidebar != current.sessionsInSidebar;
         const bool markdownChanged = last.renderAgentMarkdown != current.renderAgentMarkdown;
+        const bool discoveryChanged = last.sidebarSessionAutoDiscoveryEnabled != current.sidebarSessionAutoDiscoveryEnabled;
+        const bool commonChanged = autofixChanged || autofixPolicyChanged || delegateChanged || customModelsChanged || sessionsLayoutChanged || markdownChanged || discoveryChanged;
 
-        if (!autofixChanged && !autofixPolicyChanged && !delegateChanged && !customModelsChanged && !yoloChanged && !sessionsLayoutChanged && !markdownChanged)
+        if (!commonChanged && !yoloChanged)
         {
             _lastAgentRuntimeConfig = current;
             return;
@@ -3263,7 +3168,15 @@ namespace winrt::TerminalApp::implementation
         {
             params["render_agent_markdown"] = current.renderAgentMarkdown;
         }
-        const bool commonChanged = autofixChanged || autofixPolicyChanged || delegateChanged || customModelsChanged || sessionsLayoutChanged || markdownChanged;
+        if (discoveryChanged)
+        {
+            SharedWta::Instance().UpdateSidebarDiscoveryForRecovery(current.sidebarSessionAutoDiscoveryEnabled);
+            if (current.sidebarSessionAutoDiscoveryEnabled)
+            {
+                _EnsureSharedWtaService();
+            }
+            params["sidebar_session_auto_discovery"] = current.sidebarSessionAutoDiscoveryEnabled;
+        }
         if (commonChanged)
         {
             _agentPaneLog("emitting agent_config_changed (hot settings update)");
@@ -3410,6 +3323,16 @@ namespace winrt::TerminalApp::implementation
             }
         }
 
+        if (const auto tab = _FindTabByStableId(winrt::to_hstring(tabId));
+            tab && tab->ColdDiagnostic() && tab->ColdDiagnostic()->paneId == paneId)
+        {
+            tab->ColdDiagnostic().reset();
+            if (_GetFocusedTabImpl() == tab)
+            {
+                _UpdateBottomBarState();
+            }
+        }
+
         if (!_panesWithEmittedTerminalEndState.emplace(std::string{ paneId }).second)
         {
             return false;
@@ -3538,21 +3461,8 @@ namespace winrt::TerminalApp::implementation
                     }
                     else
                     {
-                        // The old helper may already have closed and removed
-                        // its pane before this switch reached the tab. Restore
-                        // the background tab's normal pre-warmed state without
-                        // making the replacement pane visible.
-                        strongThis->_AutoCreateHiddenAgentPaneShared(
-                            currentTab,
-                            /*intoSessionsView*/ false,
-                            /*autoStash*/ true,
-                            {},
-                            {},
-                            {},
-                            {},
-                            {},
-                            {},
-                            /*focusPane*/ false);
+                        // A background tab without a pane has nothing to recreate.
+                        strongThis->_TryPrewarmAgentPane(currentTab);
                     }
                 }
             });
@@ -4036,10 +3946,6 @@ namespace winrt::TerminalApp::implementation
         {
             return;
         }
-        if (_freAutoInstallTargetTabId == tabId)
-        {
-            _freAutoInstallTargetTabId = {};
-        }
 
         Json::Value tabParams;
         tabParams["tab_id"] = winrt::to_string(tabId);
@@ -4286,6 +4192,11 @@ namespace winrt::TerminalApp::implementation
         });
 
         std::vector<std::wstring> extraArgs;
+        // Keep this switch first for SharedWta::UpdateSidebarDiscoveryForRecovery.
+        if (globals.SidebarSessionAutoDiscoveryEnabled())
+        {
+            extraArgs.emplace_back(SharedWta::SidebarDiscoveryFlag);
+        }
         const auto pushFlagValue = [&extraArgs](const std::wstring_view flag, const std::wstring_view value) {
             if (value.empty())
             {
@@ -4747,13 +4658,8 @@ namespace winrt::TerminalApp::implementation
             }
         }
 
-        // Plan-C: bundle the resume request with helper spawn. Caller
-        // (currently `OnResumeInNewAgentTabRequested` via the pending-
-        // load-session map in `OnAgentStateChanged`) sets these when the
-        // session management Enter-on-Historical/Ended-row path needs the freshly-spawned
-        // helper to immediately ACP `session/load` instead of creating a
-        // fresh session. Helper-side flag handling lives in main.rs
-        // (`--initial-load-session-id` + `--initial-load-cwd`).
+        // Bundle resume with helper spawn so the first ACP request loads the
+        // selected session rather than allocating a blank one.
         if (!initialLoadSessionId.empty())
         {
             const auto sidW = winrt::to_hstring(initialLoadSessionId);
@@ -4924,7 +4830,7 @@ namespace winrt::TerminalApp::implementation
             tab->StashAgentPane();
             _UpdateBottomBarState();
             sidebarBatch.Commit();
-            _agentPaneLog("_AutoCreateHiddenAgentPaneShared: done — helper pre-warmed + stashed");
+            _agentPaneLog("_AutoCreateHiddenAgentPaneShared: done — helper started stashed");
             return true;
         }
 
@@ -5078,31 +4984,108 @@ namespace winrt::TerminalApp::implementation
         }
     }
 
-    // Window-level bottom-bar "diagnostics" click. Targets the active tab's
-    // AgentPaneContent — fires the cached autofix for that tab, or asks
-    // wta to execute / dismiss / re-trigger the diagnosis depending on
-    // the autofix state.
+    // The first failure can precede the first helper. In detection-only mode
+    // show the hint without creating an ACP session or reading shell output.
+    void TerminalPage::_TrackColdAutofix(const winrt::com_ptr<Tab>& tab, const std::string& paneId, std::string_view sequence)
+    {
+        auto& pending = tab->ColdDiagnostic();
+        const bool cleared = pending && pending->SupersededBy(paneId, sequence);
+        if (cleared)
+        {
+            pending.reset();
+        }
+        using Diagnostic = ::TerminalApp::Autofix::ColdDiagnostic;
+        namespace Registry = ::Microsoft::Terminal::Settings::Model::AgentRegistry;
+        const auto code = ::TerminalApp::Autofix::CommandFailure(sequence);
+        if (code)
+        {
+            tab->AutofixHintDismissed(false);
+        }
+        if (code && !tab->AgentPrewarmSuppressed() && !tab->FindAgentPane() && _GetTabIndex(*tab) &&
+            _startupActionReplayDepth == 0 && !_receivingContentTransfer && !_DetectWtaPath().empty() &&
+            (!AgentPolicy::IsAllowedAgentsPolicyConfigured() || !Registry::FilteredAcpAgents().empty()))
+        {
+            pending = Diagnostic{ paneId, *code };
+            if (_settings.GlobalSettings().EffectiveAutoFixEnabled())
+            {
+                pending->mode = Diagnostic::Mode::Automatic;
+                if (!_AutoCreateHiddenAgentPaneShared(tab, /*intoSessionsView*/ false, /*autoStash*/ true))
+                {
+                    pending.reset();
+                }
+            }
+        }
+        else if (!cleared)
+        {
+            return;
+        }
+        if (_GetFocusedTabImpl() == tab)
+        {
+            _UpdateBottomBarState();
+        }
+    }
+
+    // The helper requests restored bindings once its WT listener is subscribed.
+    // Hand off once, scoped to this physical helper. Do not rebroadcast a fake
+    // vt_sequence (other observers already saw the real command finish).
+    void TerminalPage::_DeliverColdAutofix(const winrt::com_ptr<Tab>& tab, const std::string_view helperPaneId)
+    {
+        // A late subscription from a retiring helper must not consume the
+        // new helper's diagnostic, even when both helpers share a tab ID.
+        const auto pane = tab->FindAgentPane();
+        if (!pane || !tab->ColdDiagnostic() || _TryParsePaneSessionId(helperPaneId) != pane->GetSessionId())
+        {
+            return;
+        }
+        const auto pending = std::exchange(tab->ColdDiagnostic(), std::nullopt);
+        const auto& globals = _settings.GlobalSettings();
+        if (globals.EffectiveAutoErrorDetectionEnabled() && !globals.IsAutoFixPolicyLocked() &&
+            _FindTabForSessionId(pending->paneId) == tab)
+        {
+            Json::Value params;
+            params["window_id"] = std::to_string(_WindowProperties.WindowId());
+            params["tab_id"] = winrt::to_string(tab->StableId());
+            params["helper_pane_id"] = winrt::to_string(Utils::GuidToPlainString(pane->GetSessionId()));
+            params["pane_id"] = pending->paneId;
+            params["exit_code"] = pending->exitCode;
+            params["awaiting_prompt"] = pending->awaitingPrompt;
+            using Mode = ::TerminalApp::Autofix::ColdDiagnostic::Mode;
+            const bool automatic = pending->mode == Mode::Automatic && globals.EffectiveAutoFixEnabled();
+            params["mode"] = pending->mode == Mode::Manual ? "manual" : (automatic ? "automatic" : "detected");
+            _RaiseProtocolEvent("autofix_startup", params);
+        }
+        if (_GetFocusedTabImpl() == tab)
+        {
+            _UpdateBottomBarState();
+        }
+    }
+
     void TerminalPage::_DiagnosticsButtonOnClick(const winrt::Windows::Foundation::IInspectable& /*sender*/,
                                                  const winrt::Windows::UI::Xaml::RoutedEventArgs& /*eventArgs*/)
     {
-        const auto activeTab = _GetFocusedTabImpl();
-        if (!activeTab)
+        _TriggerAutofix();
+    }
+
+    void TerminalPage::_DismissAutofixHint(const winrt::Windows::Foundation::IInspectable&,
+                                           const winrt::Windows::UI::Xaml::RoutedEventArgs&)
+    {
+        if (const auto tab = _GetFocusedTabImpl())
         {
-            return;
+            tab->AutofixHintDismissed(true);
+            AutofixHint().Visibility(Visibility::Collapsed);
+            tab->Focus(FocusState::Programmatic);
+        }
+    }
+
+    bool TerminalPage::_TriggerAutofix()
+    {
+        const auto activeTab = _GetFocusedTabImpl();
+        if (!activeTab || !_settings.GlobalSettings().EffectiveAutoErrorDetectionEnabled() || _settings.GlobalSettings().IsAutoFixPolicyLocked())
+        {
+            return false;
         }
         const auto agentContent = activeTab->FindAgentPaneContent();
-        if (!agentContent)
-        {
-            return;
-        }
-        const auto impl = winrt::get_self<winrt::TerminalApp::implementation::AgentPaneContent>(agentContent);
-        if (!impl)
-        {
-            return;
-        }
         using AS = winrt::TerminalApp::implementation::AgentPaneContent::AutofixState;
-        const auto state = impl->GetAutofixState();
-        const auto paneId = impl->GetLastErrorPaneId();
         // Open or focus the active tab's agent pane so the user can read the
         // analysis / result in chat. Shared by Detected ("ask") and Review.
         // Opening the pane dismisses Review; Detected remains actionable
@@ -5122,7 +5105,30 @@ namespace winrt::TerminalApp::implementation
             }
         };
 
-        switch (state)
+        if (auto& pending = activeTab->ColdDiagnostic())
+        {
+            using Mode = ::TerminalApp::Autofix::ColdDiagnostic::Mode;
+            if (pending->mode != Mode::Detected || _FindTabForSessionId(pending->paneId) != activeTab)
+            {
+                return false;
+            }
+            pending->mode = Mode::Manual;
+            openAgentPaneForReview();
+            if (pending && !activeTab->FindAgentPane())
+            {
+                pending->mode = Mode::Detected;
+                return false;
+            }
+            _UpdateBottomBarState();
+            return true;
+        }
+        if (!agentContent)
+        {
+            return false;
+        }
+        const auto impl = winrt::get_self<implementation::AgentPaneContent>(agentContent);
+        const auto paneId = impl->GetLastErrorPaneId();
+        switch (impl->GetAutofixState())
         {
         case AS::Detected:
         {
@@ -5133,18 +5139,13 @@ namespace winrt::TerminalApp::implementation
             params["pane_id"] = winrt::to_string(paneId);
             params["tab_id"] = winrt::to_string(activeTab->StableId());
             _RaiseProtocolEvent("autofix_execute_from_detected", params);
-            break;
+            return true;
         }
         case AS::Review:
-            // Result is ready in the pane chat — just open/focus the pane so
-            // the user can review and act manually. No auto-inject.
             openAgentPaneForReview();
-            break;
-        case AS::Pending:
-        case AS::Idle:
+            return true;
         default:
-            // No action.
-            break;
+            return false;
         }
     }
 
@@ -5155,8 +5156,7 @@ namespace winrt::TerminalApp::implementation
     //   - pane creation/teardown
     //
     // The bottom bar is hidden on non-terminal tabs (Settings, etc.); for a
-    // terminal tab with no agent pane the bar shows the "open agent" affordance
-    // with diagnostics disabled.
+    // terminal tab with no agent pane the bar can still show a failure hint.
     // Visibility-only refresh — sets the bottom bar to Visible on
     // terminal/agent tabs and Collapsed on Settings/etc. Factored out
     // of `_UpdateBottomBarState` so `_UpdatedSelectedTab` can call it
@@ -5172,6 +5172,14 @@ namespace winrt::TerminalApp::implementation
     // meaningful target on a non-terminal tab anyway.
     void TerminalPage::_UpdateBottomBarVisibility()
     {
+        if (!_settings || !_settings.GlobalSettings().ShowAgentBottomBar())
+        {
+            if (const auto bar = BottomBarRoot(); bar && bar.Visibility() != Visibility::Collapsed)
+            {
+                bar.Visibility(Visibility::Collapsed);
+            }
+            return;
+        }
         const auto focusedTabImpl = _GetFocusedTabImpl();
         bool isTerminalTab = true;
         if (focusedTabImpl)
@@ -5191,36 +5199,23 @@ namespace winrt::TerminalApp::implementation
 
     void TerminalPage::_UpdateBottomBarState()
     {
-        // Reuse the visibility helper so the show/hide decision lives
-        // in exactly one place, then bail out for non-terminal tabs
-        // (Settings, etc.) — the rest of this function only updates
-        // agent-state-dependent UI on the bar.
         _UpdateBottomBarVisibility();
-
         const auto focusedTabImpl = _GetFocusedTabImpl();
-        bool isTerminalTab = true;
-        if (focusedTabImpl)
-        {
-            if (const auto content = focusedTabImpl->GetActiveContent())
-            {
-                const bool isTerm = content.try_as<TerminalApp::TerminalPaneContent>() != nullptr;
-                const bool isAgent = content.try_as<TerminalApp::AgentPaneContent>() != nullptr;
-                isTerminalTab = isTerm || isAgent;
-            }
-        }
-        if (!isTerminalTab)
-        {
-            return;
-        }
+        const bool inBar = BottomBarRoot() && BottomBarRoot().Visibility() == Visibility::Visible;
 
         // Look up the active tab's agent pane state. The pane is
         // window-level chrome, so when there's no AgentPaneContent on the
-        // active tab the bar still shows with both toggles unhighlighted and
-        // diagnostics disabled.
+        // active tab the bar still shows with both toggles unhighlighted.
         winrt::TerminalApp::AgentPaneContent activeAgent{ nullptr };
         if (focusedTabImpl)
         {
             activeAgent = focusedTabImpl->FindAgentPaneContent();
+        }
+
+        _UpdateDiagnostics(focusedTabImpl, activeAgent, inBar);
+        if (!inBar)
+        {
+            return;
         }
 
         // Each toggle is highlighted only while its view is visible. Use a
@@ -5274,33 +5269,6 @@ namespace winrt::TerminalApp::implementation
                 iconRight.Visibility(isVertical ? Visibility::Visible : Visibility::Collapsed);
         }
 
-        // Diagnostics button reflects the active tab's autofix state
-        // (Idle when there's no agent pane).
-        using AS = winrt::TerminalApp::implementation::AgentPaneContent::AutofixState;
-        AS autofixState = AS::Idle;
-        winrt::hstring hotkeyHint;
-        winrt::hstring detectedSummary;
-        // Autofix-state read must NOT be gated on pane visibility. The
-        // helper keeps running and detecting command failures even when
-        // the agent pane is stashed (pre-warm path: helper is spawned
-        // and observing from the moment the tab opens, even while ACP
-        // connects). `OnAutofixStateChanged` writes the latest state into
-        // AgentPaneContent's cache regardless of stash, so the bar
-        // should reflect it regardless of stash too. (The toggle-button
-        // highlights above DO gate on `paneOpen` — that's correct, they
-        // mean "which view is currently shown.") Without this, the bar
-        // shows Idle forever until the user opens the pane, which
-        // defeats autofix-without-toggle.
-        if (activeAgent)
-        {
-            if (const auto impl = winrt::get_self<winrt::TerminalApp::implementation::AgentPaneContent>(activeAgent))
-            {
-                autofixState = impl->GetAutofixState();
-                hotkeyHint = impl->GetHotkeyHint();
-                detectedSummary = impl->GetDetectedSummary();
-            }
-        }
-
         if (const auto usageGroup = UsageGroup())
         {
             usageGroup.Children().Clear();
@@ -5333,98 +5301,69 @@ namespace winrt::TerminalApp::implementation
             }
             usageGroup.Visibility(usageVisible ? Visibility::Visible : Visibility::Collapsed);
         }
+    }
 
-        if (auto diagBtn = DiagnosticsButton())
+    void TerminalPage::_UpdateDiagnostics(const winrt::com_ptr<Tab>& tab, const winrt::TerminalApp::AgentPaneContent& agent, const bool inBar)
+    {
+        // Detection remains actionable while ACP connects. Both surfaces use
+        // the same tab-local diagnostic and action, never two subscriptions.
+        using AS = winrt::TerminalApp::implementation::AgentPaneContent::AutofixState;
+        AS state = AS::Idle;
+        winrt::hstring hotkeyHint;
+        winrt::hstring summary;
+        if (tab && tab->ColdDiagnostic())
         {
-            // Detection remains actionable while ACP connects. The helper
-            // owns the diagnostic state and queues requests until ready;
-            // connection readiness gates dispatch, not this affordance.
-            const bool detectionEnabled =
-                _settings && _settings.GlobalSettings().EffectiveAutoErrorDetectionEnabled();
-            const bool showGroup = ::TerminalApp::Autofix::ShouldShowDiagnostics(autofixState, detectionEnabled);
-            if (const auto group = DiagnosticsGroup())
-            {
-                group.Visibility(showGroup ? Visibility::Visible : Visibility::Collapsed);
-            }
-            if (!showGroup)
-            {
-                return;
-            }
-
-            auto label = DiagnosticsLabel();
-
-            switch (autofixState)
-            {
-            case AS::Pending:
-            {
-                diagBtn.Opacity(1.0);
-                diagBtn.IsEnabled(false);
-                ToolTipService::SetToolTip(
-                    diagBtn,
-                    box_value(RS_(L"Diagnostics_AnalyzingTooltip")));
-                if (label)
-                {
-                    label.Text(RS_(L"Diagnostics_ErrorPendingLabel"));
-                    label.Visibility(Visibility::Visible);
-                }
-                break;
-            }
-            case AS::Review:
-            {
-                // Analysis finished and a result is waiting in the agent
-                // pane chat, which is currently closed. Invite the user to
-                // open the pane and review. No auto-inject: clicking only
-                // opens the pane (handled in _DiagnosticsButtonOnClick).
-                diagBtn.Opacity(1.0);
-                diagBtn.IsEnabled(true);
-
-                const auto hotkey = hotkeyHint.empty() ? std::wstring{ L"Ctrl+Alt+." } : std::wstring{ hotkeyHint };
-                if (label)
-                {
-                    label.Text(winrt::hstring{ RS_fmt(L"Diagnostics_ReviewLabelFormat", hotkey) });
-                    label.Visibility(Visibility::Visible);
-                }
-                ToolTipService::SetToolTip(
-                    diagBtn,
-                    box_value(RS_(L"Diagnostics_ReviewTooltip")));
-                break;
-            }
-            case AS::Detected:
-            {
-                diagBtn.Opacity(1.0);
-                diagBtn.IsEnabled(true);
-
-                const auto hotkey = hotkeyHint.empty() ? std::wstring{ L"Ctrl+Alt+." } : std::wstring{ hotkeyHint };
-                std::wstring labelText = RS_fmt(L"Diagnostics_ErrorDetectedLabelFormat", hotkey);
-                if (label)
-                {
-                    label.Text(winrt::hstring{ labelText });
-                    label.Visibility(Visibility::Visible);
-                }
-                std::wstring tooltip = RS_fmt(L"Diagnostics_ErrorDetectedTooltipFormat", hotkey);
-                if (!detectedSummary.empty())
-                {
-                    tooltip += L"\n\n";
-                    tooltip += detectedSummary;
-                }
-                ToolTipService::SetToolTip(
-                    diagBtn,
-                    box_value(winrt::hstring{ tooltip }));
-                break;
-            }
-            case AS::Idle:
-            default:
-            {
-                diagBtn.IsEnabled(false);
-                if (label)
-                {
-                    label.Visibility(Visibility::Collapsed);
-                    label.Text(L"");
-                }
-                break;
-            }
-            }
+            state = tab->ColdDiagnostic()->mode == ::TerminalApp::Autofix::ColdDiagnostic::Mode::Detected ? AS::Detected : AS::Pending;
         }
+        else if (agent)
+        {
+            const auto impl = winrt::get_self<winrt::TerminalApp::implementation::AgentPaneContent>(agent);
+            state = impl->GetAutofixState();
+            hotkeyHint = impl->GetHotkeyHint();
+            summary = impl->GetDetectedSummary();
+        }
+
+        const bool show = tab && _settings && ::TerminalApp::Autofix::ShouldShowDiagnostics(state, _settings.GlobalSettings().EffectiveAutoErrorDetectionEnabled());
+        const bool floating = show && !inBar && !_settings.GlobalSettings().ShowAgentBottomBar() && !tab->AutofixHintDismissed();
+        DiagnosticsGroup().Visibility(show && inBar ? Visibility::Visible : Visibility::Collapsed);
+        AutofixHint().Visibility(floating ? Visibility::Visible : Visibility::Collapsed);
+        if (!show || (!inBar && !floating))
+        {
+            return;
+        }
+
+        const auto hotkey = hotkeyHint.empty() ? std::wstring{ L"Ctrl+Alt+." } : std::wstring{ hotkeyHint };
+        winrt::hstring text;
+        winrt::hstring tooltip;
+        switch (state)
+        {
+        case AS::Pending:
+            text = RS_(L"Diagnostics_ErrorPendingLabel");
+            tooltip = RS_(L"Diagnostics_AnalyzingTooltip");
+            break;
+        case AS::Review:
+            text = winrt::hstring{ RS_fmt(L"Diagnostics_ReviewLabelFormat", hotkey) };
+            tooltip = RS_(L"Diagnostics_ReviewTooltip");
+            break;
+        case AS::Detected:
+            text = inBar ? winrt::hstring{ RS_fmt(L"Diagnostics_ErrorDetectedLabelFormat", hotkey) } :
+                           winrt::hstring{ RS_fmt(L"Diagnostics_ErrorArmedLabelFormat", hotkey) };
+            tooltip = winrt::hstring{ RS_fmt(L"Diagnostics_ErrorDetectedTooltipFormat", hotkey) };
+            if (!summary.empty())
+            {
+                tooltip = tooltip + L"\n\n" + summary;
+            }
+            break;
+        default:
+            return;
+        }
+        const auto button = inBar ? DiagnosticsButton() : AutofixHintButton();
+        const auto label = inBar ? DiagnosticsLabel() : AutofixHintLabel();
+        button.IsEnabled(state != AS::Pending);
+        label.Text(text);
+        label.Visibility(Visibility::Visible);
+        Automation::AutomationProperties::SetName(button, text);
+        ToolTipService::SetToolTip(button, box_value(tooltip));
     }
 
     // Called whenever agent-identity settings may have changed. Built-in
@@ -6203,29 +6142,13 @@ namespace winrt::TerminalApp::implementation
                 return;
             }
 
-            // When FRE is required, defer tab creation until after FRE
-            // completes. This ensures the first tab's ConptyConnection
-            // is created AFTER winget installs any agent CLIs, so the
-            // shell process inherits an environment with the updated
-            // registry PATH (including WinGet\Links).  Without this
-            // deferral, the first tab's ConptyConnection captures a
-            // stale PATH at launch time, and child processes can't
-            // find freshly-installed executables in the same session.
-            if (_IsFreRequired())
+            if (_startupConnection)
             {
-                _deferredStartupActions = std::move(_startupActions);
-                _deferredStartupConnection = std::move(_startupConnection);
+                CreateTabFromConnection(std::move(_startupConnection));
             }
-            else
+            else if (!_startupActions.empty())
             {
-                if (_startupConnection)
-                {
-                    CreateTabFromConnection(std::move(_startupConnection));
-                }
-                else if (!_startupActions.empty())
-                {
-                    ProcessStartupActions(std::move(_startupActions));
-                }
+                ProcessStartupActions(std::move(_startupActions));
             }
 
             _CompleteInitialization();
@@ -6372,6 +6295,8 @@ namespace winrt::TerminalApp::implementation
 
         Grid::SetColumn(BottomBarRoot(), contentColumn);
         Grid::SetColumnSpan(BottomBarRoot(), 1);
+        Grid::SetColumn(AutofixHint(), contentColumn);
+        Grid::SetColumnSpan(AutofixHint(), 1);
 
         _InstallVerticalRailSplitter();
     }
@@ -6394,6 +6319,8 @@ namespace winrt::TerminalApp::implementation
 
         Grid::SetColumn(BottomBarRoot(), 0);
         Grid::SetColumnSpan(BottomBarRoot(), 2);
+        Grid::SetColumn(AutofixHint(), 0);
+        Grid::SetColumnSpan(AutofixHint(), 2);
 
         if (_verticalRailSplitter)
         {
@@ -6537,12 +6464,6 @@ namespace winrt::TerminalApp::implementation
 
         try
         {
-            if (const auto tip = SidebarIntroductionTip(); tip && tip.IsOpen())
-            {
-                _OnSidebarIntroductionPresented();
-                _ReleaseSidebarIntroduction(false);
-                tip.IsOpen(false);
-            }
             if (_newTabButton && _newTabButton.Flyout())
             {
                 _newTabButton.Flyout().Hide();
@@ -7292,15 +7213,11 @@ namespace winrt::TerminalApp::implementation
             searchChord ? KeyChordSerialization::ToString(searchChord) : winrt::hstring{});
         for (const auto& [elementName, action] : {
                  std::pair{ L"AgentsOnlyFilterMenuItem", ShortcutAction::ToggleSidebarAgentsOnly },
-                 std::pair{ L"RecentAgentSessionsFilterMenuItem", ShortcutAction::OpenAgentSessions } })
+                 std::pair{ L"RecentAgentSessionsFilterMenuItem", ShortcutAction::ToggleSidebarRecentAgentSessions } })
         {
             if (const auto item = _tabStrip.FindName(elementName).try_as<WUX::Controls::ToggleMenuFlyoutItem>())
             {
-                auto chord = _GetEffectiveKeyBindingForAction(actionMap, action);
-                if (!chord && action == ShortcutAction::OpenAgentSessions)
-                {
-                    chord = _GetEffectiveKeyBindingForAction(actionMap, ShortcutAction::ToggleSidebarRecentAgentSessions);
-                }
+                const auto chord = _GetEffectiveKeyBindingForAction(actionMap, action);
                 winrt::hstring shortcut;
                 if (chord)
                 {
@@ -7452,6 +7369,10 @@ namespace winrt::TerminalApp::implementation
 
         if (_settings.WriteSettingsToDisk())
         {
+            if (!agentsOnlyChanged)
+            {
+                _EmitAgentRuntimeConfigIfChanged();
+            }
             if (!_applyingSidebarFilters && _isVerticalLayout && _isVerticalRailVisible)
             {
                 const auto oldAgents = agentsOnlyChanged ? previous : globals.SidebarShowAgentsOnly();
@@ -8804,8 +8725,15 @@ namespace winrt::TerminalApp::implementation
             }
         }
 
-        _CompletePendingFreAgentPaneVisibility();
         _PrewarmAgentPanesAfterStartup();
+    }
+
+    void TerminalPage::_TryPrewarmAgentPane(const winrt::com_ptr<Tab>& tab)
+    {
+        if (_settings.GlobalSettings().AgentPanePrewarmEnabled() && !tab->AgentPrewarmSuppressed() && !tab->FindAgentPane())
+        {
+            _AutoCreateHiddenAgentPaneShared(tab, /*intoSessionsView*/ false, /*autoStash*/ true);
+        }
     }
 
     // Give the tabs that skipped their own pre-warm — because a replay was in
@@ -8828,75 +8756,10 @@ namespace winrt::TerminalApp::implementation
         auto pending = std::exchange(_tabsAwaitingPrewarm, {});
         for (const auto& weakTab : pending)
         {
-            const auto tabImpl = weakTab.get();
-            if (!tabImpl || !_GetTabIndex(*tabImpl) || tabImpl->FindAgentPane() || tabImpl->AgentPrewarmSuppressed())
+            if (const auto tab = weakTab.get(); tab && _GetTabIndex(*tab))
             {
-                continue;
+                _TryPrewarmAgentPane(tab);
             }
-
-            _agentPaneLog(
-                std::string{ "_PrewarmAgentPanesAfterStartup: pre-warming stashed agent pane on tab " } +
-                winrt::to_string(tabImpl->StableId()));
-            _AutoCreateHiddenAgentPaneShared(tabImpl, /*intoSessionsView*/ false, /*autoStash*/ true);
-        }
-    }
-
-    void TerminalPage::_CompletePendingFreAgentPaneVisibility()
-    {
-        if (!_pendingFreEnsureAgentPaneVisible || _startupActionReplayDepth > 0)
-        {
-            return;
-        }
-
-        // Consume the visibility request before any pane operation can re-enter
-        // page state. The separate installation request is either reserved to
-        // this focused tab or expired below.
-        _pendingFreEnsureAgentPaneVisible = false;
-        const bool requestAutoInstall = std::exchange(_pendingFreAutoInstallCopilot, false);
-        _freAutoInstallTargetTabId = {};
-
-        if (_tabs.Size() == 0)
-        {
-            CloseWindowRequested.raise(*this, nullptr);
-            return;
-        }
-
-        const auto focusedTab = _GetFocusedTabImpl();
-        if (!focusedTab)
-        {
-            return;
-        }
-
-        if (const auto existingPane = focusedTab->FindAgentPane())
-        {
-            if (existingPane->IsHidden())
-            {
-                const auto splitDirection = _AgentPanePositionToSplitDirection(
-                    focusedTab->EffectiveAgentPanePosition(_settings.GlobalSettings().AgentPanePosition()));
-                if (focusedTab->RestoreStashedAgentPane(splitDirection))
-                {
-                    _RequestAgentStateForTab(focusedTab, std::nullopt, /*pane_open*/ true);
-                    _UpdateBottomBarState();
-                }
-            }
-            return;
-        }
-
-        if (requestAutoInstall)
-        {
-            const auto binding = _ResolveAgentPaneSettingsBindingForTab(focusedTab);
-            if (binding.followsGlobalAgent &&
-                binding.agentId == L"copilot" &&
-                binding.agentSource == L"host")
-            {
-                _freAutoInstallTargetTabId = focusedTab->StableId();
-            }
-        }
-
-        _OpenOrReuseAgentPane(false, L"FirstRunExperience");
-        if (!_freAutoInstallTargetTabId.empty() && !focusedTab->FindAgentPane())
-        {
-            _freAutoInstallTargetTabId = {};
         }
     }
 
@@ -8946,21 +8809,6 @@ namespace winrt::TerminalApp::implementation
     safe_void_coroutine TerminalPage::_CompleteInitialization()
     {
         _startupState = StartupState::Initialized;
-        if (!_sidebarIntroductionTimer && !ApplicationState::SharedInstance().SidebarIntroductionShown())
-        {
-            _sidebarIntroductionTimer = Windows::UI::Xaml::DispatcherTimer{};
-            _sidebarIntroductionTimer.Interval(std::chrono::seconds{ 1 });
-            _sidebarIntroductionTimer.Tick([weak = get_weak()](auto&&, auto&&) {
-                if (const auto page = weak.get())
-                {
-                    page->_TryShowSidebarIntroduction();
-                }
-            });
-            _sidebarIntroductionTimer.Start();
-        }
-
-        // No auto-create-on-first-tab pre-warm under the per-tab model.
-        // Each tab independently spawns an agent pane on user request.
 
         // GH#632 - It's possible that the user tried to create the terminal
         // with only one tab, with only an elevated profile. If that happens,
@@ -8975,7 +8823,7 @@ namespace winrt::TerminalApp::implementation
         // GH#12267: Make sure that we don't instantly close ourselves when
         // we're readying to accept a defterm connection. In that case, we don't
         // have a tab yet, but will once we're initialized.
-        if (_tabs.Size() == 0 && !_IsFreRequired())
+        if (_tabs.Size() == 0)
         {
             CloseWindowRequested.raise(*this, nullptr);
             co_return;
@@ -9005,13 +8853,6 @@ namespace winrt::TerminalApp::implementation
             // initialization is finished. However, there are still a few frames
             // after the frame is displayed before the XAML content first draws,
             // so that didn't actually resolve any issues.
-            // Show the first-run experience overlay on the very first launch.
-            // This covers the terminal content until the user clicks Next.
-            if (_IsFreRequired())
-            {
-                _ShowFreOverlay();
-            }
-
             Dispatcher().RunAsync(CoreDispatcherPriority::Low, [weak = get_weak()]() {
                 if (auto self{ weak.get() })
                 {
@@ -9028,314 +8869,6 @@ namespace winrt::TerminalApp::implementation
     void TerminalPage::_ShowAboutDialog()
     {
         _ShowDialogHelper(L"AboutDialog");
-    }
-
-    bool TerminalPage::_ReleaseSidebarIntroduction(const bool shown)
-    {
-        _sidebarIntroductionLayoutRevoker.revoke();
-        _sidebarIntroductionPopup = nullptr;
-        _sidebarIntroductionDismissed |= shown;
-        if (_sidebarIntroductionClaim)
-        {
-            try
-            {
-                ApplicationState::SharedInstance().EndSidebarIntroduction(_sidebarIntroductionClaim, _sidebarIntroductionDismissed);
-                _sidebarIntroductionClaim = 0;
-                _sidebarIntroductionPresented = false;
-                _sidebarIntroductionDismissed = false;
-                return true;
-            }
-            catch (...)
-            {
-                LOG_CAUGHT_EXCEPTION();
-                _NotifySidebarPersistenceFailure();
-                return false;
-            }
-        }
-        return true;
-    }
-
-    void TerminalPage::_NotifySidebarPersistenceFailure()
-    {
-        if (_sidebarIntroductionShuttingDown || _windowPanesShutdown || _sidebarIntroductionWarningShown)
-        {
-            return;
-        }
-        _sidebarIntroductionWarningShown = true;
-        auto warnings = winrt::single_threaded_vector<SettingsLoadWarnings>();
-        warnings.Append(SettingsLoadWarnings::FailedToWriteToSettings);
-        ShowLoadWarningsDialog.raise(*this, warnings.GetView());
-    }
-
-    void TerminalPage::_TryShowSidebarIntroduction()
-    try
-    {
-        // The Win32 host closes Popup directly on WM_MOVE without closing TeachingTip.
-        if (_sidebarIntroductionClaim && SidebarIntroductionTip().IsOpen() &&
-            _sidebarIntroductionPopup && !_sidebarIntroductionPopup.IsOpen())
-        {
-            SidebarIntroductionTip().IsOpen(false);
-            _ReleaseSidebarIntroduction(false);
-            return;
-        }
-        if (_sidebarIntroductionClaim && _sidebarIntroductionDismissed)
-        {
-            if (_ReleaseSidebarIntroduction(true))
-            {
-                _sidebarIntroductionTimer.Stop();
-            }
-            return;
-        }
-        if (_sidebarIntroductionShuttingDown || _windowPanesShutdown || ApplicationState::SharedInstance().SidebarIntroductionShown())
-        {
-            _sidebarIntroductionTimer.Stop();
-            _ReleaseSidebarIntroduction(false);
-            return;
-        }
-        if (_sidebarIntroductionClaim)
-        {
-            // A popup that could not find a placement must leave this eligible
-            // for another window (or a later usable layout).
-            if (!SidebarIntroductionTip().IsOpen())
-            {
-                _ReleaseSidebarIntroduction(false);
-            }
-            else
-            {
-                _OnSidebarIntroductionPresented();
-                if (_sidebarIntroductionClaim && !_sidebarIntroductionPresented && ++_sidebarIntroductionPresentationAttempts >= 3)
-                {
-                    SidebarIntroductionTip().IsOpen(false);
-                    _ReleaseSidebarIntroduction(false);
-                }
-            }
-            return;
-        }
-        if (!_visible || !_activated || _startupState != StartupState::Initialized ||
-            _changingTabLayout || _tabs.Size() == 0 || _IsFreRequired())
-        {
-            return;
-        }
-        if (const auto overlay = FreOverlayElement();
-            overlay && overlay.Visibility() == Visibility::Visible)
-        {
-            return;
-        }
-        if ((CommandPaletteElement() && CommandPaletteElement().Visibility() == Visibility::Visible) ||
-            (SuggestionsElement() && SuggestionsElement().Visibility() == Visibility::Visible))
-        {
-            return;
-        }
-        const auto root = XamlRoot();
-        if (!root || Media::VisualTreeHelper::GetOpenPopupsForXamlRoot(root).Size() != 0)
-        {
-            return;
-        }
-        const auto tip = _PrepareSidebarIntroduction();
-        if (!tip)
-        {
-            return;
-        }
-        try
-        {
-            _sidebarIntroductionClaim = ApplicationState::SharedInstance().TryBeginSidebarIntroduction();
-        }
-        catch (...)
-        {
-            LOG_CAUGHT_EXCEPTION();
-            _NotifySidebarPersistenceFailure();
-            return;
-        }
-        if (!_sidebarIntroductionClaim)
-        {
-            return;
-        }
-        _sidebarIntroductionWarningShown = false;
-        _sidebarIntroductionPresentationAttempts = 0;
-        _UpdateTeachingTipTheme(tip);
-        tip.IsOpen(true);
-        for (const auto& popup : Media::VisualTreeHelper::GetOpenPopupsForXamlRoot(root))
-        {
-            if (const auto content = popup.Child().try_as<FrameworkElement>())
-            {
-                _sidebarIntroductionLayoutRevoker = content.LayoutUpdated(winrt::auto_revoke, [weak = get_weak()](auto&&, auto&&) {
-                    if (const auto page = weak.get())
-                    {
-                        page->_OnSidebarIntroductionPresented();
-                    }
-                });
-                break;
-            }
-        }
-        _OnSidebarIntroductionPresented();
-    }
-    catch (...)
-    {
-        LOG_CAUGHT_EXCEPTION();
-        _ReleaseSidebarIntroduction(false);
-    }
-
-    MUX::Controls::TeachingTip TerminalPage::_PrepareSidebarIntroduction()
-    {
-        if ((_isVerticalLayout && !_tabStrip) ||
-            (!_isVerticalLayout && (!_tabView || !_tabRow || _tabRow.Visibility() != Visibility::Visible)))
-        {
-            return nullptr;
-        }
-        const FrameworkElement tabBar = _isVerticalLayout ? _tabStrip.as<FrameworkElement>() : _tabView.as<FrameworkElement>();
-        if (!tabBar || tabBar.Visibility() != Visibility::Visible ||
-            tabBar.ActualWidth() <= 0 || tabBar.ActualHeight() <= 0)
-        {
-            return nullptr;
-        }
-        // Horizontal tabs can be hosted in the titlebar outside the page Root.
-        const auto root = XamlRoot().Content().as<FrameworkElement>();
-        const auto bounds = tabBar.TransformToVisual(root).TransformBounds(
-            Windows::Foundation::Rect{ 0, 0, static_cast<float>(tabBar.ActualWidth()), static_cast<float>(tabBar.ActualHeight()) });
-        if (bounds.X < 0 || bounds.Y < 0 || bounds.X + bounds.Width > root.ActualWidth() ||
-            bounds.Y + bounds.Height > root.ActualHeight())
-        {
-            return nullptr;
-        }
-        const auto target = _isVerticalLayout ?
-                                winrt::get_self<implementation::TabStrip>(_tabStrip)->SidebarIntroductionTarget() :
-                                winrt::get_self<implementation::TabRowControl>(_tabRow)->HorizontalTabsIntroductionTarget();
-        if (!target || target.Visibility() != Visibility::Visible ||
-            target.ActualWidth() <= 0 || target.ActualHeight() <= 0)
-        {
-            return nullptr;
-        }
-        if (!_isVerticalLayout)
-        {
-            const auto items = _tabView.TabItems();
-            const auto firstTab = items.Size() ? items.GetAt(0).try_as<FrameworkElement>() : nullptr;
-            if (!firstTab || firstTab.Visibility() != Visibility::Visible ||
-                firstTab.ActualWidth() <= 0 || firstTab.ActualHeight() <= 0)
-            {
-                return nullptr;
-            }
-            const auto firstTabBounds = firstTab.TransformToVisual(target.Parent().as<UIElement>()).TransformBounds(Windows::Foundation::Rect{ 0, 0, static_cast<float>(firstTab.ActualWidth()), static_cast<float>(firstTab.ActualHeight()) });
-            Media::TranslateTransform position;
-            position.X(_isRightToLeft ? firstTabBounds.X + firstTabBounds.Width - target.ActualWidth() : firstTabBounds.X);
-            position.Y(firstTabBounds.Y + firstTabBounds.Height - target.ActualHeight());
-            target.RenderTransform(position);
-        }
-        const auto titleKey = _isVerticalLayout ? L"SidebarIntroductionTitle" : L"HorizontalTabsIntroductionTitle";
-        const auto descriptionKey = _isVerticalLayout ? L"SidebarIntroductionDescription" : L"HorizontalTabsIntroductionDescription";
-        if (!HasLibraryResourceWithName(titleKey) || !HasLibraryResourceWithName(descriptionKey) ||
-            !HasLibraryResourceWithName(L"SidebarIntroductionNewBadge") ||
-            (!_isVerticalLayout && !HasLibraryResourceWithName(L"SwitchToVerticalTabsText")))
-        {
-            return nullptr;
-        }
-        const auto titleText = _isVerticalLayout ? RS_(L"SidebarIntroductionTitle") : RS_(L"HorizontalTabsIntroductionTitle");
-        const auto description = _isVerticalLayout ?
-                                     RS_(L"SidebarIntroductionDescription") :
-                                     winrt::hstring{ RS_fmt(L"HorizontalTabsIntroductionDescription", RS_(L"SwitchToVerticalTabsText")) };
-        const auto badge = RS_(L"SidebarIntroductionNewBadge");
-        if (titleText.empty() || description.empty() || badge.empty())
-        {
-            return nullptr;
-        }
-        const auto tip = FindName(L"SidebarIntroductionTip").as<MUX::Controls::TeachingTip>();
-        const auto content = tip.Content().as<FrameworkElement>();
-        content.Width(_isVerticalLayout ? 290 : 300);
-        const auto title = content.FindName(L"SidebarIntroductionTitleText").as<TextBlock>();
-        title.MaxWidth(_isVerticalLayout ? 185 : 230);
-        title.Text(titleText);
-        content.FindName(L"SidebarIntroductionDescriptionText").as<TextBlock>().Text(description);
-        content.FindName(L"SidebarIntroductionNewBadge").as<TextBlock>().Text(badge);
-        tip.Target(target);
-        tip.PreferredPlacement(_isVerticalLayout ? MUX::Controls::TeachingTipPlacementMode::Right : MUX::Controls::TeachingTipPlacementMode::BottomRight);
-        return tip;
-    }
-
-    void TerminalPage::_OnSidebarIntroductionPresented()
-    try
-    {
-        if (!_sidebarIntroductionClaim || _sidebarIntroductionPresented || !_visible || !_activated || !SidebarIntroductionTip().IsOpen())
-        {
-            return;
-        }
-        const auto content = SidebarIntroductionTip().Content().as<FrameworkElement>();
-        const auto title = content.FindName(L"SidebarIntroductionTitleText").as<TextBlock>().Text();
-        const auto subtitle = content.FindName(L"SidebarIntroductionDescriptionText").as<TextBlock>().Text();
-        // WinUI 2 TeachingTip has no Opened event. Observe its popup's layout,
-        // and verify the rendered title/subtitle without private template names.
-        const auto popups = Media::VisualTreeHelper::GetOpenPopupsForXamlRoot(XamlRoot());
-        for (const auto& popup : popups)
-        {
-            const auto content = popup.Child().try_as<FrameworkElement>();
-            if (!popup.IsOpen() || !content || content.ActualWidth() <= 0 || content.ActualHeight() <= 0)
-            {
-                continue;
-            }
-            bool titleVisible = false;
-            bool subtitleVisible = false;
-            std::vector<DependencyObject> pending{ content };
-            for (auto visited = 0; !pending.empty() && visited < 512; ++visited)
-            {
-                const auto element = pending.back();
-                pending.pop_back();
-                if (const auto text = element.try_as<TextBlock>();
-                    text && text.Visibility() == Visibility::Visible && text.ActualWidth() > 0 && text.ActualHeight() > 0)
-                {
-                    titleVisible |= text.Text() == title;
-                    subtitleVisible |= text.Text() == subtitle;
-                }
-                const auto children = Media::VisualTreeHelper::GetChildrenCount(element);
-                for (auto child = 0; child < children; ++child)
-                {
-                    pending.emplace_back(Media::VisualTreeHelper::GetChild(element, child));
-                }
-            }
-            if (titleVisible && subtitleVisible)
-            {
-                _sidebarIntroductionPopup = popup;
-                _sidebarIntroductionPresented = true;
-                _sidebarIntroductionLayoutRevoker.revoke();
-                return;
-            }
-        }
-    }
-    catch (...)
-    {
-        LOG_CAUGHT_EXCEPTION();
-        _ReleaseSidebarIntroduction(false);
-    }
-
-    void TerminalPage::_OnSidebarIntroductionClosed(const MUX::Controls::TeachingTip&, const IInspectable& args)
-    {
-        if (!_sidebarIntroductionClaim)
-        {
-            return;
-        }
-        const auto closed = args.try_as<MUX::Controls::TeachingTipClosedEventArgs>();
-        const bool dismissed = closed && closed.Reason() != MUX::Controls::TeachingTipCloseReason::Programmatic;
-        if (_ReleaseSidebarIntroduction(dismissed) && dismissed && _sidebarIntroductionTimer)
-        {
-            _sidebarIntroductionTimer.Stop();
-        }
-    }
-
-    void TerminalPage::_OnSidebarIntroductionCloseButtonClick(const MUX::Controls::TeachingTip&, const IInspectable&)
-    {
-        if (_sidebarIntroductionClaim)
-        {
-            _sidebarIntroductionDismissed = true;
-        }
-    }
-
-    void TerminalPage::WindowMoved()
-    {
-        if (_sidebarIntroductionClaim)
-        {
-            if (const auto tip = SidebarIntroductionTip(); tip && tip.IsOpen())
-            {
-                tip.IsOpen(false);
-            }
-            _ReleaseSidebarIntroduction(false);
-        }
     }
 
     winrt::hstring TerminalPage::ApplicationDisplayName()
@@ -9466,30 +8999,19 @@ namespace winrt::TerminalApp::implementation
         return _ShowDialogHelper(L"LargePasteDialog");
     }
 
-    // Method Description:
-    // - Builds the flyout (dropdown) attached to the new tab button, and
-    //   attaches it to the button. Populates the flyout with one entry per
-    //   Profile, displaying the profile's name. Clicking each flyout item will
-    //   open a new tab with that profile.
-    //   Below the profiles are the static menu items: settings, command palette
-    void TerminalPage::_CreateNewTabFlyout()
+    // Both layouts share one flyout. Settings reload replaces it, so menu
+    // items and profile icons need only be created on its first opening.
+    void TerminalPage::_PopulateNewTabFlyout(const WUX::Controls::MenuFlyout& flyout)
     {
-        auto newTabFlyout = WUX::Controls::MenuFlyout{};
-        newTabFlyout.Placement(WUX::Controls::Primitives::FlyoutPlacementMode::BottomEdgeAlignedLeft);
-
-        // Create profile entries from the NewTabMenu configuration using a
-        // recursive helper function. This returns a std::vector of FlyoutItemBases,
-        // that we then add to our Flyout.
-        auto entries = ::Microsoft::Terminal::NewTabMenu::GroupDefaultProfiles(_settings.GlobalSettings().NewTabMenu());
-        auto items = _CreateNewTabFlyoutItems(entries);
-        for (const auto& item : items)
+        const auto menu = flyout.Items();
+        if (menu.Size() != 0)
         {
-            newTabFlyout.Items().Append(item);
+            return;
         }
 
-        // add menu separator
-        auto separatorItem = WUX::Controls::MenuFlyoutSeparator{};
-        newTabFlyout.Items().Append(separatorItem);
+        const auto entries = ::Microsoft::Terminal::NewTabMenu::GroupDefaultProfiles(_settings.GlobalSettings().NewTabMenu());
+        auto items = _CreateNewTabFlyoutItems(entries);
+        items.emplace_back(WUX::Controls::MenuFlyoutSeparator{});
 
         // add static items
         {
@@ -9506,7 +9028,7 @@ namespace winrt::TerminalApp::implementation
             settingsItem.Icon(ico);
 
             settingsItem.Click({ this, &TerminalPage::_SettingsButtonOnClick });
-            newTabFlyout.Items().Append(settingsItem);
+            items.emplace_back(settingsItem);
 
             auto actionMap = _settings.ActionMap();
             const auto settingsKeyChord{ actionMap.GetKeyBindingForAction(L"Terminal.OpenSettingsUI") };
@@ -9529,7 +9051,7 @@ namespace winrt::TerminalApp::implementation
             commandPaletteFlyout.Icon(commandPaletteIcon);
 
             commandPaletteFlyout.Click({ this, &TerminalPage::_CommandPaletteButtonOnClick });
-            newTabFlyout.Items().Append(commandPaletteFlyout);
+            items.emplace_back(commandPaletteFlyout);
 
             const auto commandPaletteKeyChord{ actionMap.GetKeyBindingForAction(L"Terminal.ToggleCommandPalette") };
             if (commandPaletteKeyChord)
@@ -9550,8 +9072,19 @@ namespace winrt::TerminalApp::implementation
             aboutFlyout.Icon(aboutIcon);
 
             aboutFlyout.Click({ this, &TerminalPage::_AboutButtonOnClick });
-            newTabFlyout.Items().Append(aboutFlyout);
+            items.emplace_back(aboutFlyout);
         }
+
+        for (const auto& item : items)
+        {
+            menu.Append(item);
+        }
+    }
+
+    void TerminalPage::_CreateNewTabFlyout()
+    {
+        auto newTabFlyout = WUX::Controls::MenuFlyout{};
+        newTabFlyout.Placement(WUX::Controls::Primitives::FlyoutPlacementMode::BottomEdgeAlignedLeft);
 
         // Before opening the fly-out set focus on the current tab
         // so no matter how fly-out is closed later on the focus will return to some tab.
@@ -9561,9 +9094,10 @@ namespace winrt::TerminalApp::implementation
         // Since the previous focus location might be discarded in the background,
         // e.g., the command palette will be dismissed by the menu,
         // and then closing the fly-out will move the focus to wrong location.
-        newTabFlyout.Opening([weakThis{ get_weak() }](auto&&, auto&&) {
+        newTabFlyout.Opening([weakThis{ get_weak() }](const IInspectable& sender, auto&&) {
             if (auto page{ weakThis.get() })
             {
+                page->_PopulateNewTabFlyout(sender.as<WUX::Controls::MenuFlyout>());
                 page->_FocusCurrentTab(true);
 
                 TraceLoggingWrite(
@@ -10626,13 +10160,13 @@ namespace winrt::TerminalApp::implementation
             }
         }
 
-        // If WTA signals a new agent selection (e.g. from FRE or preflight),
+        // If WTA signals a new agent selection during preflight,
         // persist it to settings so the next launch uses the same agent.
         // BUT: never let a tab that the user pinned to a per-tab agent
         // write that choice back to the global default — otherwise picking
         // Gemini for one tab would silently change every other (non-pinned)
-        // tab's default. Tabs without an override still persist (legacy FRE
-        // behavior); a missing tab_id (broadcast context) also persists.
+        // tab's default. Tabs without an override still persist, as does
+        // a missing tab_id (broadcast context).
         const auto selectedAgent = pickStr("selected_agent");
         bool emittingTabHasOverride = false;
         if (statusTab)
@@ -10787,21 +10321,6 @@ namespace winrt::TerminalApp::implementation
                     const std::string_view view = impl->IsSessionsView() ? "sessions" : "chat";
                     const bool paneOpen = !tabImpl->HasStashedAgentPane();
                     _RequestAgentStateForTab(tabImpl, view, paneOpen);
-
-                    if (!_freAutoInstallTargetTabId.empty() &&
-                        tabImpl->StableId() == _freAutoInstallTargetTabId)
-                    {
-                        if (agentId == L"copilot")
-                        {
-                            Json::Value installParams;
-                            installParams["tab_id"] = winrt::to_string(tabImpl->StableId());
-                            installParams["agent_id"] = "copilot";
-                            _agentPaneLog(
-                                "OnAgentStatusChanged: delivering one-shot FRE Copilot install request");
-                            _RaiseProtocolEvent("fre_auto_install_selected_agent", installParams);
-                        }
-                        _freAutoInstallTargetTabId = {};
-                    }
                 }
             }
         };
@@ -11152,31 +10671,7 @@ namespace winrt::TerminalApp::implementation
                     // spawn path. View defaults to chat unless `view=sessions`.
                     const bool intoSessions = view.has_value() && *view == "sessions";
 
-                    // Plan-C: consume any pending load-session hint for
-                    // this tab. Set by `OnResumeInNewAgentTabRequested`
-                    // when the user pressed Enter on a Historical/Ended
-                    // row in session management view — the new helper boots straight into a
-                    // `session/load` of the requested session id instead
-                    // of creating a fresh session. One-shot: the entry
-                    // is moved out and erased here so a later
-                    // `agent_state_changed` for the same tab (e.g. a
-                    // tab_changed echo) doesn't accidentally re-spawn.
-                    std::string pendingSid;
-                    std::string pendingCwd;
-                    bool resumedPendingSession = false;
-                    if (const auto it = _pendingLoadSessions.find(tabId); it != _pendingLoadSessions.end())
-                    {
-                        pendingSid = std::move(it->second.sessionId);
-                        pendingCwd = std::move(it->second.cwd);
-                        _pendingLoadSessions.erase(it);
-                        resumedPendingSession = true;
-                        _agentPaneLog("OnAgentStateChanged: consuming pending load_session for tab " + winrt::to_string(tabId));
-                    }
-                    _AutoCreateHiddenAgentPaneShared(targetTab, intoSessions, /*autoStash*/ false, pendingSid, pendingCwd);
-                    if (resumedPendingSession)
-                    {
-                        _selectedTabItem(targetTab->TabViewItem());
-                    }
+                    _AutoCreateHiddenAgentPaneShared(targetTab, intoSessions);
                 }
             }
             else
@@ -11895,17 +11390,9 @@ namespace winrt::TerminalApp::implementation
     //                          params:{window_id, session_id, cwd, agent_id,
     //                                  agent_model, agent_source, wsl_distro, tab_id?}}.
     // Sent by the session view's Enter handler on a Historical/Ended row
-    // (Plan-C ResumeInAgentPane path). We:
-    //   1. Reserve the exact Agent provider and load request before creating
-    //      a new tab, suppressing its ordinary deferred Agent pre-warm.
-    //   2. Bind the reservation to the new tab's StableId during
-    //      `_InitializeTab`.
-    //   3. Ask wta to mark the new tab's agent pane as open. wta echoes
-    //      `agent_state_changed{pane_open:true, tab_id:<new>}` which
-    //      lands in `OnAgentStateChanged`; the pending entry is consumed
-    //      there and passed to `_AutoCreateHiddenAgentPaneShared` so the
-    //      newly-spawned helper boots with `--initial-load-session-id`
-    //      (atomic spawn + `session/load` via main.rs Plan-C glue).
+    // (Plan-C ResumeInAgentPane path). Start the new tab's own helper with
+    // --initial-load-session-id. A shell-only tab has no helper to echo a
+    // set_agent_state request, and other tabs' helpers must ignore it.
     //
     // No separate `load_session` VT broadcast — the prior design had a
     // race where the broadcast often arrived at the WRONG helper because
@@ -12140,37 +11627,21 @@ namespace winrt::TerminalApp::implementation
             newTerminalArgs.StartingDirectory(winrt::to_hstring(cwdStr));
         }
 
-        // Reserve the provider before `_InitializeTab` queues ordinary pre-warm.
-        _pendingNewTabLoadSession = _PendingLoadSession{
-            sessionIdStr,
-            cwdStr,
-            winrt::hstring{ backend->agentId },
-            winrt::to_hstring(agentModelStr),
-            winrt::to_hstring(agentSourceStr),
-            winrt::hstring{ backend->wslDistro },
-        };
-        const auto clearReservation = wil::scope_exit([&]() {
-            _pendingNewTabLoadSession.reset();
-        });
-        const auto hr = _OpenNewTab(newTerminalArgs, /*openInBackground*/ false);
-        if (FAILED(hr))
+        // Bind to the actual creation result, never whichever tab is focused
+        // after an elevation redirect. Do this before deferred prewarm runs.
+        winrt::com_ptr<Tab> newTab;
+        if (FAILED(_OpenNewTab(newTerminalArgs, /*openInBackground*/ false, &newTab)) || !newTab)
         {
-            _agentPaneLog("OnResumeInNewAgentTabRequested: _OpenNewTab failed");
+            _agentPaneLog("OnResumeInNewAgentTabRequested: no new local tab");
             return;
         }
-
-        // Step 2: ask wta to mark the new tab as having an open agent pane.
-        // `_InitializeTab` already moved the reservation into
-        // `_pendingLoadSessions` before queueing ordinary pre-warm. The resulting
-        // `agent_state_changed{pane_open:true}` lands in
-        // `OnAgentStateChanged`, which consumes the pending entry and
-        // spawns the helper with the bundled resume request.
-        const auto newTab = _GetFocusedTabImpl();
-        if (!newTab)
-        {
-            _agentPaneLog("OnResumeInNewAgentTabRequested: no focused tab after _OpenNewTab");
-            return;
-        }
+        newTab->SuppressAgentPrewarm();
+        newTab->SetAgentOverride(winrt::hstring{ backend->agentId },
+                                 winrt::to_hstring(agentModelStr),
+                                 {},
+                                 winrt::to_hstring(agentSourceStr),
+                                 winrt::hstring{ backend->wslDistro },
+                                 Tab::AgentOverrideOrigin::Restore);
         const auto newStableId = newTab->StableId();
         if (params["sidebar_activation_id"].isString())
         {
@@ -12181,19 +11652,11 @@ namespace winrt::TerminalApp::implementation
                 _historyActivationAges.erase(age);
             }
         }
-        if (newStableId.empty())
+        if (!_AutoCreateHiddenAgentPaneShared(newTab, /*intoSessionsView*/ false, /*autoStash*/ false, sessionIdStr, cwdStr))
         {
-            _agentPaneLog("OnResumeInNewAgentTabRequested: new tab has empty StableId");
-            return;
+            _pendingSidebarResumeTelemetry.erase(newStableId);
+            _agentPaneLog("OnResumeInNewAgentTabRequested: could not start resume helper");
         }
-        if (!_pendingLoadSessions.contains(newStableId))
-        {
-            _agentPaneLog("OnResumeInNewAgentTabRequested: reservation was not bound to new tab");
-            return;
-        }
-        _agentPaneLog("OnResumeInNewAgentTabRequested: bound pending load_session for tab " +
-                      winrt::to_string(newStableId) + " session_id=" + sessionIdStr);
-        _RequestAgentStateForTab(newTab, std::nullopt, /*pane_open*/ true);
     }
 
     void TerminalPage::_NotifyRestoredSessionBindings(const winrt::com_ptr<Tab>& tab)
@@ -12341,6 +11804,9 @@ namespace winrt::TerminalApp::implementation
         _paneAgentSessions.insert_or_assign(*paneSessionId, binding);
         _interactiveResumeSessions.insert_or_assign(*paneSessionId, binding);
         _explicitNativeAgentSessions.insert(*paneSessionId);
+        // The ready-receiver replay below can recover this exact binding if
+        // the first resume marker arrived before the listener subscribed.
+        _EnsureSharedWtaService();
         winrt::get_self<ContentManager>(_manager)->SetExplicitNativeAgentProvider(control.ContentId(), binding.agent);
         const auto nativeFallback = !_settings.GlobalSettings().EffectiveAgentSessionManagementEnabled();
         _PublishNativeAgentObservation(control, "reset", true, std::nullopt, nativeFallback);
@@ -12500,6 +11966,10 @@ namespace winrt::TerminalApp::implementation
                 if (const auto tab = _FindTabByStableId(winrt::to_hstring(params.get("tab_id", "").asString())))
                 {
                     _ReplayRestoredSessionBindings(tab);
+                    if (tab->ColdDiagnostic() && params["helper_pane_id"].isString())
+                    {
+                        _DeliverColdAutofix(tab, params["helper_pane_id"].asString());
+                    }
                 }
             }
             return;
@@ -12573,6 +12043,17 @@ namespace winrt::TerminalApp::implementation
                                     eventName == "agent.session.start";
         const bool promptSubmitted = eventName == "agent.prompt.submit";
         const auto agent = params.get("agent", params.get("cli_source", "")).asString();
+        // COM fans out across windows. Only the owner of a live pane can
+        // demand a service, never an empty or foreign WT_SESSION.
+        if (!sessionEnded && !sessionUnbound && !agent.empty() &&
+            (eventName.starts_with("agent.") || !agentSessionId.empty()) &&
+            !SharedWta::Instance().IsRunning() && _FindTabForSessionId(paneId))
+        {
+            if (_EnsureSharedWtaService())
+            {
+                _RequestAgentSnapshotRefresh();
+            }
+        }
         const auto& payload = params["payload"];
         const auto paneOwner = payload.isObject() ? payload.get("pane_owner", Json::Value{}) : Json::Value{};
         if (agent == "opencode" && paneOwner.isBool() && !paneOwner.asBool())
@@ -13611,6 +13092,15 @@ namespace winrt::TerminalApp::implementation
         }
         const auto replacement = _lastReadyNativeAgentReceiverGeneration != receiverGeneration;
         _lastReadyNativeAgentReceiverGeneration = receiverGeneration;
+        if (replacement && SharedWta::Instance().IsRunning())
+        {
+            // A master starting or recovering from cached argv may have missed a
+            // settings change before it subscribed. No helper is required here.
+            Json::Value params;
+            params["window_id"] = std::to_string(_WindowProperties.WindowId());
+            params["sidebar_session_auto_discovery"] = _settings.GlobalSettings().SidebarSessionAutoDiscoveryEnabled();
+            _RaiseProtocolEvent("agent_config_changed", params);
+        }
         if (replacement && _settings.GlobalSettings().EffectiveAgentSessionManagementEnabled())
         {
             for (const auto& runtimeTab : _RuntimeTabs())
@@ -15027,6 +14517,12 @@ namespace winrt::TerminalApp::implementation
             return;
         }
 
+        // Rich Tab is a passive reader. The shell already owns its CWD;
+        // looking for an agent must not create a service to report none.
+        if (!_historyRefreshInFlight && !SharedWta::Instance().IsRunning())
+        {
+            return;
+        }
         if (!_EnsureSharedWtaService())
         {
             if (_historyRefreshInFlight)
@@ -15546,6 +15042,12 @@ namespace winrt::TerminalApp::implementation
 
     std::string TerminalPage::_FindTabIdForSessionId(const std::string_view sessionId)
     {
+        const auto tab = _FindTabForSessionId(sessionId);
+        return tab ? winrt::to_string(tab->StableId()) : std::string{};
+    }
+
+    winrt::com_ptr<Tab> TerminalPage::_FindTabForSessionId(const std::string_view sessionId)
+    {
         for (const auto& tab : _RuntimeTabs())
         {
             const auto tabImpl = _GetTabImpl(tab);
@@ -15564,7 +15066,7 @@ namespace winrt::TerminalApp::implementation
             });
             if (match)
             {
-                return winrt::to_string(tabImpl->StableId());
+                return tabImpl;
             }
         }
         return {};
@@ -16085,7 +15587,8 @@ namespace winrt::TerminalApp::implementation
                                 return;
                             }
 
-                            const auto tabIdStr = page->_FindTabIdForSessionId(paneIdStr);
+                            const auto ownerTab = page->_FindTabForSessionId(paneIdStr);
+                            const auto tabIdStr = ownerTab ? winrt::to_string(ownerTab->StableId()) : std::string{};
 
                             if (isResumeCommandEvent)
                             {
@@ -16205,6 +15708,10 @@ namespace winrt::TerminalApp::implementation
                                 params["foreground_retirement"] = std::move(promptContext);
                             }
                             page->_RaiseProtocolEvent("vt_sequence", params);
+                            if (ownerTab)
+                            {
+                                page->_TrackColdAutofix(ownerTab, paneIdStr, isShellPrompt ? "osc:133;A" : std::string_view{ seqStr });
+                            }
                         });
                 });
 
@@ -16893,7 +16400,6 @@ namespace winrt::TerminalApp::implementation
         {
             co_return;
         }
-        // FRE can leave this window empty while other tabs are already headless.
         if (_tabs.Size() != 0 && _ShouldWarnOnClose() &&
             !_displayingCloseDialog)
         {
@@ -18044,6 +17550,7 @@ namespace winrt::TerminalApp::implementation
         if (!firstSplit)
         {
             destinationTab->CopyKeepRunningState(*sourceTab);
+            destinationTab->ColdDiagnostic() = std::exchange(sourceTab->ColdDiagnostic(), std::nullopt);
             if (sourceTab->AgentPrewarmSuppressed())
             {
                 destinationTab->SuppressAgentPrewarm();
@@ -18512,11 +18019,6 @@ namespace winrt::TerminalApp::implementation
     // - See Pane::CalcSnappedDimension
     float TerminalPage::CalcSnappedDimension(const bool widthOrHeight, const float dimension) const
     {
-        if (_IsFreRequired())
-        {
-            return static_cast<float>(ClampFreMinimumWindowDimension(widthOrHeight, dimension));
-        }
-
         if (_settings && _settings.GlobalSettings().SnapToGridOnResize())
         {
             if (const auto tabImpl{ _GetFocusedTabImpl() })
@@ -19550,6 +19052,12 @@ namespace winrt::TerminalApp::implementation
         const auto nativeAgentProvider = newTerminalArgs && !newTerminalArgs.NativeAgentProviderId().empty() ?
                                              newTerminalArgs.NativeAgentProviderId() :
                                              winrt::hstring{ profileProvider };
+        if (!nativeAgentProvider.empty() || !restoredAgent.agent.empty() || !controlSettings.DefaultSettings()->NativeAgentSessionId().empty())
+        {
+            // Start tracking before the native CLI connects. No assistant or
+            // ACP session is needed for profile status or exact restoration.
+            _EnsureSharedWtaService();
+        }
         const auto control = _CreateNewControlAndContent(controlSettings, connection, nativeAgentProvider);
 
         // Two kinds of pane replay their own history and must not also be
@@ -20497,14 +20005,6 @@ namespace winrt::TerminalApp::implementation
         ChangeMaximizeRequested.raise(*this, nullptr);
     }
 
-    bool TerminalPage::_CanShowAgentProfilesIntroduction()
-    {
-        return _visible && _activated && !_windowPanesShutdown &&
-               !(CommandPaletteElement() && CommandPaletteElement().Visibility() == Visibility::Visible) &&
-               !(SuggestionsElement() && SuggestionsElement().Visibility() == Visibility::Visible) &&
-               !(FreOverlayElement() && FreOverlayElement().Visibility() == Visibility::Visible);
-    }
-
     TerminalApp::IPaneContent TerminalPage::_makeSettingsContent()
     {
         if (auto app{ winrt::Windows::UI::Xaml::Application::Current().try_as<winrt::TerminalApp::App>() })
@@ -20521,14 +20021,6 @@ namespace winrt::TerminalApp::implementation
         auto sui = settingsContent->SettingsUI();
         sui.FlowDirection(_isRightToLeft ? FlowDirection::RightToLeft : FlowDirection::LeftToRight);
         _settingsMainPage = sui;
-
-        sui.SetAgentProfilesIntroductionPresentationGate([weak = get_weak()]() {
-            if (const auto page = weak.get())
-            {
-                return page->_CanShowAgentProfilesIntroduction();
-            }
-            return false;
-        });
 
         sui.InitShellIntegrationRequested({ get_weak(), &TerminalPage::_OnSettingsInitShellIntegration });
 

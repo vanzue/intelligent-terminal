@@ -123,8 +123,8 @@ Describe 'Feature: sidebar metadata belongs to its window' -Tag @('Feature', 'Si
             $LASTEXITCODE | Should -Be 0
 
             $profile = '{' + [guid]::NewGuid() + '}'
-            $script:app = Start-Terminal -Package Dev -PassFre $true -State @{
-                sidebarLayoutMigrationCompleted = $true; sidebarIntroductionShown = $true
+            $script:app = Start-Terminal -Package Dev -State @{
+                sidebarLayoutMigrationCompleted = $true
             } -Settings @{
                 language = 'en-US'; tabLayout = 'vertical'; defaultProfile = $profile; startupActions = ''
                 firstWindowPreference = 'defaultProfile'; windowingBehavior = 'useNew'
@@ -140,7 +140,6 @@ Describe 'Feature: sidebar metadata belongs to its window' -Tag @('Feature', 'Si
             $loadedSettings = Invoke-WtCli -App $script:app -Arguments @('get-settings')
             $loadedSettings.defaultProfile | Should -Be $profile
             $loadedSettings.agentSessionManagementEnabled | Should -BeTrue
-            $pipe = Get-WtaMasterPipe -App $script:app
             Set-OnlyMetadataField -Window $script:app -Field RichTabBranchVisibleItem
             $title = 'Native worktree fixture'
             $command = "`"$pwsh`" -NoLogo -NoProfile -NoExit"
@@ -152,6 +151,7 @@ Describe 'Feature: sidebar metadata belongs to its window' -Tag @('Feature', 'Si
                     Where-Object { $_.session_id -eq $created.session_id -and
                         $_.native_agent_provider_id -eq 'copilot' }
             }
+            $pipe = Get-WtaMasterPipe -App $script:app
             $pane.cwd | Should -Be $main -Because 'the terminal launch directory differs from the agent session directory'
             $sendSession = {
                 param([string]$SessionId, [string]$Directory)
@@ -223,8 +223,8 @@ Describe 'Feature: sidebar metadata belongs to its window' -Tag @('Feature', 'Si
             -c "core.hooksPath=$script:repository" commit --allow-empty --quiet -m 'Create metadata fixture'
         $LASTEXITCODE | Should -Be 0
         $profile = '{' + [guid]::NewGuid() + '}'
-        $script:app = Start-Terminal -Package Dev -PassFre $true -State @{
-            sidebarLayoutMigrationCompleted = $true; sidebarIntroductionShown = $true
+        $script:app = Start-Terminal -Package Dev -State @{
+            sidebarLayoutMigrationCompleted = $true
         } -Settings @{
             language = 'en-US'; tabLayout = 'vertical'; defaultProfile = $profile; startupActions = ''
             firstWindowPreference = 'defaultProfile'; windowingBehavior = 'useNew'
@@ -283,8 +283,8 @@ Describe 'Feature: sidebar metadata belongs to its window' -Tag @('Feature', 'Si
         New-Item -ItemType Directory -Path (Join-Path $directory 'child') -Force | Out-Null
         $profile = '{' + [guid]::NewGuid() + '}'
         try {
-            $script:app = Start-Terminal -Package Dev -PassFre $true -State @{
-                sidebarLayoutMigrationCompleted = $true; sidebarIntroductionShown = $true
+            $script:app = Start-Terminal -Package Dev -State @{
+                sidebarLayoutMigrationCompleted = $true
             } -Settings @{
                 language = 'en-US'; tabLayout = 'vertical'; defaultProfile = $profile; startupActions = ''
                 actions = @(@{

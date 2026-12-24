@@ -1886,14 +1886,11 @@ namespace winrt::TerminalApp::implementation
         args.Handled(true);
     }
 
-    void TerminalPage::_HandleOpenAgentSessions(const IInspectable& sender,
+    void TerminalPage::_HandleOpenAgentSessions(const IInspectable& /*sender*/,
                                                 const ActionEventArgs& args)
     {
-        if (_isVerticalLayout)
-        {
-            _HandleToggleSidebarRecentAgentSessions(sender, args);
-            return;
-        }
+        // Opening the session picker must not change a persistent sidebar preference.
+        // ToggleSidebarRecentAgentSessions remains available as a separate action.
 
         OutputDebugStringW(L"[AgentPane] _HandleOpenAgentSessions called\n");
         const auto activeTabPre = _GetFocusedTabImpl();
@@ -1933,64 +1930,7 @@ namespace winrt::TerminalApp::implementation
     void TerminalPage::_HandleTriggerAutofix(const IInspectable& /*sender*/,
                                              const ActionEventArgs& args)
     {
-        // Per-tab: read autofix state from the active tab's AgentPaneContent.
-        const auto activeTab = _GetFocusedTabImpl();
-        if (!activeTab)
-        {
-            return;
-        }
-        const auto agentContent = activeTab->FindAgentPaneContent();
-        if (!agentContent)
-        {
-            return;
-        }
-        const auto impl = winrt::get_self<winrt::TerminalApp::implementation::AgentPaneContent>(agentContent);
-        if (!impl)
-        {
-            return;
-        }
-        using AS = winrt::TerminalApp::implementation::AgentPaneContent::AutofixState;
-        const auto state = impl->GetAutofixState();
-        // Open or focus the active tab's agent pane (shared by Detected and
-        // Review). Opening the pane dismisses Review, not Detected.
-        const auto openAgentPaneForReview = [&]() {
-            const auto agentPane = activeTab->FindAgentPane();
-            if (agentPane && !agentPane->IsHidden())
-            {
-                if (agentContent.IsSessionsView())
-                {
-                    _RequestAgentStateForTab(activeTab, "chat", std::nullopt);
-                }
-            }
-            else
-            {
-                _OpenOrReuseAgentPane(/*intoSessionsView*/ false, L"Autofix");
-            }
-        };
-        if (state == AS::Detected)
-        {
-            // "Ask the agent for a fix": open the pane, then fire the LLM.
-            openAgentPaneForReview();
-            Json::Value evt;
-            evt["type"] = "event";
-            evt["method"] = "autofix_execute_from_detected";
-            Json::Value params;
-            params["pane_id"] = winrt::to_string(impl->GetLastErrorPaneId());
-            params["tab_id"] = winrt::to_string(activeTab->StableId());
-            evt["params"] = params;
-            Json::StreamWriterBuilder wb;
-            wb["indentation"] = "";
-            ProtocolVtSequenceReceived.raise(
-                *this,
-                winrt::to_hstring(Json::writeString(wb, evt)));
-            args.Handled(true);
-        }
-        else if (state == AS::Review)
-        {
-            // Result is ready in the pane chat — just open it for review.
-            openAgentPaneForReview();
-            args.Handled(true);
-        }
+        args.Handled(_TriggerAutofix());
     }
 
     // Bundle WTA / Intelligent Terminal diagnostic logs into a timestamped zip on the
@@ -2196,7 +2136,7 @@ namespace winrt::TerminalApp::implementation
                 // Skipped shells are reported as success-already-installed
                 // so the all-installed / any-failure UI verdict below
                 // doesn't flag a missing shell as a failure.
-                const auto results = installShellIntegration(ShellIntegrationSweep::PowerShellPolicyCheck::Probe);
+                const auto results = installShellIntegration();
 
                 // Aggregate verdict across ALL four flavors (pwsh, WinPS,
                 // bash, every WSL distro). The earlier two-flavor version
@@ -2282,8 +2222,7 @@ namespace winrt::TerminalApp::implementation
                 // needs to change execution policy, not retry). Build the body
                 // as a TextBlock with the sentence on one line and a clickable
                 // "Learn how to fix this manually" Hyperlink on a separate
-                // line below — matches the FreOverlay error-banner pattern
-                // and avoids any concat/RTL issues with inline links.
+                // line below to avoid concat/RTL issues with inline links.
                 if (auto presenter{ strong->_dialogPresenter.get() })
                 {
                     Controls::ContentDialog dialog;
@@ -2301,7 +2240,7 @@ namespace winrt::TerminalApp::implementation
                     Documents::Hyperlink link;
                     link.NavigateUri(winrt::Windows::Foundation::Uri{ L"https://aka.ms/intelligent-terminal-dependency#41-powershell" });
                     Documents::Run linkRun;
-                    linkRun.Text(RS_(L"FreOverlay_ErrorHelpLink"));
+                    linkRun.Text(RS_(L"ShellIntegration_ErrorHelpLink"));
                     link.Inlines().Append(linkRun);
                     body.Inlines().Append(link);
 
@@ -2347,7 +2286,7 @@ namespace winrt::TerminalApp::implementation
     // effective detection setting. No dialog — this is the background
     // reconcile that keeps $PROFILE in sync with the user's stored
     // preference (including roaming/sync arrivals on fresh machines and
-    // toggle-OFF cleanup that the FRE/Settings-Save dialog path doesn't
+    // toggle-OFF cleanup that the Settings-Save dialog path doesn't
     // perform). Install/Uninstall are both idempotent.
     safe_void_coroutine TerminalPage::_ReconcileShellIntegration()
     {

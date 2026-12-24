@@ -215,8 +215,8 @@ Describe 'Feature: master-owned session refresh' -Tag @('Feature', 'SessionRefre
         }
         Stop-StaleItInstances -App $script:target
         $script:ownsConfig = $true
-        $script:app = Start-Terminal -Package Dev -CleanSettings $false -PassFre $true -State @{
-            featureRolloutId = '{00000000-0000-0000-0000-000000000001}'; sidebarRolloutVersion = 1; sidebarRolloutAssignment = 'Sidebar'; sidebarLayoutMigrationCompleted = $true; sidebarIntroductionShown = $true
+        $script:app = Start-Terminal -Package Dev -CleanSettings $false -State @{
+            featureRolloutId = '{00000000-0000-0000-0000-000000000001}'; sidebarRolloutVersion = 1; sidebarRolloutAssignment = 'Sidebar'; sidebarLayoutMigrationCompleted = $true
         } -Settings @{
             profiles = $profiles; defaultProfile = $profileId
             firstWindowPreference = 'defaultProfile'; startupActions = ''
@@ -224,6 +224,8 @@ Describe 'Feature: master-owned session refresh' -Tag @('Feature', 'SessionRefre
             acpAgent = $script:provider; acpCustomCommand = $command; acpModel = ''
             customModelSelection = ''; autoFixEnabled = $false
             # History ACP is independent of native CLI hook reconciliation.
+            showAgentBottomBar = $true
+            sidebarSessionAutoDiscoveryEnabled = $true
             agentSessionManagementEnabled = $false
         }
         $script:logApp = $script:app.PSObject.Copy()

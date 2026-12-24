@@ -209,5 +209,8 @@ namespace Microsoft.Terminal.Settings.Model
         INHERITABLE_SETTING(Boolean, SidebarCollapsed);
 
         INHERITABLE_SETTING(Boolean, AgentProfileStartingDirectoryMigrationCompleted);
+        INHERITABLE_SETTING(Boolean, AgentPanePrewarmEnabled);
+        INHERITABLE_SETTING(Boolean, SidebarSessionAutoDiscoveryEnabled);
+        INHERITABLE_SETTING(Boolean, ShowAgentBottomBar);
     }
 }

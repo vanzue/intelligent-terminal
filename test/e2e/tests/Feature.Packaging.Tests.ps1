@@ -2,7 +2,7 @@
 # Release checklist §9 Packaging/protocol + §10 Diagnostics/logging.
 #   Invoke-Pester test/e2e/tests -Tag Feature
 # Maps to checklist items (auto): packaged wta present, packaged identity, WT_COM_CLSID,
-# wtcli list-panes/capture-pane/send-keys/listen, master+helper start, logs+version dir.
+# wtcli list-panes/capture-pane/send-keys/listen, on-demand helper, logs+version dir.
 
 BeforeDiscovery {
     $script:Ready = [bool](Get-AppxPackage | Where-Object { $_.Name -like '*IntelligentTerminal*' })
@@ -14,7 +14,7 @@ BeforeDiscovery {
 Describe 'Feature §9 Packaging + protocol' -Tag 'Feature' -Skip:(-not $script:Ready) {
     BeforeAll {
         Import-Module (Join-Path $PSScriptRoot '..\ItE2E\ItE2E.psd1') -Force
-        $script:app = Start-Terminal -Package (Get-ItTestPackage) -PassFre $true
+        $script:app = Start-Terminal -Package (Get-ItTestPackage)
     }
     AfterAll { if ($script:app) { Stop-Terminal -App $script:app } }
 
@@ -94,12 +94,13 @@ Describe 'Feature §9 Packaging + protocol' -Tag 'Feature' -Skip:(-not $script:R
         $cl = Get-CimInstance Win32_Process -Filter "Name='wta.exe'" | ForEach-Object { $_.CommandLine }
         ($cl -join "`n") | Should -Match '--master'
     }
-    It 'WTA helper starts per tab/pane (pre-warm)' {
-        $cl = Get-CimInstance Win32_Process -Filter "Name='wta.exe'" | ForEach-Object { $_.CommandLine }
-        ($cl -join "`n") | Should -Match '--connect-master|--owner-tab-id'
+    It 'The default shell starts without an agent helper' {
+        @(Get-CimInstance Win32_Process -Filter "Name='wta.exe' AND ParentProcessId=$($script:app.Pid)" |
+            Where-Object { $_.CommandLine -match '--connect-master|--owner-tab-id' }) | Should -HaveCount 0
     }
     It 'Master/helper crash recovery is acceptable (WT survives master kill)' {
-        $masterPid = (Get-CimInstance Win32_Process -Filter "Name='wta.exe'" | Where-Object { $_.CommandLine -match '--master' } | Select-Object -First 1).ProcessId
+        $masterPid = (Get-CimInstance Win32_Process -Filter "Name='wta.exe' AND ParentProcessId=$($script:app.Pid)" |
+            Where-Object { $_.ExecutablePath -eq $script:app.WtaPath -and $_.CommandLine -match '--master\b' } | Select-Object -First 1).ProcessId
         if (-not $masterPid) { Set-ItResult -Skipped -Because 'no master found'; return }
         Stop-Process -Id $masterPid -Force
         Start-Sleep -Seconds 3
@@ -114,7 +115,7 @@ Describe 'Feature §9 Packaging + protocol' -Tag 'Feature' -Skip:(-not $script:R
 Describe 'Feature §10 Diagnostics + logging' -Tag 'Feature' -Skip:(-not $script:UiReady) {
     BeforeAll {
         Import-Module (Join-Path $PSScriptRoot '..\ItE2E\ItE2E.psd1') -Force
-        $script:app = Start-Terminal -Package (Get-ItTestPackage) -PassFre $true
+        $script:app = Start-Terminal -Package (Get-ItTestPackage)
         Open-AgentPane -App $script:app | Out-Null
         Wait-AgentReady -App $script:app -TimeoutSec 60 | Out-Null
     }
@@ -145,7 +146,7 @@ Describe 'Feature §10 log retention' -Tag 'Feature' -Skip:(-not $script:Ready) 
     # Isolated: this case restarts the build, so it owns its own app lifecycle.
     BeforeAll {
         Import-Module (Join-Path $PSScriptRoot '..\ItE2E\ItE2E.psd1') -Force
-        $script:app = Start-Terminal -Package (Get-ItTestPackage) -PassFre $true
+        $script:app = Start-Terminal -Package (Get-ItTestPackage)
         $script:staleDir = $null
     }
     AfterAll {
@@ -169,7 +170,7 @@ Describe 'Feature §10 log retention' -Tag 'Feature' -Skip:(-not $script:Ready) 
         # Restart the build: the new wta-master startup runs prune_old_version_dirs, which keeps
         # only the current version's dir and deletes every other version dir wholesale.
         Stop-Terminal -App $script:app
-        $script:app = Start-Terminal -Package (Get-ItTestPackage) -PassFre $true
+        $script:app = Start-Terminal -Package (Get-ItTestPackage)
         Test-Until -TimeoutSec 25 -IntervalSec 1 -Condition { -not (Test-Path $script:staleDir) } | Out-Null
 
         Test-Path $sentinel        | Should -BeTrue   # running version's logs were NOT deleted

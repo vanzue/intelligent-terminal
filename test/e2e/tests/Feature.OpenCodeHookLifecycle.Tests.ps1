@@ -36,11 +36,12 @@ Describe 'Feature: packaged OpenCode hook lifecycle' -Tag 'Feature', 'OpenCodeHo
         $script:rpcPluginPath = Join-Path $script:bundlePath 'v2\rpc.js'
         $mock = (Resolve-Path (Join-Path $PSScriptRoot '..\fixtures\Mock-AcpInteractionAgent.ps1')).Path
         $customCommand = '"' + (Get-Command pwsh).Source + '" -NoProfile -File "' + $mock + '" -LogPath "' + (Join-Path $TestDrive 'acp.jsonl') + '"'
-        $script:app = Start-Terminal -Package (Get-ItTestPackage) -PassFre $true -Settings @{
+        $script:app = Start-Terminal -Package (Get-ItTestPackage) -Settings @{
             acpAgent = 'custom:hook-lifecycle'
             acpCustomCommand = $customCommand
             agentSessionManagementEnabled = $false
-            tabMode = 'horizontal'
+            # Demand the registry without starting an assistant or discovering providers.
+            tabLayout = 'vertical'; sidebarShowRecentAgentSessions = $true
         }
         $script:pane = (Get-ActivePane -App $script:app).session_id
         $script:pipe = Wait-Until -TimeoutSec 45 -Because 'the owned package master pipe' -Condition {

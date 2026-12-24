@@ -91,11 +91,7 @@ namespace TerminalAppLocalTests
         TEST_METHOD(TestSessionsHookRestoreReportRespectsCancellationAndSaveRetry);
         TEST_METHOD(TestSessionsHookMaintenanceWaitsForPublishedRestore);
         TEST_METHOD(TestSessionsHookMaintenanceWaitsForReplacementRestore);
-        TEST_METHOD(TestHostAgentSnapshotParsing);
-        TEST_METHOD(TestHostAgentSnapshotRejectsInvalidPayload);
-        TEST_METHOD(TestFreAgentCandidatesFromKnownSnapshot);
-        TEST_METHOD(TestFreAgentCandidatesFromUnknownProbe);
-        TEST_METHOD(TestFreAgentSelectionDecision);
+        TEST_METHOD(TestHostAgentIdsParsing);
         TEST_METHOD(TestAgentSettingsFocusGate);
         TEST_METHOD(TestAgentPaneRebindCapability);
         TEST_METHOD(TestAgentPaneSwitchCapability);
@@ -208,10 +204,13 @@ namespace TerminalAppLocalTests
         VERIFY_IS_NULL(viewModel.RequestAddSelectedProfileEntry());
     }
 
+    // CascadiaSettings rejects empty profile lists before the view model is constructed.
+    static constexpr std::wstring_view agentReloadSettings{ LR"({"acpAgent":"","delegateAgent":"","profiles":[{"name":"test"}]})" };
+
     void SettingsTests::TestAgentSettingsReloadReusesUnchangedViewModel()
     {
         VERIFY_SUCCEEDED(RunOnUIThread([&]() {
-            const CascadiaSettings settings{ LR"({"acpAgent":"","delegateAgent":"","profiles":[]})", {} };
+            const CascadiaSettings settings{ agentReloadSettings, {} };
             const CustomModelProvider provider{ L"provider", L"Provider", L"http://localhost:1234" };
             provider.ApiKeyRequired(false);
             provider.Models(winrt::single_threaded_vector<CustomModel>({ CustomModel{ L"model", L"Model" } }));
@@ -236,13 +235,28 @@ namespace TerminalAppLocalTests
             {
                 const auto reloaded = settings.Copy();
                 reloaded.GlobalSettings().SidebarShowAgentsOnly(agentsOnly);
-                reloaded.GlobalSettings().SidebarShowRecentAgentSessions(!agentsOnly);
                 VERIFY_IS_TRUE(viewModel.TryUpdateSettings(reloaded.GlobalSettings()));
                 VERIFY_ARE_EQUAL(agents, viewModel.AcpAgentList());
                 VERIFY_ARE_EQUAL(models, viewModel.AcpModelList());
                 VERIFY_ARE_EQUAL(model, models.GetAt(0));
                 VERIFY_ARE_EQUAL(0u, preparationChanges);
 
+                viewModel.ShowAgentBottomBar(true);
+                VERIFY_IS_TRUE(reloaded.GlobalSettings().ShowAgentBottomBar());
+                VERIFY_IS_FALSE(settings.GlobalSettings().ShowAgentBottomBar());
+                reloaded.GlobalSettings().ClearShowAgentBottomBar();
+                viewModel.SidebarShowRecentAgentSessions(true);
+                VERIFY_IS_TRUE(reloaded.GlobalSettings().SidebarShowRecentAgentSessions());
+                VERIFY_IS_FALSE(settings.GlobalSettings().SidebarShowRecentAgentSessions());
+                reloaded.GlobalSettings().ClearSidebarShowRecentAgentSessions();
+                viewModel.AgentPanePrewarmEnabled(true);
+                VERIFY_IS_TRUE(reloaded.GlobalSettings().AgentPanePrewarmEnabled());
+                VERIFY_IS_FALSE(settings.GlobalSettings().AgentPanePrewarmEnabled());
+                reloaded.GlobalSettings().ClearAgentPanePrewarmEnabled();
+                viewModel.SidebarSessionAutoDiscoveryEnabled(true);
+                VERIFY_IS_TRUE(reloaded.GlobalSettings().SidebarSessionAutoDiscoveryEnabled());
+                VERIFY_IS_FALSE(settings.GlobalSettings().SidebarSessionAutoDiscoveryEnabled());
+                reloaded.GlobalSettings().ClearSidebarSessionAutoDiscoveryEnabled();
                 viewModel.RenderAgentMarkdown(false);
                 VERIFY_IS_FALSE(reloaded.GlobalSettings().RenderAgentMarkdown());
                 VERIFY_IS_TRUE(settings.GlobalSettings().RenderAgentMarkdown());
@@ -254,7 +268,7 @@ namespace TerminalAppLocalTests
     void SettingsTests::TestAgentSettingsReloadRejectsAgentConfigurationChanges()
     {
         VERIFY_SUCCEEDED(RunOnUIThread([&]() {
-            const CascadiaSettings settings{ LR"({"acpAgent":"","delegateAgent":"","profiles":[]})", {} };
+            const CascadiaSettings settings{ agentReloadSettings, {} };
             const CustomModelProvider provider{ L"provider", L"Provider", L"http://localhost:1234" };
             provider.ApiKeyRequired(false);
             provider.Models(winrt::single_threaded_vector<CustomModel>({ CustomModel{ L"model", L"Model" } }));
@@ -272,6 +286,10 @@ namespace TerminalAppLocalTests
             checkChanged([](const auto& globals) { globals.AcpCustomCommand(L"custom-agent --changed-command"); });
             checkChanged([](const auto& globals) { globals.DelegateAgent(L"claude"); });
             checkChanged([](const auto& globals) { globals.AgentSessionManagementEnabled(false); });
+            checkChanged([](const auto& globals) { globals.ShowAgentBottomBar(true); });
+            checkChanged([](const auto& globals) { globals.SidebarShowRecentAgentSessions(true); });
+            checkChanged([](const auto& globals) { globals.AgentPanePrewarmEnabled(true); });
+            checkChanged([](const auto& globals) { globals.SidebarSessionAutoDiscoveryEnabled(true); });
             checkChanged([](const auto& globals) {
                 globals.AcpCustomCommands(winrt::single_threaded_vector<winrt::hstring>({ L"different-agent --acp" }));
             });
@@ -287,7 +305,7 @@ namespace TerminalAppLocalTests
         VERIFY_SUCCEEDED(RunOnUIThread([&]() {
             for (const auto acp : { true, false })
             {
-                const CascadiaSettings source{ LR"({"acpAgent":"","delegateAgent":"","profiles":[]})", {} };
+                const CascadiaSettings source{ agentReloadSettings, {} };
                 const auto original = source.GlobalSettings();
                 const winrt::hstring command{ L"legacy-agent --acp" };
                 if (acp)
@@ -371,7 +389,8 @@ namespace TerminalAppLocalTests
             const auto catalog = winrt::single_threaded_vector<AcpModelInfo>({ AcpModelInfo{ L"available-model", L"Available model", L"" } });
             state.SetAvailableModels(L"", catalog.GetView(), L"available-model");
 
-            const CascadiaSettings source{ LR"({"acpAgent":"","delegateAgent":"","acpModel":"obsolete-model","profiles":[]})", {} };
+            const CascadiaSettings source{ agentReloadSettings, {} };
+            source.GlobalSettings().AcpModel(L"obsolete-model");
             const auto editing = source.Copy();
             const Editor::AIAgentsViewModel viewModel{ editing.GlobalSettings() };
             VERIFY_IS_TRUE(editing.GlobalSettings().AcpModel().empty());
@@ -2155,7 +2174,7 @@ namespace TerminalAppLocalTests
         VERIFY_IS_TRUE(WaitForPendingRestore(name, 1000));
     }
 
-    void SettingsTests::TestHostAgentSnapshotParsing()
+    void SettingsTests::TestHostAgentIdsParsing()
     {
         using namespace ::Microsoft::Terminal::AgentAvailability;
 
@@ -2210,145 +2229,9 @@ namespace TerminalAppLocalTests
             "npx_found": false
         })";
 
-        const auto snapshot = ParseHostAgentSnapshot(payload);
-        VERIFY_IS_TRUE(snapshot.has_value());
-        VERIFY_IS_FALSE(snapshot->npxFound);
-        VERIFY_ARE_EQUAL(
-            ::Microsoft::Terminal::Settings::Model::AgentRegistry::BuiltinAcpAgents.size(),
-            snapshot->availability.size());
-
-        const auto copilot = snapshot->availability.find(L"copilot");
-        VERIFY_IS_TRUE(copilot != snapshot->availability.end());
-        VERIFY_IS_TRUE(copilot->second.nativeCliFound);
-        VERIFY_IS_TRUE(copilot->second.launchReady);
-        VERIFY_IS_FALSE(copilot->second.requiresNpx);
-
-        const auto claude = snapshot->availability.find(L"claude");
-        VERIFY_IS_TRUE(claude != snapshot->availability.end());
-        VERIFY_IS_TRUE(claude->second.nativeCliFound);
-        VERIFY_IS_FALSE(claude->second.launchReady);
-        VERIFY_IS_TRUE(claude->second.requiresNpx);
-
         const auto strictIds = ParseHostAgentIds(payload);
         VERIFY_ARE_EQUAL(static_cast<size_t>(1), strictIds.size());
         VERIFY_IS_TRUE(strictIds.contains(L"copilot"));
-    }
-
-    void SettingsTests::TestHostAgentSnapshotRejectsInvalidPayload()
-    {
-        using namespace ::Microsoft::Terminal::AgentAvailability;
-
-        VERIFY_IS_FALSE(ParseHostAgentSnapshot("{}").has_value());
-        VERIFY_IS_FALSE(ParseHostAgentSnapshot(R"({
-            "availability": [{
-                "id": "copilot",
-                "native_cli_found": true,
-                "launch_ready": true,
-                "requires_npx": false
-            }],
-            "npx_found": false
-        })")
-                            .has_value());
-        VERIFY_IS_FALSE(ParseHostAgentSnapshot(R"({
-            "availability": [
-                { "id": "copilot", "native_cli_found": true, "launch_ready": true, "requires_npx": false },
-                { "id": "copilot", "native_cli_found": true, "launch_ready": true, "requires_npx": false },
-                { "id": "claude", "native_cli_found": true, "launch_ready": false, "requires_npx": true },
-                { "id": "codex", "native_cli_found": false, "launch_ready": false, "requires_npx": true },
-                { "id": "gemini", "native_cli_found": false, "launch_ready": false, "requires_npx": false },
-                { "id": "opencode", "native_cli_found": false, "launch_ready": false, "requires_npx": false },
-                { "id": "antigravity", "native_cli_found": false, "launch_ready": false, "requires_npx": false }
-            ],
-            "npx_found": false
-        })")
-                            .has_value());
-        VERIFY_IS_FALSE(ParseHostAgentSnapshot(R"({
-            "availability": [
-                { "id": "copilot", "native_cli_found": false, "launch_ready": true, "requires_npx": false },
-                { "id": "claude", "native_cli_found": true, "launch_ready": false, "requires_npx": true },
-                { "id": "codex", "native_cli_found": false, "launch_ready": false, "requires_npx": true },
-                { "id": "gemini", "native_cli_found": false, "launch_ready": false, "requires_npx": false },
-                { "id": "opencode", "native_cli_found": false, "launch_ready": false, "requires_npx": false },
-                { "id": "antigravity", "native_cli_found": false, "launch_ready": false, "requires_npx": false }
-            ],
-            "npx_found": false
-        })")
-                            .has_value());
-    }
-
-    void SettingsTests::TestFreAgentCandidatesFromKnownSnapshot()
-    {
-        using namespace ::Microsoft::Terminal::AgentAvailability;
-        namespace Reg = ::Microsoft::Terminal::Settings::Model::AgentRegistry;
-
-        HostAgentSnapshot snapshot;
-        snapshot.availability.emplace(L"copilot", HostAgentAvailability{ false, false, false });
-        snapshot.availability.emplace(L"claude", HostAgentAvailability{ true, false, true });
-        snapshot.availability.emplace(L"codex", HostAgentAvailability{ false, false, true });
-        snapshot.availability.emplace(L"gemini", HostAgentAvailability{ true, true, false });
-        snapshot.availability.emplace(L"opencode", HostAgentAvailability{ false, false, false });
-
-        const std::vector<Reg::BuiltinAgent> allowed{ Reg::BuiltinAcpAgents.begin(), Reg::BuiltinAcpAgents.end() };
-        const auto candidates = BuildFreAgentCandidates(allowed, snapshot, L"codex", L"codex");
-
-        VERIFY_ARE_EQUAL(static_cast<size_t>(3), candidates.size());
-        VERIFY_IS_TRUE(Reg::AgentIdEquals(candidates[0].id, L"copilot"));
-        VERIFY_IS_TRUE(Reg::AgentIdEquals(candidates[1].id, L"claude"));
-        VERIFY_IS_TRUE(Reg::AgentIdEquals(candidates[2].id, L"gemini"));
-    }
-
-    void SettingsTests::TestFreAgentCandidatesFromUnknownProbe()
-    {
-        using namespace ::Microsoft::Terminal::AgentAvailability;
-        namespace Reg = ::Microsoft::Terminal::Settings::Model::AgentRegistry;
-
-        const std::vector<Reg::BuiltinAgent> allowed{ Reg::BuiltinAcpAgents.begin(), Reg::BuiltinAcpAgents.end() };
-        const auto preferred = BuildFreAgentCandidates(allowed, std::nullopt, L"CoDeX", L"claude");
-        VERIFY_ARE_EQUAL(static_cast<size_t>(3), preferred.size());
-        VERIFY_IS_TRUE(Reg::AgentIdEquals(preferred[0].id, L"codex"));
-        VERIFY_IS_TRUE(Reg::AgentIdEquals(preferred[1].id, L"claude"));
-        VERIFY_IS_TRUE(Reg::AgentIdEquals(preferred[2].id, L"copilot"));
-
-        const std::vector<Reg::BuiltinAgent> geminiOnly{ Reg::BuiltinAcpAgents[3] };
-        const auto policyFallback = BuildFreAgentCandidates(geminiOnly, std::nullopt, L"codex", L"custom:local");
-        VERIFY_ARE_EQUAL(static_cast<size_t>(1), policyFallback.size());
-        VERIFY_IS_TRUE(Reg::AgentIdEquals(policyFallback[0].id, L"gemini"));
-
-        const std::vector<Reg::BuiltinAgent> none;
-        VERIFY_IS_TRUE(BuildFreAgentCandidates(none, std::nullopt, L"copilot", L"copilot").empty());
-    }
-
-    void SettingsTests::TestFreAgentSelectionDecision()
-    {
-        using namespace ::Microsoft::Terminal::AgentAvailability;
-        namespace Reg = ::Microsoft::Terminal::Settings::Model::AgentRegistry;
-
-        const std::vector<Reg::BuiltinAgent> allowed{ Reg::BuiltinAcpAgents.begin(), Reg::BuiltinAcpAgents.end() };
-
-        const auto untouchedBuiltin = DecideFreAgentSelection(allowed, L"claude", L"CLAUDE", false);
-        VERIFY_IS_FALSE(untouchedBuiltin.persistSelection);
-        VERIFY_ARE_EQUAL(std::wstring{ L"claude" }, untouchedBuiltin.setupAgentId);
-
-        const auto untouchedCustomFallback = DecideFreAgentSelection(allowed, L"copilot", L"custom:local", false);
-        VERIFY_IS_FALSE(untouchedCustomFallback.persistSelection);
-        VERIFY_IS_TRUE(untouchedCustomFallback.setupAgentId.empty());
-
-        const auto explicitFallback = DecideFreAgentSelection(allowed, L"copilot", L"custom:local", true);
-        VERIFY_IS_TRUE(explicitFallback.persistSelection);
-        VERIFY_ARE_EQUAL(std::wstring{ L"copilot" }, explicitFallback.setupAgentId);
-
-        const std::vector<Reg::BuiltinAgent> geminiOnly{ Reg::BuiltinAcpAgents[3] };
-        const auto blocked = DecideFreAgentSelection(geminiOnly, L"copilot", L"", true);
-        VERIFY_IS_FALSE(blocked.persistSelection);
-        VERIFY_IS_TRUE(blocked.setupAgentId.empty());
-
-        VERIFY_IS_FALSE(NeedsFreNodeBootstrap(std::nullopt, L"claude"));
-        HostAgentSnapshot snapshot;
-        snapshot.npxFound = false;
-        snapshot.availability.emplace(L"claude", HostAgentAvailability{ true, false, true });
-        VERIFY_IS_TRUE(NeedsFreNodeBootstrap(snapshot, L"CLAUDE"));
-        snapshot.npxFound = true;
-        VERIFY_IS_FALSE(NeedsFreNodeBootstrap(snapshot, L"claude"));
     }
 
     void SettingsTests::TestAgentSettingsFocusGate()
