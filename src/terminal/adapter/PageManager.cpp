@@ -108,6 +108,8 @@ void PageManager::Reset()
     _activePageNumber = 1;
     _visiblePageNumber = 1;
     _buffers = {};
+    // RIS releases the actual backing stores before returning their credit.
+    LOG_IF_FAILED(_api.SetPageBufferCells(0));
 }
 
 Page PageManager::Get(const til::CoordType pageNumber) const
@@ -240,23 +242,66 @@ void PageManager::MakeActivePageVisible()
 TextBuffer& PageManager::_getBuffer(const til::CoordType pageNumber, const til::size pageSize) const
 {
     auto& buffer = til::at(_buffers, pageNumber - 1);
-    if (buffer == nullptr)
+    if (buffer && buffer->GetSize().Dimensions() == pageSize)
+    {
+        return *buffer;
+    }
+
+    // A page is resized only when next addressed. Count every resident arena
+    // at its own size, including the visible page's backing store. Neither a
+    // smaller viewport nor a switch to the alternate screen frees any of them.
+    const auto area = [](const til::size size) noexcept {
+        return static_cast<uint64_t>(size.width) * size.height;
+    };
+    uint64_t resident = 0;
+    for (const auto& page : _buffers)
+    {
+        if (page)
+        {
+            resident += area(page->GetSize().Dimensions());
+        }
+    }
+    const auto previous = buffer ? area(buffer->GetSize().Dimensions()) : 0;
+    const auto peak = resident + area(pageSize);
+    const auto admission = _api.SetPageBufferCells(peak);
+    if (FAILED(admission))
+    {
+        // Dispatch exceptions can be caught by the parser. Fence the stream
+        // first so it cannot execute the suffix against a different page.
+        _api.GetStateMachine().RejectPageStorage();
+        THROW_HR(admission);
+    }
+    auto rollback = wil::scope_exit([&]() noexcept {
+        if (admission == S_OK)
+        {
+            _api.GetStateMachine().RejectPageStorage();
+            LOG_IF_FAILED(_api.SetPageBufferCells(resident));
+        }
+    });
+    if (!buffer)
     {
         // Page buffers are created on demand, and are sized to match the active
         // page dimensions without any scrollback rows.
-        buffer = std::make_unique<TextBuffer>(pageSize, TextAttribute{}, 0, false, _renderer);
+        auto candidate = std::make_unique<TextBuffer>(pageSize, TextAttribute{}, 0, false, _renderer);
         if (_api.GetBufferAndViewport().buffer.HyperlinkLimitsEnabled())
         {
-            buffer->EnableHyperlinkLimits();
+            candidate->EnableHyperlinkLimits();
         }
+        buffer = std::move(candidate);
     }
-    else if (buffer->GetSize().Dimensions() != pageSize)
+    else
     {
         // If a buffer already exists for the page, and the page dimensions have
         // changed while it was inactive, it will need to be resized.
         // TODO: We don't currently reflow the existing content in this case, but
         // that may be something we want to reconsider.
         buffer->ResizeTraditional(pageSize);
+    }
+    rollback.release();
+    if (admission == S_OK && previous)
+    {
+        // ResizeTraditional has now destroyed the previous arena.
+        LOG_IF_FAILED(_api.SetPageBufferCells(peak - previous));
     }
     return *buffer;
 }

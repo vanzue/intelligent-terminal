@@ -15,7 +15,7 @@ that today's cold-start path already works.
 | [Terminal::Create](../../../src/cascadia/TerminalCore/Terminal.cpp#L43) takes cells, history and a `Renderer&` and creates the buffer and VT state machine. | Reuse that path. Headless means no presentation requirement, **not** a null renderer. A logical renderer may still receive invalidations. |
 | [ControlCore construction](../../../src/cascadia/TerminalControl/ControlCore.cpp#L230) sets up a dispatcher, connection, callbacks and renderer. [Initialize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L947) creates the Atlas engine and derives cells from pixels. [InitializeHeadless](../../../src/cascadia/TerminalControl/ControlCore.cpp#L767) takes cells directly. | Separate grid readiness from engine readiness. Audit [settings updates](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1527), DPI, appearance, timers and error recovery for a missing engine. A true `_initializedTerminal` alone is not sufficient. |
 | [TermControl startup](../../../src/cascadia/TerminalControl/TermControl.cpp#L1462) waits for layout. [Reattach](../../../src/cascadia/TerminalControl/TermControl.cpp#L592) tries to use a previous swap chain. | Neither path is a cold first attach. Prepare presentation without creating a second grid or starting another connection. |
-| [Core output handling](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2984) parses and collects replies. [Conhost](../../../src/host/outputStream.cpp#L50) explicitly leaves replies to the terminal in VT I/O mode. | Application queries must work without a page, view event handler, user input grant or paint. |
+| [Core output handling](../../../src/cascadia/TerminalControl/ControlCore.cpp#L3001) parses and collects replies. [Conhost](../../../src/host/outputStream.cpp#L50) explicitly leaves replies to the terminal in VT I/O mode. | Application queries must work without a page, view event handler, user input grant or paint. |
 
 ## What survives without an engine
 
@@ -181,11 +181,13 @@ the drain result. Do not interpret a complete stream as proof of an available
 snapshot.
 
 A [managed output limit](08-system-architecture.md#managed-output-limits)
-is different from an observer gap. `SequenceLimitExceeded` or
-`HyperlinkLimitExceeded` fences input, resize and further parsing. No final
-screen is available in either case. Earlier effects, including those of
-streamed DCS handlers, are not rolled back. Exhaustion during a resize retains
-the more specific parser reason instead of replacing it with `DeliveryFailed`.
+is different from an observer gap. `SequenceLimitExceeded`,
+`HyperlinkLimitExceeded` and `PageStorageFailed` fence input, resize and
+further parsing. None permits a final screen. A failed DEC page allocation
+cannot fall back to writing on the visible page. Even a printable run can
+trigger a lazy page resize. Earlier effects, including those of streamed DCS
+handlers, are not rolled back. Exhaustion during a resize retains the more
+specific parser reason instead of replacing it with `DeliveryFailed`.
 
 ## Three presentation paths
 

@@ -216,7 +216,7 @@ different binary at the same path.
   Quit. At zero normal windows the existing dispatcher recheck also checks the
   route, even if another keep-alive would prevent automatic quit.
 - On loss with actionable work, [WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1223)
-  creates one visible, non-activating `IslandWindow` containing the [same list](../../../src/cascadia/TerminalApp/IndependentPreview.h#L179).
+  creates one visible, non-activating `IslandWindow` containing the [same list](../../../src/cascadia/TerminalApp/IndependentPreview.h#L184).
   It has no `AppHost`, `TerminalPage`, tab, shell, `TermControl` or launch
   button. It is not a persisted window or a new lifetime reason. Recheck after
   XAML setup, which can pump messages. Closing this surface minimizes it;
@@ -270,9 +270,9 @@ suffix into commands or a new screen. A live process can remain: the pipe
 continues draining and explicit Close stays available. A clean transport EOF
 cannot overrule the parser result. These are logical limits, not resident-byte
 ceilings. The fragmented sequence and decoded OSC may coexist; old and new
-maps can overlap during reflow. String capacity, map overhead, background page
-storage, grapheme and attribute expansion and decoded images require separate
-accounting before general admission.
+maps can overlap during reflow. String capacity, map overhead, grapheme and
+attribute expansion and decoded images require separate accounting before
+general admission, including on background pages.
 
 ### Buffer reservations
 
@@ -299,12 +299,26 @@ uses the original primary viewport and history, not the scroll position or
 reloaded profile. For each record let `M` be resident primary capacity, `A`
 the current alternate (zero when inactive), `P` the proposed primary if it
 would replace `M` (otherwise zero), and `T` the proposed alternate capacity.
-Before resize, atomically reserve `max(previous charge, M + A + P + T)`.
+Let `B` be the sum of the actual areas of all allocated DEC backing buffers.
+Before resize, atomically reserve `max(previous charge, B + M + A + P + T)`.
 This replaces an unused promise rather than adding it twice, but retains
 enough to restore the previous plan if allocation fails. Once the old alternate
-has gone, charge `M + P + T`. A return to main spends `P` without a second
+has gone, charge `B + M + P + T`. A return to main spends `P` without a second
 admission. Only after the old primary is destroyed does its charge disappear.
 A repeated alternate-screen selection temporarily charges both alternates.
+
+[DEC pages](../../../src/terminal/adapter/PageManager.cpp#L242) are lazy. `B`
+starts at zero, not six times the viewport. It includes any backing store for
+**the visible page**: moving between visible pages copies rows rather than
+releasing the destination's backing store. The six slots may have different
+dimensions after a resize; none includes history. To replace a slot of area
+`old` (zero if empty) with area `next`, [reserve](../../../src/cascadia/TerminalCore/Terminal.cpp#L556)
+`B + next` in addition to the non-page charge, then settle to `B + next − old`
+only after the old arena is gone. A failed allocation returns its temporary
+credit. A multi-slot operation that fails on its second slot still owns and
+pays for the first. [RIS](../../../src/terminal/adapter/PageManager.cpp#L106)
+destroys the slots before refunding them. Neither switching to the alternate
+screen nor reaching EOF releases the page charge.
 
 The [lifetime pin](../../../src/cascadia/inc/HeadlessLifetime.h) implements the
 capacity exchange. It enters only a dedicated ledger lock, never the owner

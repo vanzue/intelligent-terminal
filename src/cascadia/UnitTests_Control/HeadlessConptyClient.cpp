@@ -277,7 +277,7 @@ int wmain(int argc, wchar_t** argv)
         log << session << ' ' << GetCurrentProcessId() << std::endl;
         return log ? 37 : 24;
     }
-    if (role == L"sequence boundary" || role == L"sequence overflow" || role == L"link overflow")
+    if (role == L"sequence boundary" || role == L"sequence overflow" || role == L"link overflow" || role == L"page switch")
     {
         const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
         if (!SetConsoleMode(output, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING | ENABLE_WRAP_AT_EOL_OUTPUT))
@@ -289,7 +289,13 @@ int wmain(int argc, wchar_t** argv)
             return 39;
         }
         std::string sequence;
-        if (role == L"link overflow")
+        if (role == L"page switch")
+        {
+            // A coupled page switch needs backing for both pages, even
+            // though the original page immediately becomes visible again.
+            sequence = "\x1b[2 P\x1b[1 P";
+        }
+        else if (role == L"link overflow")
         {
             for (int i = 0; i < 4097; ++i)
             {

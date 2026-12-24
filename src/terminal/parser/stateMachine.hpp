@@ -91,10 +91,12 @@ namespace Microsoft::Console::VirtualTerminal
         {
             None,
             Sequence,
-            Hyperlinks
+            Hyperlinks,
+            PageStorage
         };
         OutputLimit ExceededLimit() const noexcept { return _exceededLimit; }
         void RejectHyperlink() noexcept { _exceededLimit = OutputLimit::Hyperlinks; }
+        void RejectPageStorage() noexcept { _exceededLimit = OutputLimit::PageStorage; }
 
         void InjectSequence(InjectionType type);
         const til::small_vector<Injection, 8>& GetInjections() const noexcept;

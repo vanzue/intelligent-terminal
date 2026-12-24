@@ -2096,6 +2096,11 @@ void StateMachine::ProcessString(const std::wstring_view string)
             if (_runSize)
             {
                 _ActionPrintString(_CurrentRun());
+                // Even a plain run can trigger lazy resizing of a DEC page.
+                if (_exceededLimit != OutputLimit::None)
+                {
+                    return;
+                }
 
                 i += _runSize;
                 _runOffset = i;

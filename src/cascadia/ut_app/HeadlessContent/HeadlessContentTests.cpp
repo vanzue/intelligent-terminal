@@ -57,6 +57,7 @@ namespace TerminalAppUnitTests
         TEST_METHOD(IconRegistrationFailure);
         TEST_METHOD(OwnerResizeReservations);
         TEST_METHOD(OwnerSequenceBudget);
+        TEST_METHOD(OwnerPageBudget);
         void _resourceStress(int cycles);
 
         struct Owner
@@ -1091,6 +1092,72 @@ namespace TerminalAppUnitTests
             VERIFY_IS_TRUE(receipt.released.wait(8000));
             VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
         }
+    }
+
+    void HeadlessContentTests::OwnerPageBudget()
+    {
+        using TerminalConnection::DrainStatus;
+        Owner owner;
+        Manager::IndependentStart pressure;
+        wil::shared_event sealed;
+        owner.run([&] {
+            // A retained, completed terminal leaves room for one 120 x 40
+            // backing store in addition to the second terminal's base charge.
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            settings->HistorySize(32223);
+            pressure = owner.manager->StartIndependent(*settings, recipe(L"fast exit"), 512, 256);
+            VERIFY_ARE_EQUAL(S_OK, pressure.launch.result);
+            sealed = finalized(owner.manager->TryLookupIndependent(pressure.launch.sessionId));
+        });
+        VERIFY_IS_TRUE(sealed.wait(8000));
+        constexpr uint64_t retained = 512ull * (32223 + 2 * 256);
+        VERIFY_ARE_EQUAL(retained, owner.manager->IndependentCharges().cells);
+        for (const auto constrained : { true, false })
+        {
+            Manager::IndependentStart receipt;
+            wil::unique_handle root;
+            wil::shared_event ready;
+            winrt::com_ptr<Control::IHeadlessControl> grid;
+            owner.run([&] {
+                const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+                settings->HistorySize(20);
+                receipt = owner.manager->StartIndependent(*settings, recipe(L"page switch"), 120, 40);
+                VERIFY_ARE_EQUAL(S_OK, receipt.launch.result);
+                const auto content = owner.manager->TryLookupIndependent(receipt.launch.sessionId);
+                grid = content.Core().as<Control::IHeadlessControl>();
+                ready = finalized(content);
+                VERIFY_SUCCEEDED(content.Core().Connection().as<TerminalConnection::IConptyLaunch>()->DuplicateRootProcess(root.addressof()));
+            });
+            VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 15000));
+            DWORD code{};
+            VERIFY_WIN32_BOOL_SUCCEEDED(GetExitCodeProcess(root.get(), &code));
+            VERIFY_ARE_EQUAL(0u, code);
+            VERIFY_IS_TRUE(ready.wait(8000));
+            const auto others = constrained ? retained : 0ull;
+            const auto expected = constrained ? 16800ull : 21600ull;
+            owner.run([&] {
+                const auto core = owner.manager->TryLookupIndependent(receipt.launch.sessionId).Core();
+                VERIFY_IS_TRUE(core.Connection().as<TerminalConnection::IConptyDrain>()->TransportEnd() == DrainStatus::TransportEof);
+                VERIFY_IS_TRUE(grid->HeadlessDrainStatus() == (constrained ? DrainStatus::PageStorageFailed : DrainStatus::Complete));
+                VERIFY_IS_TRUE(std::wstring_view{ core.ReadBufferTail(1, 120) }.starts_with(constrained ? L"BEFORE" : L"AFTER"));
+                winrt::com_ptr<Control::IFinalScreen> screen;
+                VERIFY_ARE_EQUAL(constrained ? HRESULT_FROM_WIN32(ERROR_NO_DATA) : S_OK, grid->GetFinalScreen(screen.put()));
+                VERIFY_ARE_EQUAL(others + expected, owner.manager->IndependentCharges().cells);
+                VERIFY_IS_TRUE(owner.manager->CloseIndependent(receipt.launch.sessionId));
+            });
+            VERIFY_IS_FALSE(receipt.released.wait(0));
+            VERIFY_ARE_EQUAL(others + expected, owner.manager->IndependentCharges().cells);
+            grid = nullptr;
+            VERIFY_IS_TRUE(receipt.released.wait(8000));
+            VERIFY_ARE_EQUAL(others, owner.manager->IndependentCharges().cells);
+            if (constrained)
+            {
+                owner.run([&] { VERIFY_IS_TRUE(owner.manager->CloseIndependent(pressure.launch.sessionId)); });
+                VERIFY_IS_TRUE(pressure.released.wait(8000));
+            }
+        }
+        VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
+        VERIFY_ARE_EQUAL(retained + 16800ull, owner.manager->IndependentCharges().peakCells);
     }
 
     void HeadlessContentTests::OwnerRejectsBeforeLaunch()

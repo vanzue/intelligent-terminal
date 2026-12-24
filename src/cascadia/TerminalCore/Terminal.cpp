@@ -537,7 +537,7 @@ uint64_t Terminal::_reservedCells() const noexcept
     const auto active = _GetMutableViewport().Dimensions();
     const auto resident = static_cast<uint64_t>(main.width) * (main.height + _scrollbackLines);
     const auto future = active == main ? 0 : static_cast<uint64_t>(active.width) * (active.height + _scrollbackLines);
-    return resident + future + static_cast<uint64_t>(active.width) * active.height;
+    return _pageBufferCells + resident + future + static_cast<uint64_t>(active.width) * active.height;
 }
 
 HRESULT Terminal::_reserveResize(const til::size target) const noexcept
@@ -550,7 +550,28 @@ HRESULT Terminal::_reserveResize(const til::size target) const noexcept
     // Exchange an unused promise, not the resident primary or active alternate.
     // Keep enough credit to roll back on allocation failure even if another
     // terminal concurrently claims the rest of the budget.
-    return _exchangeCells(std::max(_reservedCells(), resident + oldAlt + nextMain + nextAlt));
+    return _exchangeCells(std::max(_reservedCells(), _pageBufferCells + resident + oldAlt + nextMain + nextAlt));
+}
+
+HRESULT Terminal::SetPageBufferCells(const uint64_t cells) noexcept
+{
+    if (!_exchangeCells)
+    {
+        return S_FALSE;
+    }
+    _assertLocked();
+    if (cells != _pageBufferCells)
+    {
+        // PageManager can hold several differently sized arenas. Replace only
+        // their share, never the primary or its outstanding resize promises.
+        const auto result = _exchangeCells(_reservedCells() - _pageBufferCells + cells);
+        if (FAILED(result))
+        {
+            return result;
+        }
+        _pageBufferCells = cells;
+    }
+    return S_OK;
 }
 
 void Terminal::Write(std::wstring_view stringView)

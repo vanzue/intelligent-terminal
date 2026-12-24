@@ -17,6 +17,8 @@ budget. The [M1.2e recovery tests](12-validation-and-proof.md#m12e-local-recover
 block reopening the real preview executable and verify that existing work is
 still manageable. M1.2f adds [matched recovery samples](12-validation-and-proof.md#m12f-recovery-resources)
 and [limits on unfinished sequences and retained links](08-system-architecture.md#managed-output-limits).
+[M1.2g](12-validation-and-proof.md#m12g-dec-page-capacity) charges DEC page
+buffers only when allocated and includes temporary overlap during resize.
 None of these paths exposes a general launch command, public protocol or
 attached view. Production resource limits remain open.
 

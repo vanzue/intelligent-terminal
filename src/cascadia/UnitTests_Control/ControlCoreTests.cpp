@@ -212,6 +212,8 @@ namespace ControlUnitTests
         TEST_METHOD(HeadlessResizeSignal);
         TEST_METHOD(HeadlessResizeEndBarrier);
         TEST_METHOD(HeadlessAlternateBudget);
+        TEST_METHOD(HeadlessPageBudget);
+        TEST_METHOD(HeadlessPageRefusal);
         TEST_METHOD(NativeConptyProjectedGrid);
         TEST_METHOD(NativeConptyInvalidLaunch);
         TEST_METHOD(NativeConptyFastExit);
@@ -1690,6 +1692,7 @@ namespace ControlUnitTests
             conn->transportEnd = DrainStatus::Pending;
             const auto core = createCore(*settings, *conn);
             const auto budget = winrt::make_self<RecordingBudget>();
+            budget->limit = 16800; // Includes one uncoupled DEC backing page.
             VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
             VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
             conn->Emit(L"\x1b]8;;main\x07\x1b]8;;\x07");
@@ -2207,6 +2210,103 @@ namespace ControlUnitTests
         const auto [buffer, viewport, primary] = core->_terminal->GetBufferAndViewport();
         VERIFY_IS_TRUE(primary);
         VERIFY_IS_TRUE(buffer.GetRowByOffset(viewport.top).GetText(0, 8) == L"\u4e2dEND-42");
+    }
+
+    void ControlCoreTests::HeadlessPageBudget()
+    {
+        using TerminalConnection::DrainStatus;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(20);
+        const auto conn = winrt::make_self<RecordingConnection>();
+        conn->transportEnd = DrainStatus::Pending;
+        const auto core = createCore(*settings, *conn);
+        const auto budget = winrt::make_self<RecordingBudget>();
+        VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+        budget->limit = 16800;
+        conn->Emit(L"\x1b[?64l\x1b[2 PSECOND\x1b[1 P\x1b[2 P\x1b[1 P");
+        VERIFY_ARE_EQUAL(16800ull, budget->cells); // One 120 x 40 page, no history.
+        conn->Emit(L"\x1b[?1049h");
+        budget->limit = 22399;
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA), core->ResizeGrid(80, 25));
+        VERIFY_ARE_EQUAL(16800ull, budget->cells);
+        budget->limit = 22400;
+        VERIFY_ARE_EQUAL(S_OK, core->ResizeGrid(80, 25));
+        VERIFY_ARE_EQUAL(22400ull, budget->peak);
+        VERIFY_ARE_EQUAL(17600ull, budget->cells);
+        conn->Emit(L"\x1b[?1049l");
+        VERIFY_ARE_EQUAL(10400ull, budget->cells); // Page 2 is still its old size.
+        budget->peak = 0;
+        budget->limit = 12400;
+        conn->Emit(L"\x1b[2 P");
+        VERIFY_ARE_EQUAL(12400ull, budget->peak); // Both page arenas coexist during resize.
+        VERIFY_ARE_EQUAL(7600ull, budget->cells);
+        conn->Emit(L"\x1b[?64h"); // Making 2 visible also needs backing for 1.
+        VERIFY_ARE_EQUAL(9600ull, budget->cells);
+        VERIFY_IS_TRUE(std::wstring_view{ core->ReadBufferTail(1, 80) }.starts_with(L"SECOND"));
+        budget->limit = 17600;
+        conn->Emit(L"\x1b[3 P\x1b[4 P\x1b[5 P\x1b[6 P\x1b[99 P");
+        VERIFY_ARE_EQUAL(17600ull, budget->cells); // Six pages, including the visible page's backing.
+        conn->Emit(L"\033c\x1b[6n");
+        VERIFY_ARE_EQUAL(5600ull, budget->cells);
+        VERIFY_IS_TRUE(conn->input.ends_with(L"\x1b[1;1R"));
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Pending);
+        conn->Emit(L"\x1b[2 P\x1b[1 P");
+        VERIFY_ARE_EQUAL(9600ull, budget->cells); // RIS did not leave stale reservations.
+        conn->transportEnd = DrainStatus::TransportEof;
+        conn->Exit();
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Complete);
+        VERIFY_ARE_EQUAL(9600ull, budget->cells); // EOF is not disposal.
+    }
+
+    void ControlCoreTests::HeadlessPageRefusal()
+    {
+        using TerminalConnection::DrainStatus;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(20);
+        // PPA, DECCRA and DECRSPS reach the allocator via different dispatch paths.
+        for (const auto command : { L"\x1b[2 P", L"\x1b[1;1;1;1;2;1;1;3$v", L"\x1bP1$t1;1;2;\x1b\\" })
+        {
+            const auto conn = winrt::make_self<RecordingConnection>();
+            conn->transportEnd = DrainStatus::Pending;
+            const auto core = createCore(*settings, *conn);
+            const auto budget = winrt::make_self<RecordingBudget>();
+            budget->limit = 21599; // One cell short of two backing pages.
+            VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+            VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+            conn->Emit(std::wstring{ L"BEFORE" } + command + L"\033cAFTER\x1b[6n");
+            VERIFY_IS_TRUE(conn->input.empty());
+            VERIFY_ARE_EQUAL(16800ull, budget->cells);
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::PageStorageFailed);
+            VERIFY_IS_TRUE(std::wstring_view{ core->ReadBufferTail(1, 120) }.starts_with(L"BEFORE"));
+            VERIFY_THROWS(core->SendInput(L"late"), wil::ResultException);
+            VERIFY_FAILED(core->ResizeGrid(80, 25));
+            conn->transportEnd = DrainStatus::TransportEof;
+            conn->Exit();
+            winrt::com_ptr<Control::IFinalScreen> screen;
+            VERIFY_FAILED(core->GetFinalScreen(screen.put()));
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::PageStorageFailed);
+        }
+
+        // A printable run on a non-visible active page can itself require a
+        // resize. Keep its old arena charged if the overlapping new one won't fit.
+        const auto conn = winrt::make_self<RecordingConnection>();
+        conn->transportEnd = DrainStatus::Pending;
+        const auto core = createCore(*settings, *conn);
+        const auto budget = winrt::make_self<RecordingBudget>();
+        budget->limit = 17600;
+        VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+        conn->Emit(L"\x1b[?64l\x1b[2 P");
+        VERIFY_ARE_EQUAL(S_OK, core->ResizeGrid(80, 25));
+        VERIFY_ARE_EQUAL(10400ull, budget->cells);
+        budget->limit = 12399;
+        conn->Emit(L"new text\033c\x1b[6n");
+        budget->limit = 17600;
+        conn->Emit(L"\033c\x1b[6n"); // More capacity cannot revive a failed stream.
+        VERIFY_IS_TRUE(conn->input.empty());
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::PageStorageFailed);
+        VERIFY_ARE_EQUAL(10400ull, budget->cells);
     }
 
     void ControlCoreTests::TestAdjustAcrylic()

@@ -59,6 +59,9 @@ namespace Microsoft::Console::VirtualTerminal
         virtual bool IsConPTY() const noexcept = 0;
         virtual StateMachine& GetStateMachine() = 0;
         virtual BufferState GetBufferAndViewport() = 0;
+        // Absolute charge for DEC backing buffers only. S_FALSE opts out;
+        // failure leaves the previous reservation intact.
+        virtual HRESULT SetPageBufferCells(uint64_t /*cells*/) noexcept { return S_FALSE; }
         virtual void SetViewportPosition(const til::point position) = 0;
 
         virtual bool IsVtInputEnabled() const = 0;

@@ -155,6 +155,7 @@ public:
     void ResetProgramStatus() override;
     Microsoft::Console::VirtualTerminal::StateMachine& GetStateMachine() noexcept override;
     BufferState GetBufferAndViewport() noexcept override;
+    HRESULT SetPageBufferCells(uint64_t cells) noexcept override;
     void SetViewportPosition(const til::point position) noexcept override;
     void SetSystemMode(const Mode mode, const bool enabled) noexcept override;
     bool GetSystemMode(const Mode mode) const noexcept override;
@@ -453,6 +454,7 @@ private:
     til::size _altBufferSize;
     std::optional<til::size> _deferredResize;
     std::function<HRESULT(uint64_t)> _exchangeCells;
+    uint64_t _pageBufferCells{};
     HRESULT _bufferFailure{ S_OK };
     uint64_t _reservedCells() const noexcept;
     HRESULT _reserveResize(til::size target) const noexcept;

@@ -99,6 +99,10 @@ No new product entry point, UI attachment, CLI or application adapter is needed.
   sequences and retained hyperlink text independently of the cell ledger.
   [Quota refusal](12-validation-and-proof.md#m12f-managed-output-limits) is a
   failed interpretation, not an instruction to stop draining the pipe.
+- **M1.2g — DEC page capacity.** [Count backing pages](12-validation-and-proof.md#m12g-dec-page-capacity)
+  against the same owner limit, including old and new page storage during lazy
+  resize. Refuse an unaffordable page operation without parsing its suffix on
+  the wrong page. Ordinary terminals do not opt into this ledger.
 
 **M1 exit:** both G1 and G2. Any hidden control or required window measurement
 fails the headless test. M2, not M1, is responsible for showing the first frame.

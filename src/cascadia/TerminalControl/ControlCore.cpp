@@ -881,7 +881,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         const auto drain = source.try_as<TerminalConnection::IConptyDrain>();
         auto end = drain ? drain->TransportEnd() : Status::Unverified;
         const auto parsed = _drainStatus.load();
-        if (parsed == Status::SequenceLimitExceeded || parsed == Status::HyperlinkLimitExceeded)
+        if (parsed == Status::SequenceLimitExceeded || parsed == Status::HyperlinkLimitExceeded || parsed == Status::PageStorageFailed)
         {
             end = parsed;
         }
@@ -2981,6 +2981,23 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         }
     }
 
+    static TerminalConnection::DrainStatus _outputFailure(const ::Microsoft::Console::VirtualTerminal::StateMachine::OutputLimit limit) noexcept
+    {
+        using Limit = ::Microsoft::Console::VirtualTerminal::StateMachine::OutputLimit;
+        using Status = TerminalConnection::DrainStatus;
+        switch (limit)
+        {
+        case Limit::Sequence:
+            return Status::SequenceLimitExceeded;
+        case Limit::Hyperlinks:
+            return Status::HyperlinkLimitExceeded;
+        case Limit::PageStorage:
+            return Status::PageStorageFailed;
+        default:
+            return Status::DeliveryFailed;
+        }
+    }
+
     void ControlCore::_connectionOutputHandler(const winrt::array_view<const char16_t> str, const TerminalConnection::ITerminalConnection& source, const uint64_t generation)
     {
         try
@@ -3026,7 +3043,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                     }
                     _responseState = TerminalConnection::ConnectionState::Failed;
                     _pendingResponses.clear();
-                    _drainStatus.store(limit == Limit::Sequence ? TerminalConnection::DrainStatus::SequenceLimitExceeded : TerminalConnection::DrainStatus::HyperlinkLimitExceeded);
+                    _drainStatus.store(_outputFailure(limit));
                     return;
                 }
                 THROW_IF_FAILED(_terminal->BufferFailure());
@@ -3101,7 +3118,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                 }
                 _responseState = TerminalConnection::ConnectionState::Failed;
                 _pendingResponses.clear();
-                _drainStatus.store(TerminalConnection::DrainStatus::DeliveryFailed);
+                // A DCS string handler can fail outside the parser's dispatch guard.
+                _drainStatus.store(_headlessVt ? _outputFailure(_terminal->GetStateMachine().ExceededLimit()) : TerminalConnection::DrainStatus::DeliveryFailed);
             }
         }
     }
