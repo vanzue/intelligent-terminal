@@ -277,6 +277,35 @@ int wmain(int argc, wchar_t** argv)
         log << session << ' ' << GetCurrentProcessId() << std::endl;
         return log ? 37 : 24;
     }
+    if (role == L"row storage" || role == L"row overflow")
+    {
+        const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!SetConsoleOutputCP(CP_UTF8) || !SetConsoleMode(output, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING | ENABLE_WRAP_AT_EOL_OUTPUT))
+        {
+            return 48;
+        }
+        // Each 64-column row spills its combining text and three color runs.
+        // Split the base and combining code points across native writes.
+        for (int i = 0; i < (role == L"row overflow" ? 3 : 2); ++i)
+        {
+            if (!writeAll(output, "\x1b[31mA") || !writeAll(output, "\xcc\x81\x1b[32mB\x1b[m\r\n"))
+            {
+                return 49;
+            }
+        }
+        if (role == L"row overflow")
+        {
+            const std::string block(4096, 'x');
+            for (int i = 0; i < 64; ++i)
+            {
+                if (!writeAll(output, block))
+                {
+                    return 50;
+                }
+            }
+        }
+        return writeAll(output, "END-ROW") ? 0 : 51;
+    }
     if (role == L"retain image" || role == L"image overflow")
     {
         const auto output = GetStdHandle(STD_OUTPUT_HANDLE);

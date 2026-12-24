@@ -156,7 +156,7 @@ public:
     Microsoft::Console::VirtualTerminal::StateMachine& GetStateMachine() noexcept override;
     BufferState GetBufferAndViewport() noexcept override;
     HRESULT SetPageBufferCells(uint64_t cells) noexcept override;
-    std::shared_ptr<ImageBudget> GetImageBudget() const noexcept override { return _imageBudget; }
+    std::shared_ptr<BufferBudget> GetBufferBudget() const noexcept override { return _bufferBudget; }
     void SetViewportPosition(const til::point position) noexcept override;
     void SetSystemMode(const Mode mode, const bool enabled) noexcept override;
     bool GetSystemMode(const Mode mode) const noexcept override;
@@ -205,7 +205,7 @@ public:
     [[nodiscard]] HRESULT UserResize(const til::size viewportSize) noexcept override;
     // Optional logical capacity gate. The callback runs under the terminal
     // lock and must never perform I/O or call into the presentation layer.
-    void SetBufferBudget(std::function<HRESULT(uint64_t)> exchange, std::function<HRESULT(int64_t)> adjustImages);
+    void SetBufferBudget(std::function<HRESULT(uint64_t)> exchange, std::shared_ptr<BufferBudget> budget) noexcept;
     HRESULT BufferFailure() const noexcept { return _bufferFailure; }
     void UserScrollViewport(const int viewTop) override;
     int GetScrollOffset() noexcept override;
@@ -456,7 +456,7 @@ private:
     std::optional<til::size> _deferredResize;
     std::function<HRESULT(uint64_t)> _exchangeCells;
     uint64_t _pageBufferCells{};
-    std::shared_ptr<ImageBudget> _imageBudget;
+    std::shared_ptr<BufferBudget> _bufferBudget;
     HRESULT _bufferFailure{ S_OK };
     uint64_t _reservedCells() const noexcept;
     HRESULT _reserveResize(til::size target) const noexcept;

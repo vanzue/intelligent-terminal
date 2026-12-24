@@ -798,11 +798,11 @@ class ReflowTests
 
     TEST_METHOD(ManagedImageSliceGrowth)
     {
-        const auto account = std::make_shared<ImageBudget>();
+        const auto account = std::make_shared<BufferBudget>();
         int64_t limit = 800;
         int64_t used = 0;
         int64_t peak = 0;
-        account->adjust = [&](const int64_t delta) noexcept -> HRESULT {
+        account->adjustImages = [&](const int64_t delta) noexcept -> HRESULT {
             if (delta > limit - used)
             {
                 return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA);
@@ -840,6 +840,63 @@ class ReflowTests
             VERIFY_ARE_EQUAL(3200ll, used); // Erasing pixels is not freeing the array.
             ImageSlice::EraseCells(source, 1, 4);
             VERIFY_ARE_EQUAL(800ll, used);
+        }
+        VERIFY_ARE_EQUAL(0ll, used);
+    }
+
+    TEST_METHOD(ManagedRowStorage)
+    {
+        const auto account = std::make_shared<BufferBudget>();
+        int64_t used = 0;
+        int64_t peak = 0;
+        int64_t limit = 240;
+        account->adjustRows = [&](const int64_t delta) noexcept -> HRESULT {
+            if (delta > limit - used)
+            {
+                return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA);
+            }
+            used += delta;
+            peak = std::max(peak, used);
+            return S_OK;
+        };
+        constexpr int64_t run = sizeof(RowAttributes::rle_type);
+        {
+            TextBuffer buffer{ til::size{ 16, 2 }, TextAttribute{}, 0, false, &renderer, account };
+            auto& source = buffer.GetMutableRowByOffset(0);
+            source.ReplaceCharacters(0, 1, L"e" + std::wstring(32, L'\u0301'));
+            source.ReplaceCharacters(0, 1, L"e" + std::wstring(33, L'\u0301'));
+            VERIFY_ARE_EQUAL(240ll, peak);
+            VERIFY_ARE_EQUAL(144ll, used);
+            source.ClearCell(0);
+            VERIFY_ARE_EQUAL(144ll, used); // The heap capacity is still live.
+            auto color = TextAttribute{};
+            color.SetIntense(true);
+            source.ReplaceAttributes(2, 3, color);
+            VERIFY_ARE_EQUAL(144 + 3 * run, used);
+            const auto saved = source.Attributes();
+            limit = used + 5 * run - 1;
+            VERIFY_THROWS(source.ReplaceAttributes(6, 7, color), wil::ResultException);
+            VERIFY_IS_TRUE(saved == source.Attributes());
+            VERIFY_ARE_EQUAL(144 + 3 * run, used);
+            ++limit;
+            source.ReplaceAttributes(6, 7, color);
+            VERIFY_ARE_EQUAL(144 + 5 * run, used);
+            VERIFY_ARE_EQUAL(limit, peak);
+            auto& scratch = buffer.GetScratchpadRow();
+            limit = used + 5 * run;
+            scratch.CopyFrom(source);
+            VERIFY_ARE_EQUAL(limit, used);
+            scratch.Reset(TextAttribute{});
+            VERIFY_ARE_EQUAL(144 + 5 * run, used);
+            source.Reset(TextAttribute{});
+            VERIFY_ARE_EQUAL(0ll, used);
+            source.ReplaceAttributes(1, 2, color);
+            buffer.ResizeTraditional({ 12, 1 });
+            VERIFY_ARE_EQUAL(3 * run, used);
+            buffer.Reset();
+            VERIFY_ARE_EQUAL(0ll, used);
+            buffer.GetMutableRowByOffset(0).ReplaceAttributes(1, 2, color);
+            VERIFY_ARE_EQUAL(3 * run, used);
         }
         VERIFY_ARE_EQUAL(0ll, used);
     }

@@ -8,10 +8,13 @@ param(
     [Parameter(Mandatory)][string] $Executable,
     [switch] $WaitForExpiry,
     [switch] $Recovery,
-    [switch] $RecoverySoak
+    [switch] $RecoverySoak,
+    [switch] $Capacity
 )
 $ErrorActionPreference = 'Stop'
-if ($RecoverySoak -and ($Recovery -or $WaitForExpiry)) { throw 'Run -RecoverySoak separately on its own layout.' }
+if (($RecoverySoak -or $Capacity) -and ($Recovery -or $WaitForExpiry -or ($RecoverySoak -and $Capacity))) {
+    throw 'Run -Capacity and -RecoverySoak separately on their own layouts.'
+}
 $Executable = (Resolve-Path -LiteralPath $Executable).Path
 $layout = Split-Path $Executable
 if ($Executable -notmatch '\\HeadlessPreview-[0-9a-f]{12}\\WindowsTerminal\.exe$' -or
@@ -114,7 +117,7 @@ function Invoke-Preview([string]$Id, [switch]$Name) {
     Assert-Owner
     $control.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
-function Get-Counter([string]$Except) {
+function Get-Counter([string]$Except, [switch]$All) {
     $owner.Refresh()
     $hwnds = [PreviewWindows]::Hosts($owner.Id)
     if ($hwnds.Count -ne 1) { return }
@@ -124,7 +127,8 @@ function Get-Counter([string]$Except) {
     foreach ($text in $root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
         $id = $text.Current.AutomationId
         if ($id -like 'HeadlessSession-*' -and $id -ne "HeadlessSession-$Except" -and $text.Current.Name -match '(Running|Finished).*Counter (\d+)\s+PID (\d+)') {
-            return [pscustomobject]@{ Session = $id.Substring('HeadlessSession-'.Length); State = $Matches[1]; Count = [int]$Matches[2]; Root = [int]$Matches[3] }
+            [pscustomobject]@{ Session = $id.Substring('HeadlessSession-'.Length); State = $Matches[1]; Count = [int]$Matches[2]; Root = [int]$Matches[3] }
+            if (!$All) { return }
         }
     }
 }
@@ -309,7 +313,76 @@ function Test-RecoverySoak {
     }
 }
 
-$scenarios = if ($RecoverySoak) { 'RecoverySoak' } elseif ($Recovery) { @('RecoveryClose', 'RecoveryRepair') } else { @('Reopen', 'Quit') }
+function Test-Capacity {
+    # Only the fixed native clients in this fresh layout. Keep their process
+    # handles across handoffs; neither PID reuse nor a replacement is progress.
+    $workers = @{}
+    foreach ($count in 1, 8, 16) {
+        while ($workers.Count -lt $count) {
+            Invoke-Preview 'HeadlessStart'
+            $new = Wait-Preview 'one new running counter' {
+                Get-Counter -All | Where-Object { !$workers.ContainsKey($_.Session) -and $_.State -eq 'Running' }
+            }
+            if (@($new).Count -ne 1 -or [guid]$new.Session -eq [guid]::Empty) { throw 'Unexpected new session identity.' }
+            $client = Get-Process -Id $new.Root
+            if ($client.Path -ne "$layout\HeadlessCounter.exe" -or $client.StartTime -lt $owner.StartTime -or
+                $workers.Values.Id -contains $client.Id) { throw 'Unexpected counter process.' }
+            $workers[$new.Session] = $client
+        }
+        if ($count -eq 16) {
+            Invoke-Preview 'HeadlessStart'
+            Wait-Preview 'record quota refusal' {
+                (Find-Preview 'HeadlessStatus').Current.Name -match '0x80070718'
+            } | Out-Null
+        }
+        $before = @{}
+        foreach ($row in Get-Counter -All) { $before[$row.Session] = $row.Count }
+        if ($before.Count -ne $count) { throw 'Incomplete list before last close.' }
+        Assert-Owner
+        if (!$owner.CloseMainWindow()) { throw 'Failed to close the last host.' }
+        Wait-Preview 'zero windows and one OpenConsole per client' {
+            ![PreviewWindows]::Hosts($owner.Id).Count -and
+                @(Get-Process OpenConsole -ErrorAction SilentlyContinue | Where-Object Path -eq "$layout\OpenConsole.exe").Count -eq $count
+        } | Out-Null
+        for ($sample = 1; $sample -le 5; $sample++) {
+            Start-Sleep -Seconds 1
+            Assert-Owner
+            if ([PreviewWindows]::Hosts($owner.Id).Count) { throw 'Unexpected window during capacity sampling.' }
+            $processes = @(Get-Process WindowsTerminal, OpenConsole, HeadlessCounter -ErrorAction SilentlyContinue |
+                Where-Object { $_.Path -in $Executable, "$layout\OpenConsole.exe", "$layout\HeadlessCounter.exe" })
+            if ($processes.Count -ne 1 + 2 * $count -or @($processes | Where-Object Name -eq 'OpenConsole').Count -ne $count) {
+                throw 'Unexpected process population in disposable layout.'
+            }
+            $private = $workingSet = $handles = $threads = 0L
+            foreach ($proc in $processes) {
+                $private += $proc.PrivateMemorySize64
+                $workingSet += $proc.WorkingSet64
+                $handles += $proc.HandleCount
+                $threads += $proc.Threads.Count
+            }
+            Write-Host "PreviewCapacity clients=$count sample=$sample processes=$($processes.Count) private=$private workingSet=$workingSet handles=$handles threads=$threads"
+        }
+        $handoff = Start-Process $Executable -WorkingDirectory $layout -PassThru
+        if (!$handoff.WaitForExit(15000) -or $handoff.ExitCode) { throw 'Capacity handoff failed.' }
+        Wait-Preview 'all original clients advancing' {
+            $rows = @(Get-Counter -All)
+            if ($rows.Count -ne $count -or @($rows.Session | Sort-Object -Unique).Count -ne $count) { return $false }
+            foreach ($row in $rows) {
+                $client = $workers[$row.Session]
+                if (!$client -or $client.HasExited -or $client.Id -ne $row.Root -or $row.State -ne 'Running' -or
+                    $row.Count -le $before[$row.Session]) { return $false }
+            }
+            return $true
+        } | Out-Null
+    }
+    Invoke-Preview 'HeadlessQuit'
+    Invoke-Preview 'Stop all and quit' -Name
+    foreach ($client in $workers.Values) {
+        if (!$client.WaitForExit(15000)) { throw 'Counter survived confirmed Quit.' }
+    }
+}
+
+$scenarios = if ($Capacity) { 'Capacity' } elseif ($RecoverySoak) { 'RecoverySoak' } elseif ($Recovery) { @('RecoveryClose', 'RecoveryRepair') } else { @('Reopen', 'Quit') }
 if ($WaitForExpiry) { $scenarios += 'Expiry' }
 foreach ($scenario in $scenarios) {
     if (Get-Process WindowsTerminal -ErrorAction SilentlyContinue | Where-Object Path -eq $Executable) { throw 'Layout is already in use.' }
@@ -318,9 +391,9 @@ foreach ($scenario in $scenarios) {
         # Get-Process can return an empty image path during initial loader work.
         # Wait on our own process handle before checking the PID and path.
         if (!$owner.WaitForInputIdle(20000)) { throw 'Preview did not initialize its message loop.' }
-        if ($scenario -like 'Recovery*') {
-            if ($RecoverySoak) { Test-RecoverySoak } else { Test-Recovery ($scenario -eq 'RecoveryRepair') }
-            if (!$owner.WaitForExit(15000) -or $owner.ExitCode) { throw 'Recovery owner did not exit normally.' }
+        if ($scenario -like 'Recovery*' -or $Capacity) {
+            if ($Capacity) { Test-Capacity } elseif ($RecoverySoak) { Test-RecoverySoak } else { Test-Recovery ($scenario -eq 'RecoveryRepair') }
+            if (!$owner.WaitForExit(15000) -or $owner.ExitCode) { throw "$scenario owner did not exit normally." }
             Write-Host "$scenario passed."
             continue
         }

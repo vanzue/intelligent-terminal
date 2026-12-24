@@ -56,6 +56,11 @@ namespace winrt::TerminalApp::implementation::IndependentPreview
             return finalized ? L"Stopped   ·   Image storage unavailable; final screen unavailable" :
                                L"Output stopped   ·   Image storage unavailable; Close to stop the program";
         }
+        if (grid->HeadlessDrainStatus() == Microsoft::Terminal::TerminalConnection::DrainStatus::RowStorageFailed)
+        {
+            return finalized ? L"Stopped   ·   Row storage unavailable; final screen unavailable" :
+                               L"Output stopped   ·   Row storage unavailable; Close to stop the program";
+        }
         if (!finalized)
         {
             return fmt::format(L"Running   ·   {}", core.ReadBufferTail(1, 96).c_str());

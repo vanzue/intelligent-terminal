@@ -13,9 +13,9 @@ that today's cold-start path already works.
 | Source and internal experiment | Consequence for the design |
 | --- | --- |
 | [Terminal::Create](../../../src/cascadia/TerminalCore/Terminal.cpp#L43) takes cells, history and a `Renderer&` and creates the buffer and VT state machine. | Reuse that path. Headless means no presentation requirement, **not** a null renderer. A logical renderer may still receive invalidations. |
-| [ControlCore construction](../../../src/cascadia/TerminalControl/ControlCore.cpp#L230) sets up a dispatcher, connection, callbacks and renderer. [Initialize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L949) creates the Atlas engine and derives cells from pixels. [InitializeHeadless](../../../src/cascadia/TerminalControl/ControlCore.cpp#L767) takes cells directly. | Separate grid readiness from engine readiness. Audit [settings updates](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1529), DPI, appearance, timers and error recovery for a missing engine. A true `_initializedTerminal` alone is not sufficient. |
+| [ControlCore construction](../../../src/cascadia/TerminalControl/ControlCore.cpp#L230) sets up a dispatcher, connection, callbacks and renderer. [Initialize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L951) creates the Atlas engine and derives cells from pixels. [InitializeHeadless](../../../src/cascadia/TerminalControl/ControlCore.cpp#L767) takes cells directly. | Separate grid readiness from engine readiness. Audit [settings updates](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1531), DPI, appearance, timers and error recovery for a missing engine. A true `_initializedTerminal` alone is not sufficient. |
 | [TermControl startup](../../../src/cascadia/TerminalControl/TermControl.cpp#L1462) waits for layout. [Reattach](../../../src/cascadia/TerminalControl/TermControl.cpp#L592) tries to use a previous swap chain. | Neither path is a cold first attach. Prepare presentation without creating a second grid or starting another connection. |
-| [Core output handling](../../../src/cascadia/TerminalControl/ControlCore.cpp#L3005) parses and collects replies. [Conhost](../../../src/host/outputStream.cpp#L50) explicitly leaves replies to the terminal in VT I/O mode. | Application queries must work without a page, view event handler, user input grant or paint. |
+| [Core output handling](../../../src/cascadia/TerminalControl/ControlCore.cpp#L3009) parses and collects replies. [Conhost](../../../src/host/outputStream.cpp#L50) explicitly leaves replies to the terminal in VT I/O mode. | Application queries must work without a page, view event handler, user input grant or paint. |
 
 ## What survives without an engine
 
@@ -91,7 +91,7 @@ callback before start is necessary but not sufficient.
 
 Give each connection incarnation one ordered writer. ControlCore extracts the
 replies under the grid lock and submits them after unlocking, before dispatching
-optional notifications. The [internal reply path](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2946)
+optional notifications. The [internal reply path](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2948)
 orders handoffs and flushes on readiness. The application-only connection's
 [writer](../../../src/cascadia/TerminalConnection/ConptyInput.h) charges queued
 and in-flight UTF-8 bytes against a 256 KiB experimental limit. A thread-pool
@@ -109,7 +109,7 @@ optional stream for that connection. Replacement invalidates old batches.
 This queue protects `VtSequenceReceived`, not arbitrary raw `TerminalOutput`
 subscribers. Keep those on the trusted parser path, not the external observer
 path. While unbound, suppress presentation-only effects such as
-[blocking MIDI playback](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2347);
+[blocking MIDI playback](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2349);
 do not stall parsing or play them later on attach.
 
 The writer owns readiness, buffered replies and retirement. Opening the pipe is
@@ -170,7 +170,7 @@ last read settles → stop new reads and external input → consume staged data
   the immutable final revision. Do not put host banners in that grid. [Managed exit policy](02-identity-and-lifecycle.md#final-content-is-not-a-restart-prompt)
   applies whether a view existed at disconnect or was attached later.
 
-In the M1.2b experiment, [sealing](../../../src/cascadia/TerminalControl/ControlCore.cpp#L877)
+In the M1.2b experiment, [sealing](../../../src/cascadia/TerminalControl/ControlCore.cpp#L879)
 happens under the same lock as parsing, before the owner receives the final
 notification. Clean EOF or a coherent prefix with truncated UTF-8/VT can yield
 a [read-only copy](04-observation.md#internal-final-screen-copy). Cancellation,
@@ -182,17 +182,17 @@ snapshot.
 
 A [managed output limit](08-system-architecture.md#managed-output-limits)
 is different from an observer gap. `SequenceLimitExceeded`,
-`HyperlinkLimitExceeded`, `PageStorageFailed` and `ImageStorageFailed` fence
-input, resize and further parsing. None permits a final screen. A failed DEC page allocation
+`HyperlinkLimitExceeded`, `PageStorageFailed`, `ImageStorageFailed` and
+`RowStorageFailed` fence input, resize and further parsing. None permits a final screen. A failed DEC page allocation
 cannot fall back to writing on the visible page. Even a printable run can
 trigger a lazy page resize. Earlier effects, including those of streamed DCS
 handlers, are not rolled back. Exhaustion during a resize retains the more
 specific parser reason instead of replacing it with `DeliveryFailed`.
 
-[Image charging](08-system-architecture.md#image-storage) applies to explicit
-resize as well as VT output. If a proposed resize fails while copying pixels
-and has not changed the grid, discard the candidate, keep the original image
-and do not signal ConPTY. A later resize can try again. In contrast, a deferred
+[Image](08-system-architecture.md#image-storage) and [row](08-system-architecture.md#variable-row-storage)
+charges apply to explicit resize as well as VT output. If a proposed resize
+fails while copying data and has not changed the grid, discard the candidate,
+keep the original buffers and do not signal ConPTY. A later resize can try again. In contrast, a deferred
 reflow on return from the alternate screen is part of a VT command, after a
 resize has already been signaled. Failure there stops interpretation.
 
@@ -221,7 +221,7 @@ until both sides agree. A retained final screen has no application to redraw
 it: present its original cells with scrolling or clipping, not a destructive
 resize of the saved grid.
 
-In M1.2d the [private grid resize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L810)
+In M1.2d the [private grid resize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L812)
 is a qualification path, not a view binding. The test owner serializes it
 with startup and close; never run the synchronous signal write on a UI thread.
 Check `TransportEnd` as well as connection state: a reader can already have
@@ -257,7 +257,7 @@ view. Keep these source-level constraints in the first silent-grid experiment:
    expects existing presentation resources. After commit initialize graphics
    and [interactivity](../../../src/cascadia/TerminalControl/ControlInteractivity.cpp#L118)
    for the retained core without either creating the grid or starting a client.
-   [Enabling paint](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1043)
+   [Enabling paint](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1045)
    alone does nothing without a render engine.
 3. Instrument the [tab insertion path](../../../src/cascadia/TerminalApp/TabManagement.cpp#L478)
    for work queued before publication. Revalidate the exact destination and

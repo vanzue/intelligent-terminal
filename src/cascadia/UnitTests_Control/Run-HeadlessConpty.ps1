@@ -38,7 +38,7 @@ if ($Owner) {
     $filter = '*HeadlessContentTests::*'
     $expected = 'OrdinaryContent', 'OwnerRetainsFastExit', 'OwnerRejectsBeforeLaunch', 'OwnerClosesDuringOutput', 'OwnerRecordLimit',
         'OwnerAutomaticExpiry', 'OwnerPressureOrder', 'OwnerClosesDuringObserver', 'OwnerResourceStress', 'OwnerQuitBarrier', 'OwnerResizeReservations',
-        'OwnerRecoveryAdmission', 'IconRegistrationFailure', 'OwnerSequenceBudget', 'OwnerPageBudget', 'OwnerImageBudget'
+        'OwnerRecoveryAdmission', 'IconRegistrationFailure', 'OwnerSequenceBudget', 'OwnerPageBudget', 'OwnerImageBudget', 'OwnerRowBudget'
     if ($ReaderFailure) {
         $connection = 'HeadlessReaderFailure'
         $expected = 'OwnerReaderFailure'

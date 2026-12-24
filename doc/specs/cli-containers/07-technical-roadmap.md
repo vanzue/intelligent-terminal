@@ -107,11 +107,30 @@ No new product entry point, UI attachment, CLI or application adapter is needed.
   per terminal and across the owner. Count both decoder and row storage, even
   while expanding or copying a row. Distinguish an explicit resize that can
   discard its candidate from a failure inside a running VT command.
+- **M1.2i — variable row storage.** Charge [heap text and attribute runs](12-validation-and-proof.md#m12i-variable-row-storage)
+  separately from inline cell storage. Reserve growth before changing run
+  lengths. Check the packed row offset even when the byte budget has room.
 
 **M1 exit:** both G1 and G2. Any hidden control or required window measurement
 fails the headless test. M2, not M1, is responsible for showing the first frame.
 
 ## M2 — Attach the content, not a new process
+
+### Scope of the first experiment
+
+The [release gates](12-validation-and-proof.md#evidence-required-to-advance)
+do not change. While G2 is open, an **isolated test** may probe a presentation
+assumption without making Attach available in the preview. Record the test
+as feasibility evidence, not M1 exit or a partial G3 pass.
+
+| Scope | Entry conditions | Stop condition |
+| --- | --- | --- |
+| Owner-only claim tests | Fixed native fixture, same dispatcher and owner, existing admission and cleanup paths, no UI or external control | Stop if a stale claim can release another claim, if expiry can retire a pinned record, or if abort affects the running client. |
+| First frame in a disposable Debug host | Claim tests pass. One ordinary test window, one destination, same dimensions, [silent oracle](10-headless-rendering.md#deterministic-oracle), separate explicit Close. Instrument start, grid initialization, resize, focus, input and presentation. | Stop on a second start, replacement grid, premature side effect, missing original output or inability to detach and clean up. No live-shell, DPI, split or agent claims follow from this test. |
+| Local interactive preview | G2 reviewed and passed for the intended workload. Verify claim, first frame, input revocation, local recovery, close and postcommit failure handling on that exact path. | Keep the entry hidden if any required path is missing. A fixed counter is not qualification for user-selected executables. |
+| General command admission | Qualify actual whole-process costs and pressure policy for the broader workload. Public control also requires G3 and G4. | Do not treat test budgets, a GUID or a successful preview as permission to launch. |
+
+### Binding and detach
 
 Reuse the ownership and rollback rules from the [content transfer path](../../../src/cascadia/TerminalApp/TerminalPage.cpp),
 not its early binding of a live control. Reserve one terminal and verify the

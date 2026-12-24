@@ -24,7 +24,7 @@ public:
     using Pointer = std::unique_ptr<ImageSlice>;
 
     ImageSlice(const ImageSlice& rhs) = default;
-    ImageSlice(const til::size cellSize, std::shared_ptr<ImageBudget> budget = {}) noexcept;
+    ImageSlice(const til::size cellSize, std::shared_ptr<BufferBudget> budget = {}) noexcept;
 
     void BumpRevision() noexcept;
     uint64_t Revision() const noexcept;

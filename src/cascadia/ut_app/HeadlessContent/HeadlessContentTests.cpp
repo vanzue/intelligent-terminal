@@ -3,6 +3,7 @@
 
 #include "../../UnitTests_Control/pch.h"
 #include "../../UnitTests_Control/MockControlSettings.h"
+#include "../../../buffer/out/Row.hpp"
 #include "../../TerminalApp/ContentManager.h"
 #include "../../inc/IndependentHost.h"
 #include "../../inc/NotificationIconRegistration.h"
@@ -59,6 +60,7 @@ namespace TerminalAppUnitTests
         TEST_METHOD(OwnerSequenceBudget);
         TEST_METHOD(OwnerPageBudget);
         TEST_METHOD(OwnerImageBudget);
+        TEST_METHOD(OwnerRowBudget);
         void _resourceStress(int cycles);
 
         struct Owner
@@ -66,9 +68,9 @@ namespace TerminalAppUnitTests
             winrt::Windows::System::DispatcherQueueController dispatcher{ winrt::Windows::System::DispatcherQueueController::CreateOnDedicatedThread() };
             winrt::com_ptr<Manager> manager;
 
-            explicit Owner(uint32_t retentionMs = 0)
+            explicit Owner(uint32_t retentionMs = 0, uint64_t rowLimit = UINT64_MAX, uint64_t ownerRowLimit = UINT64_MAX)
             {
-                run([&] { manager = retentionMs ? winrt::make_self<Manager>(retentionMs) : winrt::make_self<Manager>(); });
+                run([&] { manager = retentionMs ? winrt::make_self<Manager>(retentionMs, rowLimit, ownerRowLimit) : winrt::make_self<Manager>(); });
             }
 
             ~Owner()
@@ -843,6 +845,8 @@ namespace TerminalAppUnitTests
             };
             waitForClient(); // The native client received its CPR after entering alt.
             VERIFY_ARE_EQUAL(10080000ull, owner.manager->IndependentCharges().cells);
+            const auto initialRows = owner.manager->IndependentCharges().rowBytes;
+            VERIFY_IS_TRUE(initialRows >= 10040ull * 1500 * sizeof(wchar_t));
             sampleResources(L"alt", cancel);
             VERIFY_ARE_EQUAL(S_FALSE, grid->ResizeGrid(1000, 40));
             VERIFY_ARE_EQUAL(E_INVALIDARG, grid->ResizeGrid(80, 22768));
@@ -865,6 +869,7 @@ namespace TerminalAppUnitTests
             });
             VERIFY_ARE_EQUAL(11048000ull, owner.manager->IndependentCharges().cells);
             VERIFY_ARE_EQUAL(11088000ull, owner.manager->IndependentCharges().peakCells);
+            VERIFY_ARE_EQUAL(initialRows, owner.manager->IndependentCharges().rowBytes);
             sampleResources(L"pending", cancel);
             if (!cancel)
             {
@@ -878,6 +883,9 @@ namespace TerminalAppUnitTests
                 resume.SetEvent(); // Exit alt and reflow the old primary.
                 waitForClient(true);
                 VERIFY_ARE_EQUAL(1008000ull, owner.manager->IndependentCharges().cells);
+                const auto reflow = owner.manager->IndependentCharges();
+                VERIFY_IS_TRUE(reflow.rowBytes < initialRows && reflow.peakRowBytes > initialRows);
+                WEX::Logging::Log::Comment(fmt::format(L"RowStorage before={} reflowed={} peak={}", initialRows, reflow.rowBytes, reflow.peakRowBytes).c_str());
                 sampleResources(L"reflowed", cancel);
                 owner.run([&] {
                     const auto core = owner.manager->TryLookupIndependent(first.launch.sessionId).Core();
@@ -929,6 +937,7 @@ namespace TerminalAppUnitTests
             VERIFY_IS_TRUE(first.released.wait(8000));
             VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
             VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
+            VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().rowBytes);
             sampleResources(L"resizeReleased", cancel);
         }
     }
@@ -1240,6 +1249,69 @@ namespace TerminalAppUnitTests
         VERIFY_ARE_EQUAL(0ull, usage.cells);
         VERIFY_ARE_EQUAL(0u, usage.records);
         sampleResources(L"releasedImages", 0);
+    }
+
+    void HeadlessContentTests::OwnerRowBudget()
+    {
+        using TerminalConnection::DrainStatus;
+        constexpr uint64_t row = 96 * sizeof(wchar_t) + 3 * sizeof(RowAttributes::rle_type);
+        // The fourth row can hold its characters but is one byte short of
+        // the third attribute run. The first record must not be evicted.
+        constexpr auto shared = 4 * row - 1;
+        Owner owner{ 600000, 2 * row, shared };
+        const auto launch = [&](const bool overflow, const bool refused) {
+            Manager::IndependentStart receipt;
+            wil::shared_event ready;
+            wil::unique_handle root;
+            owner.run([&] {
+                const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+                settings->HistorySize(0);
+                receipt = owner.manager->StartIndependent(*settings, recipe(overflow ? L"row overflow" : L"row storage"), 64, 4);
+                VERIFY_ARE_EQUAL(S_OK, receipt.launch.result);
+                const auto content = owner.manager->TryLookupIndependent(receipt.launch.sessionId);
+                ready = finalized(content);
+                VERIFY_SUCCEEDED(content.Core().Connection().as<TerminalConnection::IConptyLaunch>()->DuplicateRootProcess(root.addressof()));
+            });
+            VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 15000));
+            DWORD code{};
+            VERIFY_WIN32_BOOL_SUCCEEDED(GetExitCodeProcess(root.get(), &code));
+            VERIFY_ARE_EQUAL(0u, code);
+            VERIFY_IS_TRUE(ready.wait(8000));
+            owner.run([&] {
+                const auto core = owner.manager->TryLookupIndependent(receipt.launch.sessionId).Core();
+                const auto grid = core.as<Control::IHeadlessControl>();
+                VERIFY_IS_TRUE(core.Connection().as<TerminalConnection::IConptyDrain>()->TransportEnd() == DrainStatus::TransportEof);
+                VERIFY_IS_TRUE(grid->HeadlessDrainStatus() == (refused ? DrainStatus::RowStorageFailed : DrainStatus::Complete));
+                winrt::com_ptr<Control::IFinalScreen> screen;
+                VERIFY_ARE_EQUAL(refused ? HRESULT_FROM_WIN32(ERROR_NO_DATA) : S_OK, grid->GetFinalScreen(screen.put()));
+                const auto text = core.ReadEntireBuffer();
+                VERIFY_IS_TRUE(std::wstring_view{ text }.starts_with(L"A\u0301B"));
+                VERIFY_ARE_EQUAL(!refused, std::wstring_view{ text }.find(L"END-ROW") != std::wstring_view::npos);
+            });
+            return receipt;
+        };
+        const auto close = [&](const Manager::IndependentStart& receipt) {
+            owner.run([&] { VERIFY_IS_TRUE(owner.manager->CloseIndependent(receipt.launch.sessionId)); });
+            VERIFY_IS_TRUE(receipt.released.wait(8000));
+        };
+        const auto large = launch(true, true);
+        VERIFY_ARE_EQUAL(2 * row, owner.manager->IndependentCharges().rowBytes);
+        close(large);
+        VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().rowBytes);
+        const auto first = launch(false, false);
+        VERIFY_ARE_EQUAL(2 * row, owner.manager->IndependentCharges().rowBytes);
+        const auto second = launch(false, true);
+        VERIFY_ARE_EQUAL(3 * row + 96 * sizeof(wchar_t), owner.manager->IndependentCharges().rowBytes);
+        VERIFY_ARE_EQUAL(2u, owner.manager->IndependentCharges().records);
+        close(second);
+        VERIFY_ARE_EQUAL(2 * row, owner.manager->IndependentCharges().rowBytes);
+        close(first);
+        close(launch(false, false));
+        const auto usage = owner.manager->IndependentCharges();
+        VERIFY_ARE_EQUAL(3 * row + 96 * sizeof(wchar_t), usage.peakRowBytes);
+        VERIFY_ARE_EQUAL(0ull, usage.rowBytes);
+        VERIFY_ARE_EQUAL(0ull, usage.cells);
+        VERIFY_ARE_EQUAL(0u, usage.records);
     }
 
     void HeadlessContentTests::OwnerRejectsBeforeLaunch()

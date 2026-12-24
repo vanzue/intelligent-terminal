@@ -482,6 +482,14 @@ namespace til // Terminal Implementation Library. Also: "Today I Learned"
             _replace_unchecked(start_index, end_index, replacements);
         }
 
+        // A quota-aware caller may need to reserve growth before any runs
+        // are modified. As with replace(), replacements must not alias _runs.
+        void replace_with_reserve(size_type start_index, size_type end_index, const std::span<const rle_type> replacements, auto reserve)
+        {
+            _check_indices(start_index, end_index);
+            _replace_unchecked(start_index, end_index, replacements, reserve);
+        }
+
         // Replace the range [start_index, end_index) with replacements.
         // If end_index is larger than size() it's set to size().
         // start_index must be smaller or equal to end_index.
@@ -704,7 +712,8 @@ namespace til // Terminal Implementation Library. Also: "Today I Learned"
         }
 
         // Replace the range [start_index, end_index) with replacements.
-        void _replace_unchecked(size_type start_index, size_type end_index, const std::span<const rle_type> replacements)
+        template<typename Reserve = std::nullptr_t>
+        void _replace_unchecked(size_type start_index, size_type end_index, const std::span<const rle_type> replacements, Reserve reserve = nullptr)
         {
             //
             //
@@ -945,6 +954,24 @@ namespace til // Terminal Implementation Library. Also: "Today I Learned"
                 // the to-be-replaced range. We must ensure that we don't accidentally
                 // adjust the length of an unrelated run and thus set end_post to 0.
                 end_pos = 0;
+            }
+
+            // Step 3 shortens existing runs. A denied allocation at step 6
+            // would otherwise leave their lengths inconsistent with the row.
+            // Step 3 also advances begin once when begin_pos is non-zero.
+            if constexpr (!std::is_same_v<Reserve, std::nullptr_t>)
+            {
+                const auto first = begin + (begin_pos ? 1 : 0);
+                const size_t available = first < end ? end - first : 0;
+                const auto required = replacements.size() + (mid_insertion_trailer ? 1 : 0);
+                if (required > available && required - available > _runs.capacity() - _runs.size())
+                {
+                    const auto b = begin - _runs.begin();
+                    const auto e = end - _runs.begin();
+                    reserve(_runs.size() + (required - available));
+                    begin = _runs.begin() + b;
+                    end = _runs.begin() + e;
+                }
             }
 
             // [Step3]

@@ -567,6 +567,13 @@ namespace til
             _size = 0;
         }
 
+        // Report the exact capacity a reserve would allocate, so callers with
+        // an allocation budget can admit the overlap before changing anything.
+        constexpr size_type capacity_for(size_type requested) const noexcept
+        {
+            return requested <= _capacity ? _capacity : std::max(requested, _capacity + _capacity / 2);
+        }
+
         void reserve(size_type capacity)
         {
             if (capacity > _capacity)
@@ -824,7 +831,7 @@ namespace til
         // --> _grow() is noinline because we expect this to be called in slow paths only.
         __declspec(noinline) void _grow(size_type min_cap)
         {
-            const auto new_cap = std::max(min_cap, _capacity + _capacity / 2);
+            const auto new_cap = capacity_for(min_cap);
             // Protect against overflow in the multiplication in _allocate.
             if (new_cap > max_size())
             {

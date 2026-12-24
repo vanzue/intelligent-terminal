@@ -164,14 +164,59 @@ til::CoordType CharToColumnMapper::GetTrailingColumnAt(const wchar_t* str) noexc
 // - fillAttribute - the default text attribute
 // Return Value:
 // - constructed object
-ROW::ROW(wchar_t* charsBuffer, uint16_t* charOffsetsBuffer, uint16_t rowWidth, const TextAttribute& fillAttribute) :
+ROW::ROW(wchar_t* charsBuffer, uint16_t* charOffsetsBuffer, uint16_t rowWidth, const TextAttribute& fillAttribute, BufferBudget* budget) :
     _charsBuffer{ charsBuffer },
     _chars{ charsBuffer, rowWidth },
-    _charOffsets{ charOffsetsBuffer, ::base::strict_cast<size_t>(rowWidth) + 1u },
+    _charOffsets{ charOffsetsBuffer },
     _attr{ rowWidth, fillAttribute },
-    _columnCount{ rowWidth }
+    _columnCount{ rowWidth },
+    _budget{ budget }
 {
     _init();
+}
+
+ROW::~ROW()
+{
+    if (_budget)
+    {
+        _releaseStorage();
+    }
+}
+
+namespace
+{
+    constexpr int64_t attributeBytes(const size_t capacity) noexcept
+    {
+        return capacity <= InlineRowRuns ? 0 : static_cast<int64_t>(capacity * sizeof(RowAttributes::rle_type));
+    }
+
+    // Charge the entire candidate while the previous allocation is live.
+    // The caller frees the old storage before returning from allocate().
+    void growStorage(BufferBudget& budget, const int64_t oldBytes, const int64_t newBytes, auto allocate)
+    {
+        auto failure = wil::scope_exit([&]() noexcept { budget.Reject(BufferBudget::Storage::Row); });
+        THROW_IF_FAILED(budget.adjustRows(newBytes));
+        auto rollback = wil::scope_exit([&]() noexcept { LOG_IF_FAILED(budget.adjustRows(-newBytes)); });
+        allocate();
+        rollback.release();
+        failure.release();
+        if (oldBytes)
+        {
+            LOG_IF_FAILED(budget.adjustRows(-oldBytes));
+        }
+    }
+}
+
+RowAttributes::rle_type* ROW::_releaseStorage() noexcept
+{
+    const auto bytes = _budget ? (_charsHeap ? static_cast<int64_t>(_chars.size_bytes()) : 0) + attributeBytes(_attr.runs().capacity()) : 0;
+    _charsHeap.reset();
+    const auto run = _attr.runs().unsafe_shrink_to_size(1);
+    if (bytes)
+    {
+        LOG_IF_FAILED(_budget->adjustRows(-bytes));
+    }
+    return run;
 }
 
 void ROW::SetWrapForced(const bool wrap) noexcept
@@ -225,11 +270,9 @@ til::CoordType ROW::GetReadableColumnCount() const noexcept
 // - <none>
 void ROW::Reset(const TextAttribute& attr) noexcept
 {
-    _charsHeap.reset();
+    // Release any heap storage and reuse the inline run in place.
+    *_releaseStorage() = til::rle_pair{ attr, _columnCount };
     _chars = { _charsBuffer, _columnCount };
-    // Constructing and then moving objects into place isn't free.
-    // Modifying the existing object is _much_ faster.
-    *_attr.runs().unsafe_shrink_to_size(1) = til::rle_pair{ attr, _columnCount };
     _imageSlice = nullptr;
     _lineRendition = LineRendition::SingleWidth;
     _wrapForced = false;
@@ -259,7 +302,7 @@ void ROW::_init() noexcept
     if (__isa_available >= __ISA_AVAILABLE_AVX2 && _columnCount >= 15)
     {
         auto chars = _charsBuffer;
-        auto charOffsets = _charOffsets.data();
+        auto charOffsets = _charOffsets;
 
         // The backing buffer for both chars and charOffsets is guaranteed to be 16-byte aligned,
         // but AVX operations are 32-byte large. As such, when we write out the last chunk, we
@@ -305,7 +348,7 @@ void ROW::_init() noexcept
     else
     {
         auto chars = _charsBuffer;
-        auto charOffsets = _charOffsets.data();
+        auto charOffsets = _charOffsets;
         const auto charsEnd = chars + _columnCount;
 
         const auto whitespace = _mm_load_si128(reinterpret_cast<const __m128i*>(&whitespaceData[0]));
@@ -327,7 +370,7 @@ void ROW::_init() noexcept
     alignas(uint16x8_t) static constexpr uint16_t offsetsData[]{ 0, 1, 2, 3, 4, 5, 6, 7 };
 
     auto chars = _charsBuffer;
-    auto charOffsets = _charOffsets.data();
+    auto charOffsets = _charOffsets;
     const auto charsEnd = chars + _columnCount;
 
     const auto whitespace = vdupq_n_u16(L' ');
@@ -347,7 +390,7 @@ void ROW::_init() noexcept
 #else
 #error "Vectorizing this function improves overall performance by up to 40%. Don't remove this warning, just add the vectorized code."
     std::fill_n(_charsBuffer, _columnCount, UNICODE_SPACE);
-    std::iota(_charOffsets.begin(), _charOffsets.end(), uint16_t{ 0 });
+    std::iota(_offsets().begin(), _offsets().end(), uint16_t{ 0 });
 #endif
 
 #pragma warning(pop)
@@ -364,8 +407,7 @@ void ROW::CopyFrom(const ROW& source)
     };
     CopyTextFrom(state);
 
-    _attr = source.Attributes();
-    _attr.resize_trailing_extent(_columnCount);
+    CopyAttributesFrom(source);
 }
 
 // Returns the previous possible cursor position, preceding the given column.
@@ -453,7 +495,7 @@ OutputCellIterator ROW::WriteCells(OutputCellIterator it, const til::CoordType c
             {
                 // Otherwise, commit this color into the run and save off the new one.
                 // Now commit the new color runs into the attr row.
-                _attr.replace(colorStarts, currentIndex, currentColor);
+                ReplaceAttributes(colorStarts, currentIndex, currentColor);
                 currentColor = it->TextAttr();
                 colorUses = 1;
                 colorStarts = currentIndex;
@@ -533,7 +575,7 @@ OutputCellIterator ROW::WriteCells(OutputCellIterator it, const til::CoordType c
     // Now commit the final color into the attr row
     if (colorUses)
     {
-        _attr.replace(colorStarts, currentIndex, currentColor);
+        ReplaceAttributes(colorStarts, currentIndex, currentColor);
     }
 
     return it;
@@ -541,12 +583,60 @@ OutputCellIterator ROW::WriteCells(OutputCellIterator it, const til::CoordType c
 
 void ROW::SetAttrToEnd(const til::CoordType columnBegin, const TextAttribute attr)
 {
-    _attr.replace(_clampedColumnInclusive(columnBegin), _attr.size(), attr);
+    ReplaceAttributes(columnBegin, _columnCount, attr);
 }
 
 void ROW::ReplaceAttributes(const til::CoordType beginIndex, const til::CoordType endIndex, const TextAttribute& newAttr)
 {
-    _attr.replace(_clampedColumnInclusive(beginIndex), _clampedColumnInclusive(endIndex), newAttr);
+    const auto begin = _clampedColumnInclusive(beginIndex);
+    const auto end = _clampedColumnInclusive(endIndex);
+    if (!_budget)
+    {
+        _attr.replace(begin, end, newAttr);
+    }
+    else if (begin != end)
+    {
+        // A combining mark can extend a glyph without advancing the cursor.
+        // It must not introduce an empty attribute run.
+        const RowAttributes::rle_type replacement{ newAttr, gsl::narrow_cast<uint16_t>(end - begin) };
+        _replaceAttributes(begin, end, { &replacement, 1 });
+    }
+}
+
+void ROW::ReplaceAttributes(const uint16_t begin, const uint16_t end, const RowAttributes& attributes)
+{
+    _replaceAttributes(begin, end, attributes.runs());
+    _attr.resize_trailing_extent(_columnCount);
+}
+
+void ROW::_replaceAttributes(const uint16_t begin, const uint16_t end, const std::span<const RowAttributes::rle_type> replacements)
+{
+    if (_budget)
+    {
+        _attr.replace_with_reserve(begin, end, replacements, [this](const size_t count) { _reserveAttributes(count); });
+    }
+    else
+    {
+        _attr.replace(begin, end, replacements);
+    }
+}
+
+void ROW::_reserveAttributes(const size_t count)
+{
+    auto& runs = _attr.runs();
+    const auto capacity = runs.capacity_for(count);
+    growStorage(*_budget, attributeBytes(runs.capacity()), attributeBytes(capacity), [&] { runs.reserve(count); });
+}
+
+void ROW::CopyAttributesFrom(const ROW& source)
+{
+    const auto count = source.Attributes().runs().size();
+    if (_budget && count > _attr.runs().capacity())
+    {
+        _reserveAttributes(count);
+    }
+    _attr = source.Attributes();
+    _attr.resize_trailing_extent(_columnCount);
 }
 
 [[msvc::forceinline]] ROW::WriteHelper::WriteHelper(ROW& row, til::CoordType columnBegin, til::CoordType columnLimit, const std::wstring_view& chars) noexcept :
@@ -599,10 +689,10 @@ catch (...)
     }
     else
     {
-        til::at(row._charOffsets, colEnd++) = chBeg;
+        til::at(row._offsets(), colEnd++) = chBeg;
         for (; colEnd < colEndNew; ++colEnd)
         {
-            til::at(row._charOffsets, colEnd) = gsl::narrow_cast<uint16_t>(chBeg | CharOffsetsTrailer);
+            til::at(row._offsets(), colEnd) = gsl::narrow_cast<uint16_t>(chBeg | CharOffsetsTrailer);
         }
 
         colEndDirty = colEnd;
@@ -659,7 +749,7 @@ catch (...)
             return;
         }
 
-        til::at(row._charOffsets, colEnd) = gsl::narrow_cast<uint16_t>(ch);
+        til::at(row._offsets(), colEnd) = gsl::narrow_cast<uint16_t>(ch);
         ++colEnd;
         ++ch;
         ++it;
@@ -704,12 +794,12 @@ catch (...)
 
             // Fill our char-offset buffer with 1 entry containing the mapping from the
             // current column (colEnd) to the start of the glyph in the string (ch)...
-            til::at(row._charOffsets, colEnd++) = gsl::narrow_cast<uint16_t>(chPrev);
+            til::at(row._offsets(), colEnd++) = gsl::narrow_cast<uint16_t>(chPrev);
             // ...followed by 0-N entries containing an indication that the
             // columns are just a wide-glyph extension of the preceding one.
             while (colEnd < colEndNew)
             {
-                til::at(row._charOffsets, colEnd++) = gsl::narrow_cast<uint16_t>(chPrev | CharOffsetsTrailer);
+                til::at(row._offsets(), colEnd++) = gsl::narrow_cast<uint16_t>(chPrev | CharOffsetsTrailer);
             }
 
             ch += state.len;
@@ -745,12 +835,12 @@ catch (...)
 
             // Fill our char-offset buffer with 1 entry containing the mapping from the
             // current column (colEnd) to the start of the glyph in the string (ch)...
-            til::at(row._charOffsets, colEnd++) = gsl::narrow_cast<uint16_t>(ch);
+            til::at(row._offsets(), colEnd++) = gsl::narrow_cast<uint16_t>(ch);
             // ...followed by 0-N entries containing an indication that the
             // columns are just a wide-glyph extension of the preceding one.
             while (colEnd < colEndNew)
             {
-                til::at(row._charOffsets, colEnd++) = gsl::narrow_cast<uint16_t>(ch | CharOffsetsTrailer);
+                til::at(row._offsets(), colEnd++) = gsl::narrow_cast<uint16_t>(ch | CharOffsetsTrailer);
             }
 
             ch += state.len;
@@ -773,7 +863,7 @@ try
 
     if (sourceColBeg < sourceColLimit)
     {
-        charOffsets = source._charOffsets.subspan(sourceColBeg, static_cast<size_t>(sourceColLimit) - sourceColBeg + 1);
+        charOffsets = source._offsets().subspan(sourceColBeg, static_cast<size_t>(sourceColLimit) - sourceColBeg + 1);
         const auto beg = size_t{ charOffsets.front() } & CharOffsetsMask;
         const auto end = size_t{ charOffsets.back() } & CharOffsetsMask;
         // We _are_ using span. But C++ decided that string_view and span aren't convertible.
@@ -831,7 +921,7 @@ catch (...)
     const auto endOffset = til::at(charOffsets, colEndInput);
     const auto inToOutOffset = gsl::narrow_cast<uint16_t>(chBeg - baseOffset);
 #pragma warning(suppress : 26481) // Don't use pointer arithmetic. Use span instead (bounds.1).
-    const auto dst = row._charOffsets.data() + colEnd;
+    const auto dst = row._charOffsets + colEnd;
 
     _copyOffsets(dst, charOffsets.data(), colEndInput, inToOutOffset);
 
@@ -882,12 +972,12 @@ catch (...)
         if (leadingSpaces)
         {
             fill_n_small(row._chars.begin() + chBegDirty, leadingSpaces, L' ');
-            iota_n(row._charOffsets.begin() + colBegDirty, leadingSpaces, chBegDirty);
+            iota_n(row._offsets().begin() + colBegDirty, leadingSpaces, chBegDirty);
         }
         if (trailingSpaces)
         {
             fill_n_small(itBeg + charsConsumed, trailingSpaces, L' ');
-            iota_n(row._charOffsets.begin() + colEnd, trailingSpaces, gsl::narrow_cast<uint16_t>(chBeg + charsConsumed));
+            iota_n(row._offsets().begin() + colEnd, trailingSpaces, gsl::narrow_cast<uint16_t>(chBeg + charsConsumed));
         }
     }
 
@@ -915,36 +1005,47 @@ void ROW::_resizeChars(uint16_t colEndDirty, uint16_t chBegDirty, size_t chEndDi
     const auto currentLength = _charSize();
     const auto newLength = currentLength + diff;
 
+    // The high bit in every packed offset marks a wide-glyph continuation.
+    // Check even when an existing heap allocation has spare capacity.
+    if (_budget && newLength > CharOffsetsMask)
+    {
+        _budget->Reject(BufferBudget::Storage::Row);
+        THROW_HR(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA));
+    }
     if (newLength <= _chars.size())
     {
         std::copy_n(_chars.begin() + chEndDirtyOld, currentLength - chEndDirtyOld, _chars.begin() + chEndDirty);
     }
     else
     {
-        const auto minCapacity = std::min<size_t>(UINT16_MAX, _chars.size() + (_chars.size() >> 1));
+        const auto minCapacity = std::min<size_t>(_budget ? CharOffsetsMask : UINT16_MAX, _chars.size() + (_chars.size() >> 1));
         const auto newCapacity = gsl::narrow<uint16_t>(std::max(newLength, minCapacity));
+        const auto allocate = [&] {
+            auto charsHeap = std::make_unique_for_overwrite<wchar_t[]>(newCapacity);
+            const std::span chars{ charsHeap.get(), newCapacity };
 
-        auto charsHeap = std::make_unique_for_overwrite<wchar_t[]>(newCapacity);
-        const std::span chars{ charsHeap.get(), newCapacity };
+            std::copy_n(_chars.begin(), chBegDirty, chars.begin());
+            std::copy_n(_chars.begin() + chEndDirtyOld, currentLength - chEndDirtyOld, chars.begin() + chEndDirty);
 
-        std::copy_n(_chars.begin(), chBegDirty, chars.begin());
-        std::copy_n(_chars.begin() + chEndDirtyOld, currentLength - chEndDirtyOld, chars.begin() + chEndDirty);
-
-        _charsHeap = std::move(charsHeap);
-        _chars = chars;
+            _charsHeap = std::move(charsHeap);
+            _chars = chars;
+        };
+        if (_budget)
+        {
+            growStorage(*_budget, _charsHeap ? static_cast<int64_t>(_chars.size_bytes()) : 0, newCapacity * sizeof(wchar_t), allocate);
+        }
+        else
+        {
+            allocate();
+        }
     }
 
-    auto it = _charOffsets.begin() + colEndDirty;
-    const auto end = _charOffsets.end();
+    auto it = _offsets().begin() + colEndDirty;
+    const auto end = _offsets().end();
     for (; it != end; ++it)
     {
         *it = gsl::narrow_cast<uint16_t>(*it + diff);
     }
-}
-
-RowAttributes& ROW::Attributes() noexcept
-{
-    return _attr;
 }
 
 const RowAttributes& ROW::Attributes() const noexcept
@@ -1115,7 +1216,7 @@ DbcsAttribute ROW::DbcsAttrAt(til::CoordType column) const noexcept
 
 std::wstring_view ROW::GetText() const noexcept
 {
-    const auto width = size_t{ til::at(_charOffsets, GetReadableColumnCount()) } & CharOffsetsMask;
+    const auto width = size_t{ til::at(_offsets(), GetReadableColumnCount()) } & CharOffsetsMask;
     return { _chars.data(), width };
 }
 
@@ -1185,7 +1286,7 @@ constexpr uint16_t ROW::_clampedColumnInclusive(T v) const noexcept
 uint16_t ROW::_charSize() const noexcept
 {
     // Safety: _charOffsets is an array of `_columnCount + 1` entries.
-    return _charOffsets[_columnCount];
+    return _offsets()[_columnCount];
 }
 
 // Safety: off must be [0, _charSize()].
@@ -1199,16 +1300,16 @@ wchar_t ROW::_uncheckedChar(T off) const noexcept
 template<typename T>
 uint16_t ROW::_uncheckedCharOffset(T col) const noexcept
 {
-    assert(col < _charOffsets.size());
-    return _charOffsets[col] & CharOffsetsMask;
+    assert(col < _offsets().size());
+    return _offsets()[col] & CharOffsetsMask;
 }
 
 // Safety: col must be [0, _columnCount].
 template<typename T>
 bool ROW::_uncheckedIsTrailer(T col) const noexcept
 {
-    assert(col < _charOffsets.size());
-    return WI_IsFlagSet(_charOffsets[col], CharOffsetsTrailer);
+    assert(col < _offsets().size());
+    return WI_IsFlagSet(_offsets()[col], CharOffsetsTrailer);
 }
 
 template<typename T>
@@ -1242,7 +1343,7 @@ CharToColumnMapper ROW::_createCharToColumnMapper(ptrdiff_t offset) const noexce
     // We can sort of guess what column belongs to what offset because BMP glyphs are very common and
     // UTF-16 stores them in 1 char. In other words, usually a ROW will have N chars for N columns.
     const auto guessedColumn = gsl::narrow_cast<til::CoordType>(clamp(offset, 0, _columnCount));
-    return CharToColumnMapper{ _chars.data(), _charOffsets.data(), lastChar, guessedColumn, _columnCount };
+    return CharToColumnMapper{ _chars.data(), _charOffsets, lastChar, guessedColumn, _columnCount };
 }
 
 const std::optional<ScrollbarData>& ROW::GetScrollbarData() const noexcept

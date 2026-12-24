@@ -30,9 +30,9 @@ namespace winrt::Microsoft::Terminal::Control
 
     // Private in-process contract between the content owner and TerminalControl.
     // No implementation pointers, UI measurements or process creation cross it.
-    // Managed output limits cover DEC pages and decoded image allocations.
+    // Managed limits include packed row offsets and dynamic row storage.
     // Older controls must not admit work under a weaker resource contract.
-    struct __declspec(uuid("d0ce9bc2-7dfc-4efa-bd9a-8a9c006431c7")) IHeadlessControl : ::IUnknown
+    struct __declspec(uuid("2e1d4901-885a-4b77-94c4-a0952271b8a4")) IHeadlessControl : ::IUnknown
     {
         static constexpr size_t MaxSequenceUnits = 64 * 1024;
         virtual HRESULT STDMETHODCALLTYPE InitializeGrid(uint32_t columns, uint32_t rows, uint32_t reservedHistory) noexcept = 0;

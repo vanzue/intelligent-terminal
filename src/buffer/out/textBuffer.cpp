@@ -51,8 +51,10 @@ TextBuffer::TextBuffer(til::size screenBufferSize,
                        const TextAttribute defaultAttributes,
                        const UINT cursorSize,
                        const bool isActiveBuffer,
-                       Microsoft::Console::Render::Renderer* renderer) :
+                       Microsoft::Console::Render::Renderer* renderer,
+                       std::shared_ptr<BufferBudget> budget) :
     _renderer{ renderer },
+    _budget{ std::move(budget) },
     _currentAttributes{ defaultAttributes },
     // This way every TextBuffer will start with a ""unique"" _lastMutationId
     // and so it'll compare unequal with the counter of other TextBuffers.
@@ -159,7 +161,7 @@ void TextBuffer::_construct(const std::byte* until) noexcept
         const auto row = reinterpret_cast<ROW*>(_commitWatermark);
         const auto chars = reinterpret_cast<wchar_t*>(_commitWatermark + _bufferOffsetChars);
         const auto indices = reinterpret_cast<uint16_t*>(_commitWatermark + _bufferOffsetCharOffsets);
-        std::construct_at(row, chars, indices, _width, _initialAttributes);
+        std::construct_at(row, chars, indices, _width, _initialAttributes, _budget.get());
     }
 }
 
@@ -566,10 +568,9 @@ void TextBuffer::Insert(til::CoordType row, const TextAttribute& attributes, Row
     // Restore trailing attributes as well.
     if (const auto copyAmount = restoreState.columnEnd - restoreState.columnBegin; copyAmount > 0)
     {
-        auto& rowAttr = r.Attributes();
         const auto& scratchAttr = scratch.Attributes();
         const auto restoreAttr = scratchAttr.slice(gsl::narrow<uint16_t>(state.columnBegin), gsl::narrow<uint16_t>(state.columnBegin + copyAmount));
-        rowAttr.replace(gsl::narrow<uint16_t>(restoreState.columnBegin), gsl::narrow<uint16_t>(restoreState.columnEnd), restoreAttr);
+        r.ReplaceAttributes(gsl::narrow<uint16_t>(restoreState.columnBegin), gsl::narrow<uint16_t>(restoreState.columnEnd), restoreAttr);
         // If there is any image content, that needs to be copied too.
         ImageSlice::CopyCells(r, state.columnBegin, r, restoreState.columnBegin, restoreState.columnEnd);
     }
@@ -1041,7 +1042,7 @@ void TextBuffer::ResizeTraditional(til::size newSize)
     newSize.width = std::max(newSize.width, 1);
     newSize.height = std::max(newSize.height, 1);
 
-    TextBuffer newBuffer{ newSize, _currentAttributes, 0, false, _renderer };
+    TextBuffer newBuffer{ newSize, _currentAttributes, 0, false, _renderer, _budget };
     const auto cursorRow = GetCursor().GetPosition().y;
     const auto copyableRows = std::min<til::CoordType>(_height, newSize.height);
     til::CoordType srcRow = 0;
@@ -2875,10 +2876,8 @@ void TextBuffer::Reflow(TextBuffer& oldBuffer, TextBuffer& newBuffer, const View
             }
 
             const auto& oldAttr = oldRow.Attributes();
-            auto& newAttr = newRow.Attributes();
             const auto attributes = oldAttr.slice(gsl::narrow_cast<uint16_t>(oldX), oldAttr.size());
-            newAttr.replace(gsl::narrow_cast<uint16_t>(newX), newAttr.size(), attributes);
-            newAttr.resize_trailing_extent(newWidthU16);
+            newRow.ReplaceAttributes(gsl::narrow_cast<uint16_t>(newX), newWidthU16, attributes);
 
             if (oldY == oldCursorPos.y && oldCursorPos.x >= oldX)
             {
@@ -2934,9 +2933,7 @@ void TextBuffer::Reflow(TextBuffer& oldBuffer, TextBuffer& newBuffer, const View
     {
         auto& oldRow = oldBuffer.GetRowByOffset(oldY);
         auto& newRow = newBuffer.GetMutableRowByOffset(newY);
-        auto& newAttr = newRow.Attributes();
-        newAttr = oldRow.Attributes();
-        newAttr.resize_trailing_extent(newWidthU16);
+        newRow.CopyAttributesFrom(oldRow);
     }
 
     // Since we didn't use IncrementCircularBuffer() we need to compute the proper
@@ -3290,7 +3287,7 @@ void TextBuffer::ClearMarksInRange(
     for (auto y = top; y <= bottom; y++)
     {
         auto& row = GetMutableRowByOffset(y);
-        auto& runs = row.Attributes().runs();
+        const auto runs = row.MutableAttributeRuns();
         row.SetScrollbarData(std::nullopt);
         for (auto& [attr, length] : runs)
         {
@@ -3605,7 +3602,7 @@ void TextBuffer::SetScrollbarData(ScrollbarData mark, til::CoordType y)
 void TextBuffer::ManuallyMarkRowAsPrompt(til::CoordType y)
 {
     auto& row = GetMutableRowByOffset(y);
-    for (auto& [attr, len] : row.Attributes().runs())
+    for (auto& [attr, len] : row.MutableAttributeRuns())
     {
         attr.SetMarkAttributes(MarkKind::Prompt);
     }

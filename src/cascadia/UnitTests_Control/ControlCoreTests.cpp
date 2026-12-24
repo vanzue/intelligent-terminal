@@ -115,6 +115,20 @@ namespace ControlUnitTests
             int64_t imageLimit{ 16 * 1024 * 1024 };
             int64_t imageBytes{};
             int64_t peakImages{};
+            int64_t rowLimit{ 64 * 1024 * 1024 };
+            int64_t rowBytes{};
+            int64_t peakRows{};
+
+            HRESULT STDMETHODCALLTYPE AdjustRowBytes(int64_t delta) noexcept override
+            {
+                if (delta > rowLimit - rowBytes)
+                {
+                    return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA);
+                }
+                rowBytes += delta;
+                peakRows = std::max(peakRows, rowBytes);
+                return S_OK;
+            }
 
             HRESULT STDMETHODCALLTYPE AdjustImageBytes(int64_t delta) noexcept override
             {
@@ -230,6 +244,10 @@ namespace ControlUnitTests
         TEST_METHOD(HeadlessPageRefusal);
         TEST_METHOD(HeadlessImageBudget);
         TEST_METHOD(HeadlessImageCopies);
+        TEST_METHOD(HeadlessRowText);
+        TEST_METHOD(HeadlessRowAttributes);
+        TEST_METHOD(HeadlessRowOffsets);
+        TEST_METHOD(HeadlessRowCopies);
         TEST_METHOD(HeadlessImageDecode);
         TEST_METHOD(NativeConptyProjectedGrid);
         TEST_METHOD(NativeConptyInvalidLaunch);
@@ -2491,6 +2509,154 @@ namespace ControlUnitTests
         VERIFY_IS_TRUE(conn->input.empty());
         VERIFY_ARE_EQUAL(32000ll, budget->imageBytes);
         VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::ImageStorageFailed);
+    }
+
+    void ControlCoreTests::HeadlessRowText()
+    {
+        using TerminalConnection::DrainStatus;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(0);
+        const auto conn = winrt::make_self<RecordingConnection>();
+        conn->transportEnd = DrainStatus::Pending;
+        const auto core = createCore(*settings, *conn);
+        const auto budget = winrt::make_self<RecordingBudget>();
+        VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 16, 4 }));
+        conn->Emit(L"A");
+        VERIFY_ARE_EQUAL(0ll, budget->rowBytes);
+        conn->Emit(std::wstring(32, L'\u0301'));
+        {
+            const auto lock = core->_terminal->LockForReading();
+            const auto& row = core->_terminal->GetBufferAndViewport().buffer.GetRowByOffset(0);
+            Log::Comment(fmt::format(L"Row stride header={}, length={}, glyph={}", ROW::CalculateRowSize(), row.GetText().size(), row.GlyphAt(0).size()).c_str());
+            VERIFY_ARE_EQUAL(33u, row.GlyphAt(0).size());
+        }
+        VERIFY_ARE_EQUAL(96ll, budget->rowBytes); // 48 UTF-16 units including blank cells.
+        budget->rowLimit = 239; // 48 old + 72 proposed units, one byte short.
+        conn->Emit(L"\u0301\x1b[6n");
+        VERIFY_IS_TRUE(conn->input.empty());
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::RowStorageFailed);
+        VERIFY_ARE_EQUAL(0ll, budget->rowBytes); // Failed offset edits reset the affected row.
+        VERIFY_THROWS(core->SendInput(L"late"), wil::ResultException);
+        VERIFY_FAILED(core->ResizeGrid(80, 25));
+        conn->transportEnd = DrainStatus::TransportEof;
+        conn->Exit();
+        winrt::com_ptr<Control::IFinalScreen> screen;
+        VERIFY_FAILED(core->GetFinalScreen(screen.put()));
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::RowStorageFailed);
+    }
+
+    void ControlCoreTests::HeadlessRowAttributes()
+    {
+        using TerminalConnection::DrainStatus;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(0);
+        const auto conn = winrt::make_self<RecordingConnection>();
+        conn->transportEnd = DrainStatus::Pending;
+        const auto core = createCore(*settings, *conn);
+        const auto budget = winrt::make_self<RecordingBudget>();
+        VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 16, 4 }));
+        constexpr int64_t run = sizeof(RowAttributes::rle_type);
+        conn->Emit(L"\x1b[31mA");
+        VERIFY_ARE_EQUAL(0ll, budget->rowBytes);
+        conn->Emit(L"\x1b[32mB");
+        {
+            const auto lock = core->_terminal->LockForReading();
+            const auto& runs = core->_terminal->GetBufferAndViewport().buffer.GetRowByOffset(0).Attributes().runs();
+            Log::Comment(fmt::format(L"Attribute runs={}, capacity={}, bytes per run={}", runs.size(), runs.capacity(), run).c_str());
+            VERIFY_ARE_EQUAL(3u, runs.size());
+        }
+        VERIFY_ARE_EQUAL(3 * run, budget->rowBytes);
+        budget->rowLimit = 7 * run - 1;
+        conn->Emit(L"\x1b[33mC\x1b[6n");
+        VERIFY_IS_TRUE(conn->input.empty());
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::RowStorageFailed);
+        VERIFY_ARE_EQUAL(3 * run, budget->rowBytes);
+        const auto lock = core->_terminal->LockForReading();
+        const auto& runs = core->_terminal->GetBufferAndViewport().buffer.GetRowByOffset(0).Attributes().runs();
+        VERIFY_ARE_EQUAL(3u, runs.size());
+        VERIFY_ARE_EQUAL(14u, runs.back().length); // No partial split before quota denial.
+    }
+
+    void ControlCoreTests::HeadlessRowOffsets()
+    {
+        using TerminalConnection::DrainStatus;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(0);
+        for (const auto split : { false, true })
+        {
+            const auto conn = winrt::make_self<RecordingConnection>();
+            conn->transportEnd = DrainStatus::Pending;
+            const auto core = createCore(*settings, *conn);
+            const auto budget = winrt::make_self<RecordingBudget>();
+            VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+            VERIFY_IS_TRUE(core->InitializeHeadless({ 16, 4 }));
+            const auto cluster = L"A" + std::wstring(32767 - 16, L'\u0301');
+            if (split)
+            {
+                conn->Emit(cluster);
+                const auto lock = core->_terminal->LockForReading();
+                const auto& row = core->_terminal->GetBufferAndViewport().buffer.GetRowByOffset(0);
+                VERIFY_ARE_EQUAL(32767u, row.GetText().size());
+                VERIFY_IS_TRUE(row.GlyphAt(0) == cluster);
+                VERIFY_ARE_EQUAL(65534ll, budget->rowBytes);
+            }
+            conn->Emit((split ? std::wstring{} : cluster) + L"\u0301\x1b[6n");
+            VERIFY_IS_TRUE(conn->input.empty());
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::RowStorageFailed);
+            VERIFY_ARE_EQUAL(0ll, budget->rowBytes);
+        }
+    }
+
+    void ControlCoreTests::HeadlessRowCopies()
+    {
+        using TerminalConnection::DrainStatus;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(0);
+        constexpr int64_t runs = 3 * sizeof(RowAttributes::rle_type);
+        constexpr int64_t initial = 48 + runs;
+        constexpr int64_t resized = 60 + runs;
+        for (const auto alternate : { false, true })
+        {
+            const auto conn = winrt::make_self<RecordingConnection>();
+            conn->transportEnd = DrainStatus::Pending;
+            const auto core = createCore(*settings, *conn);
+            const auto budget = winrt::make_self<RecordingBudget>();
+            VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+            VERIFY_IS_TRUE(core->InitializeHeadless({ 16, 4 }));
+            if (alternate)
+            {
+                conn->Emit(L"\x1b[?1049h");
+            }
+            conn->Emit(L"\x1b[31mA\u0301\x1b[32mB\x1b[m");
+            VERIFY_ARE_EQUAL(initial, budget->rowBytes);
+            budget->rowLimit = initial + resized - 1;
+            const auto before = conn->resizes;
+            VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA), core->ResizeGrid(20, 4));
+            VERIFY_ARE_EQUAL(before, conn->resizes);
+            VERIFY_ARE_EQUAL(initial, budget->rowBytes);
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Pending);
+            ++budget->rowLimit;
+            VERIFY_ARE_EQUAL(S_OK, core->ResizeGrid(20, 4));
+            VERIFY_ARE_EQUAL(initial + resized, budget->peakRows);
+            VERIFY_ARE_EQUAL(resized, budget->rowBytes);
+            VERIFY_IS_TRUE(std::wstring_view{ core->ReadEntireBuffer() }.starts_with(L"A\u0301B"));
+            if (alternate)
+            {
+                conn->Emit(L"\x1b[?1049l");
+                VERIFY_ARE_EQUAL(0ll, budget->rowBytes);
+            }
+            else
+            {
+                budget->rowLimit = 2 * resized;
+                conn->Emit(L"\x1b[?64l\x1b[2 P\x1b[H\x1b[31mA\u0301\x1b[32mB");
+                VERIFY_ARE_EQUAL(2 * resized, budget->rowBytes);
+                conn->Emit(L"\033c");
+                VERIFY_IS_TRUE(budget->rowBytes <= resized); // Main may retain its heap capacity.
+            }
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Pending);
+        }
     }
 
     void ControlCoreTests::TestAdjustAcrylic()

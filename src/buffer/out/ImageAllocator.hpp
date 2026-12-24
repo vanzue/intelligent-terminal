@@ -3,21 +3,12 @@
 
 #pragma once
 
-#include <cstdint>
-#include <functional>
+#include "BufferBudget.hpp"
 #include <memory>
 #include <type_traits>
 #include <utility>
 #include <vector>
 #include <wil/resource.h>
-
-// One managed terminal shares this account across the decoder and all its
-// buffers. The owner callback retains the reservation, never a row or parser.
-struct ImageBudget
-{
-    std::function<HRESULT(int64_t)> adjust;
-    std::function<void()> rejectOutput; // Installed only while parsing under the terminal lock.
-};
 
 // Charge the vector's actual allocation, not its logical size. In particular,
 // growth and row copies need credit for both allocations until the old one is
@@ -26,9 +17,9 @@ template<typename T, typename Pixel = T>
 struct ImageAllocator
 {
     using value_type = T;
-    std::shared_ptr<ImageBudget> budget;
+    std::shared_ptr<BufferBudget> budget;
 
-    explicit ImageAllocator(std::shared_ptr<ImageBudget> account = {}) noexcept :
+    explicit ImageAllocator(std::shared_ptr<BufferBudget> account = {}) noexcept :
         budget{ std::move(account) } {}
 
     template<typename U>
@@ -47,16 +38,11 @@ struct ImageAllocator
             {
                 // Dispatch guards can swallow exceptions. Record the failure
                 // before unwinding; an explicit resize is not parser input.
-                auto failure = wil::scope_exit([&]() noexcept {
-                    if (budget->rejectOutput)
-                    {
-                        budget->rejectOutput();
-                    }
-                });
+                auto failure = wil::scope_exit([&]() noexcept { budget->Reject(BufferBudget::Storage::Image); });
                 THROW_HR_IF(E_INVALIDARG, count > INT64_MAX / sizeof(T));
                 const auto bytes = static_cast<int64_t>(count * sizeof(T));
-                THROW_IF_FAILED(budget->adjust(bytes));
-                auto rollback = wil::scope_exit([&]() noexcept { LOG_IF_FAILED(budget->adjust(-bytes)); });
+                THROW_IF_FAILED(budget->adjustImages(bytes));
+                auto rollback = wil::scope_exit([&]() noexcept { LOG_IF_FAILED(budget->adjustImages(-bytes)); });
                 auto ptr = std::allocator<T>{}.allocate(count);
                 rollback.release();
                 failure.release();
@@ -73,7 +59,7 @@ struct ImageAllocator
         {
             if (budget)
             {
-                LOG_IF_FAILED(budget->adjust(-static_cast<int64_t>(count * sizeof(T))));
+                LOG_IF_FAILED(budget->adjustImages(-static_cast<int64_t>(count * sizeof(T))));
             }
         }
     }

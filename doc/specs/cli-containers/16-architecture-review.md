@@ -59,10 +59,10 @@ cell-initialization path, not a second emulator or a test-only parser.
    tests this boundary. The fake supplies events and records handoffs; it must
    not implement the ordering rule being tested. Exercise the same readiness
    logic intended for the native writer. Run with normal callback dispatch too:
-   [the unit-test switch](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2314)
+   [the unit-test switch](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2316)
    changes scroll notification behavior. Keep lock checks enabled.
 2. **Separate the cell step.** Share grid creation and settings application
-   with [visible initialization](../../../src/cascadia/TerminalControl/ControlCore.cpp#L949).
+   with [visible initialization](../../../src/cascadia/TerminalControl/ControlCore.cpp#L951).
    Validate size before mutation. A repeated initialization must not recreate
    the grid, erase a marker, resize the connection or invoke a second start.
    Grid readiness cannot be the guard for operations requiring an Atlas engine.

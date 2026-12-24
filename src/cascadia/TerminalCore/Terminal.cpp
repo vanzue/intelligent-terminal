@@ -48,7 +48,7 @@ void Terminal::Create(til::size viewportSize, til::CoordType scrollbackLines, Re
                                 Utils::ClampToShortMax(viewportSize.height + scrollbackLines, 1) };
     const TextAttribute attr{};
     const UINT cursorSize = 12;
-    _mainBuffer = std::make_unique<TextBuffer>(bufferSize, attr, cursorSize, true, &renderer);
+    _mainBuffer = std::make_unique<TextBuffer>(bufferSize, attr, cursorSize, true, &renderer, _bufferBudget);
     if (_exchangeCells)
     {
         _mainBuffer->EnableHyperlinkLimits();
@@ -381,7 +381,8 @@ try
                                                       TextAttribute{},
                                                       0,
                                                       _mainBuffer->IsActiveBuffer(),
-                                                      _mainBuffer->GetRenderer());
+                                                      _mainBuffer->GetRenderer(),
+                                                      _bufferBudget);
 
     // Build a PositionInformation to track the position of both the top of
     // the mutable viewport and the top of the visible viewport in the new
@@ -523,11 +524,10 @@ try
 }
 CATCH_RETURN()
 
-void Terminal::SetBufferBudget(std::function<HRESULT(uint64_t)> exchange, std::function<HRESULT(int64_t)> adjustImages)
+void Terminal::SetBufferBudget(std::function<HRESULT(uint64_t)> exchange, std::shared_ptr<BufferBudget> budget) noexcept
 {
     _assertLocked();
-    _imageBudget = std::make_shared<ImageBudget>();
-    _imageBudget->adjust = std::move(adjustImages);
+    _bufferBudget = std::move(budget);
     _exchangeCells = std::move(exchange);
 }
 
@@ -578,15 +578,24 @@ HRESULT Terminal::SetPageBufferCells(const uint64_t cells) noexcept
 
 void Terminal::Write(std::wstring_view stringView)
 {
-    if (!_imageBudget)
+    if (!_bufferBudget)
     {
         _stateMachine->ProcessString(stringView);
         return;
     }
     // A parser-side refusal is terminal. An explicit resize, by contrast,
     // can discard its candidate and leave the old grid fully usable.
-    auto saved = std::exchange(_imageBudget->rejectOutput, [this]() noexcept { _stateMachine->RejectImageStorage(); });
-    const auto restore = wil::scope_exit([&]() noexcept { _imageBudget->rejectOutput = std::move(saved); });
+    auto saved = std::exchange(_bufferBudget->rejectOutput, [this](const BufferBudget::Storage storage) noexcept {
+        if (storage == BufferBudget::Storage::Row)
+        {
+            _stateMachine->RejectRowStorage();
+        }
+        else
+        {
+            _stateMachine->RejectImageStorage();
+        }
+    });
+    const auto restore = wil::scope_exit([&]() noexcept { _bufferBudget->rejectOutput = std::move(saved); });
     _stateMachine->ProcessString(stringView);
 }
 

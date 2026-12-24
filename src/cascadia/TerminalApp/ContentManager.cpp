@@ -42,6 +42,7 @@ namespace winrt::TerminalApp::implementation
         uint64_t contentId{};
         uint64_t cells{};
         uint64_t imageBytes{};
+        uint64_t rowBytes{};
 
         HRESULT STDMETHODCALLTYPE SetCellCharge(const uint64_t next) noexcept override
         {
@@ -63,34 +64,43 @@ namespace winrt::TerminalApp::implementation
             return S_OK;
         }
 
-        HRESULT STDMETHODCALLTYPE AdjustImageBytes(const int64_t delta) noexcept override
+        HRESULT AdjustBytes(const int64_t delta, uint64_t& current, uint64_t& total, uint64_t& peak, const uint64_t limit, const uint64_t ownerLimit) noexcept
         {
             const auto guard = ledger->lock.lock_exclusive();
-            auto& usage = ledger->usage;
             if (delta > 0)
             {
                 const auto bytes = static_cast<uint64_t>(delta);
-                if (bytes > _imageLimit - imageBytes || bytes > _ownerImageLimit - usage.imageBytes)
+                if (bytes > limit - current || bytes > ownerLimit - total)
                 {
                     return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA);
                 }
-                imageBytes += bytes;
-                usage.imageBytes += bytes;
-                usage.peakImageBytes = std::max(usage.peakImageBytes, usage.imageBytes);
+                current += bytes;
+                total += bytes;
+                peak = std::max(peak, total);
             }
             else
             {
-                RETURN_HR_IF(E_INVALIDARG, delta < -static_cast<int64_t>(imageBytes));
+                RETURN_HR_IF(E_INVALIDARG, delta < -static_cast<int64_t>(current));
                 const auto bytes = static_cast<uint64_t>(-delta);
-                imageBytes -= bytes;
-                usage.imageBytes -= bytes;
+                current -= bytes;
+                total -= bytes;
             }
             return S_OK;
         }
 
+        HRESULT STDMETHODCALLTYPE AdjustImageBytes(const int64_t delta) noexcept override
+        {
+            return AdjustBytes(delta, imageBytes, ledger->usage.imageBytes, ledger->usage.peakImageBytes, _imageLimit, _ownerImageLimit);
+        }
+
+        HRESULT STDMETHODCALLTYPE AdjustRowBytes(const int64_t delta) noexcept override
+        {
+            return AdjustBytes(delta, rowBytes, ledger->usage.rowBytes, ledger->usage.peakRowBytes, ledger->rowLimit, ledger->ownerRowLimit);
+        }
+
         ~IndependentReservation()
         {
-            assert(imageBytes == 0);
+            assert(imageBytes == 0 && rowBytes == 0);
             if (cells)
             {
                 if (const auto manager = owner.get())

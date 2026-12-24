@@ -93,12 +93,14 @@ namespace Microsoft::Console::VirtualTerminal
             Sequence,
             Hyperlinks,
             PageStorage,
-            ImageStorage
+            ImageStorage,
+            RowStorage
         };
         OutputLimit ExceededLimit() const noexcept { return _exceededLimit; }
         void RejectHyperlink() noexcept { _exceededLimit = OutputLimit::Hyperlinks; }
         void RejectPageStorage() noexcept { _rejectStorage(OutputLimit::PageStorage); }
         void RejectImageStorage() noexcept { _rejectStorage(OutputLimit::ImageStorage); }
+        void RejectRowStorage() noexcept { _rejectStorage(OutputLimit::RowStorage); }
 
         void InjectSequence(InjectionType type);
         const til::small_vector<Injection, 8>& GetInjections() const noexcept;
@@ -111,7 +113,7 @@ namespace Microsoft::Console::VirtualTerminal
         IStateMachineEngine& Engine() noexcept;
 
     private:
-        // A page resize can fail while copying an image. Keep the first reason.
+        // A page resize can fail while copying a row or image. Keep the first reason.
         void _rejectStorage(const OutputLimit reason) noexcept
         {
             if (_exceededLimit == OutputLimit::None)

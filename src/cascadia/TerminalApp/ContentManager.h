@@ -48,8 +48,14 @@ namespace winrt::TerminalApp::implementation
     {
     public:
         ContentManager() = default;
-        explicit ContentManager(uint32_t retentionMs) :
-            _retentionMs{ retentionMs } {}
+        explicit ContentManager(uint32_t retentionMs, uint64_t rowLimit = _rowLimit, uint64_t ownerRowLimit = _ownerRowLimit) :
+            _retentionMs{ retentionMs }
+        {
+            // Internal qualification can exercise exact boundaries with small
+            // fixtures. It can never raise the managed limits.
+            _independentLedger->rowLimit = std::min(rowLimit, _rowLimit);
+            _independentLedger->ownerRowLimit = std::min(ownerRowLimit, _ownerRowLimit);
+        }
 
         // Internal owner experiment. No IDL or user admission path.
         struct IndependentStart
@@ -65,6 +71,8 @@ namespace winrt::TerminalApp::implementation
             uint64_t peakCells{};
             uint64_t imageBytes{};
             uint64_t peakImageBytes{};
+            uint64_t rowBytes{};
+            uint64_t peakRowBytes{};
         };
         IndependentStart StartIndependent(const Microsoft::Terminal::Control::IControlSettings& settings,
                                           const Windows::Foundation::Collections::ValueSet& recipe,
@@ -335,11 +343,15 @@ namespace winrt::TerminalApp::implementation
         {
             wil::srwlock lock;
             IndependentUsage usage;
+            uint64_t rowLimit{ _rowLimit };
+            uint64_t ownerRowLimit{ _ownerRowLimit };
         };
         std::shared_ptr<IndependentLedger> _independentLedger{ std::make_shared<IndependentLedger>() };
         static constexpr uint64_t _cellLimit = 16ull * 1024 * 1024;
         static constexpr uint64_t _imageLimit = 16ull * 1024 * 1024;
         static constexpr uint64_t _ownerImageLimit = 64ull * 1024 * 1024;
+        static constexpr uint64_t _rowLimit = 64ull * 1024 * 1024;
+        static constexpr uint64_t _ownerRowLimit = 128ull * 1024 * 1024;
         static constexpr uint32_t _recordLimit = 16;
         uint32_t _retentionMs{ 10 * 60 * 1000 };
         Windows::System::DispatcherQueueTimer _retentionTimer{ nullptr };

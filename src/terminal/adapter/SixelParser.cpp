@@ -48,7 +48,7 @@ SixelParser::SixelParser(AdaptDispatch& dispatcher, const StateMachine& stateMac
     _conformanceLevel{ conformanceLevel },
     _cellSize{ CellSizeForLevel(conformanceLevel) },
     _maxColors{ MaxColorsForLevel(conformanceLevel) },
-    _imageBuffer{ ImageAllocator<IndexedPixel>{ dispatcher._api.GetImageBudget() } }
+    _imageBuffer{ ImageAllocator<IndexedPixel>{ dispatcher._api.GetBufferBudget() } }
 {
     // We initialize the first 16 color entries with the VT340 palette, which is
     // also compatible with the 4-color VT125 and VT240. The remaining entries
@@ -101,9 +101,9 @@ std::function<bool(wchar_t)> SixelParser::DefineImage(const VTInt macroParameter
             }
             catch (...)
             {
-                if (const auto budget = _imageBuffer.get_allocator().budget; budget && budget->rejectOutput)
+                if (const auto budget = _imageBuffer.get_allocator().budget)
                 {
-                    budget->rejectOutput();
+                    budget->Reject(BufferBudget::Storage::Image);
                 }
                 _releaseManagedPixels();
                 return false;

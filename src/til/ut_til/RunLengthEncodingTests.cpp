@@ -195,6 +195,69 @@ class RunLengthEncodingTests
         VERIFY_IS_FALSE(rle.empty());
     }
 
+    TEST_METHOD(ReserveBeforeReplace)
+    {
+        // Exercise every nonempty interval of a five-cell row, with and
+        // without merging at either edge. Force real growth past two runs.
+        using row = til::small_rle<value_type, size_type, 2>;
+        const auto make = [](const uint16_t pattern, const size_type length) {
+            row result{ length, 0 };
+            for (size_type i = 0; i < length; ++i)
+            {
+                result.replace(i, i + 1, static_cast<value_type>((pattern >> i) & 1));
+            }
+            result.runs().shrink_to_fit();
+            return result;
+        };
+        size_t cases = 0;
+        size_t refusals = 0;
+        for (uint16_t pattern = 0; pattern < 32; ++pattern)
+        {
+            const auto original = make(pattern, 5);
+            for (size_type begin = 0; begin < 5; ++begin)
+            {
+                for (size_type end = begin + 1; end <= 5; ++end)
+                {
+                    for (uint16_t bits = 0; bits < (1u << (end - begin)); ++bits)
+                    {
+                        const auto changes = make(bits, end - begin);
+                        auto expected = original;
+                        expected.replace(begin, end, changes);
+                        auto actual = original;
+                        const auto capacity = actual.runs().capacity();
+                        const auto grows = expected.runs().size() > capacity;
+                        if (grows)
+                        {
+                            bool denied = false;
+                            try
+                            {
+                                actual.replace_with_reserve(begin, end, changes.runs(), [](size_t) { throw std::bad_alloc{}; });
+                            }
+                            catch (const std::bad_alloc&)
+                            {
+                                denied = true;
+                            }
+                            VERIFY_IS_TRUE(denied && actual == original && actual.runs().capacity() == capacity);
+                            ++refusals;
+                        }
+                        size_t requested = 0;
+                        const auto target = actual.runs().capacity_for(expected.runs().size());
+                        actual.replace_with_reserve(begin, end, changes.runs(), [&](size_t count) {
+                            requested = count;
+                            actual.runs().reserve(count);
+                        });
+                        VERIFY_ARE_EQUAL(grows ? expected.runs().size() : 0u, requested);
+                        VERIFY_ARE_EQUAL(target, actual.runs().capacity());
+                        VERIFY_IS_TRUE(actual == expected);
+                        ++cases;
+                    }
+                }
+            }
+        }
+        VERIFY_ARE_EQUAL(3648u, cases);
+        VERIFY_IS_TRUE(refusals > 0);
+    }
+
     TEST_METHOD(ConstructWithInitializerList)
     {
         rle_vector rle{ { { 1, 3 }, { 2, 2 }, { 1, 3 } } };

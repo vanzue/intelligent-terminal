@@ -791,8 +791,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             // Negotiate the quota capability before creating or starting the
             // grid. The callback touches only the shared capacity ledger.
             const auto budget = _reservation.as<::Microsoft::Terminal::IHeadlessBudget>();
-            _terminal->SetBufferBudget([budget](uint64_t charge) noexcept { return budget->SetCellCharge(charge); },
-                                       [budget](int64_t delta) noexcept { return budget->AdjustImageBytes(delta); });
+            auto storage = std::make_shared<BufferBudget>();
+            storage->adjustImages = [budget](int64_t delta) noexcept { return budget->AdjustImageBytes(delta); };
+            storage->adjustRows = [budget](int64_t delta) noexcept { return budget->AdjustRowBytes(delta); };
+            _terminal->SetBufferBudget([budget](uint64_t charge) noexcept { return budget->SetCellCharge(charge); }, std::move(storage));
         }
         auto observers = std::make_shared<HeadlessVtQueue>(_reservation);
         _initializeGridUnderLock(cells, history);
@@ -883,7 +885,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         auto end = drain ? drain->TransportEnd() : Status::Unverified;
         const auto parsed = _drainStatus.load();
         if (parsed == Status::SequenceLimitExceeded || parsed == Status::HyperlinkLimitExceeded ||
-            parsed == Status::PageStorageFailed || parsed == Status::ImageStorageFailed)
+            parsed == Status::PageStorageFailed || parsed == Status::ImageStorageFailed || parsed == Status::RowStorageFailed)
         {
             end = parsed;
         }
@@ -2997,6 +2999,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             return Status::PageStorageFailed;
         case Limit::ImageStorage:
             return Status::ImageStorageFailed;
+        case Limit::RowStorage:
+            return Status::RowStorageFailed;
         default:
             return Status::DeliveryFailed;
         }

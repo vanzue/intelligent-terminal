@@ -9,7 +9,7 @@
 
 static std::atomic<uint64_t> s_revision{ 0 };
 
-ImageSlice::ImageSlice(const til::size cellSize, std::shared_ptr<ImageBudget> budget) noexcept :
+ImageSlice::ImageSlice(const til::size cellSize, std::shared_ptr<BufferBudget> budget) noexcept :
     _cellSize{ cellSize },
     _pixelBuffer{ ImageAllocator<RGBQUAD>{ std::move(budget) } }
 {

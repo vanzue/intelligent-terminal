@@ -1254,7 +1254,7 @@ ROW* Renderer::_PaintBufferOutputComposition(TextBuffer& buffer, const ROW& r, c
             const auto attr = scratch.Attributes().slice(srcBeg, srcEnd);
             const auto dstBeg = gsl::narrow_cast<uint16_t>(dstCol);
             const auto dstEnd = gsl::narrow_cast<uint16_t>(dstCol + attr.size());
-            const_cast<ROW&>(r).Attributes().replace(dstBeg, dstEnd, attr);
+            const_cast<ROW&>(r).ReplaceAttributes(dstBeg, dstEnd, attr);
 
             dstCol = state.columnEnd;
             srcCol = state.sourceColumnEnd;

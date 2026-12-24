@@ -62,7 +62,7 @@ namespace Microsoft::Console::VirtualTerminal
         // Absolute charge for DEC backing buffers only. S_FALSE opts out;
         // failure leaves the previous reservation intact.
         virtual HRESULT SetPageBufferCells(uint64_t /*cells*/) noexcept { return S_FALSE; }
-        virtual std::shared_ptr<ImageBudget> GetImageBudget() const noexcept { return {}; }
+        virtual std::shared_ptr<BufferBudget> GetBufferBudget() const noexcept { return {}; }
         virtual void SetViewportPosition(const til::point position) = 0;
 
         virtual bool IsVtInputEnabled() const = 0;

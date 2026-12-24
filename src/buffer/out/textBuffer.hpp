@@ -72,7 +72,8 @@ public:
                const TextAttribute defaultAttributes,
                const UINT cursorSize,
                const bool isActiveBuffer,
-               Microsoft::Console::Render::Renderer* renderer);
+               Microsoft::Console::Render::Renderer* renderer,
+               std::shared_ptr<BufferBudget> budget = {});
 
     TextBuffer(const TextBuffer&) = delete;
     TextBuffer(TextBuffer&&) = delete;
@@ -346,6 +347,7 @@ private:
     static void _AppendRTFText(std::string& contentBuilder, const std::wstring_view& text);
 
     Microsoft::Console::Render::Renderer* _renderer = nullptr;
+    std::shared_ptr<BufferBudget> _budget; // Outlives every row in the arena.
 
     std::unordered_map<uint16_t, std::wstring> _hyperlinkMap;
     std::unordered_map<std::wstring, uint16_t> _hyperlinkCustomIdMap;

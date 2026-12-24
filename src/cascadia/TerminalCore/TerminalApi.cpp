@@ -420,7 +420,7 @@ void Terminal::UseAlternateScreenBuffer(const TextAttribute& attrs)
     ClearSelection();
 
     // Create a new alt buffer
-    _altBuffer = std::make_unique<TextBuffer>(size, attrs, cursorSize, true, _mainBuffer->GetRenderer());
+    _altBuffer = std::make_unique<TextBuffer>(size, attrs, cursorSize, true, _mainBuffer->GetRenderer(), _bufferBudget);
     if (_exchangeCells)
     {
         _altBuffer->EnableHyperlinkLimits();

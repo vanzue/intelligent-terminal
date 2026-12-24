@@ -17,7 +17,8 @@ class TextBuffer;
 // Because MarkKind::Output gets set only on the actually written text,
 // most rows will end up having at least 2 runs: The start of the line
 // with MarkKind::Output and the rest of the line with MarkKind::None.
-using RowAttributes = til::small_rle<TextAttribute, uint16_t, 2>;
+inline constexpr size_t InlineRowRuns = 2;
+using RowAttributes = til::small_rle<TextAttribute, uint16_t, InlineRowRuns>;
 
 enum class DelimiterClass
 {
@@ -122,13 +123,15 @@ public:
     }
 
     ROW() = default;
-    ROW(wchar_t* charsBuffer, uint16_t* charOffsetsBuffer, uint16_t rowWidth, const TextAttribute& fillAttribute);
+    ROW(wchar_t* charsBuffer, uint16_t* charOffsetsBuffer, uint16_t rowWidth, const TextAttribute& fillAttribute, BufferBudget* budget = nullptr);
+    ~ROW();
 
     ROW(const ROW& other) = delete;
     ROW& operator=(const ROW& other) = delete;
 
-    ROW(ROW&& other) = default;
-    ROW& operator=(ROW&& other) = default;
+    // A row borrows its arena and budget from the same owning TextBuffer.
+    ROW(ROW&& other) = delete;
+    ROW& operator=(ROW&& other) = delete;
 
     void SetWrapForced(const bool wrap) noexcept;
     bool WasWrapForced() const noexcept;
@@ -150,12 +153,14 @@ public:
     OutputCellIterator WriteCells(OutputCellIterator it, til::CoordType columnBegin, std::optional<bool> wrap = std::nullopt, std::optional<til::CoordType> limitRight = std::nullopt);
     void SetAttrToEnd(til::CoordType columnBegin, TextAttribute attr);
     void ReplaceAttributes(til::CoordType beginIndex, til::CoordType endIndex, const TextAttribute& newAttr);
+    void ReplaceAttributes(uint16_t beginIndex, uint16_t endIndex, const RowAttributes& attributes);
+    void CopyAttributesFrom(const ROW& source);
     void ReplaceCharacters(til::CoordType columnBegin, til::CoordType width, const std::wstring_view& chars);
     void ReplaceText(RowWriteState& state);
     void CopyTextFrom(RowCopyTextFromState& state);
 
-    RowAttributes& Attributes() noexcept;
     const RowAttributes& Attributes() const noexcept;
+    std::span<RowAttributes::rle_type> MutableAttributeRuns() noexcept { return _attr.runs(); }
     TextAttribute GetAttrByColumn(til::CoordType column) const;
     std::vector<uint16_t> GetHyperlinks() const;
     ImageSlice* SetImageSlice(ImageSlice::Pointer imageSlice) noexcept;
@@ -259,6 +264,9 @@ private:
     T _adjustForward(T column) const noexcept;
 
     void _init() noexcept;
+    RowAttributes::rle_type* _releaseStorage() noexcept;
+    void _reserveAttributes(size_t count);
+    void _replaceAttributes(uint16_t begin, uint16_t end, std::span<const RowAttributes::rle_type> replacements);
     void _resizeChars(uint16_t colEndDirty, uint16_t chBegDirty, size_t chEndDirty, uint16_t chEndDirtyOld);
     CharToColumnMapper _createCharToColumnMapper(ptrdiff_t offset) const noexcept;
 
@@ -269,8 +277,6 @@ private:
     //   _chars was allocated on the heap if _chars != _charsBuffer.
     // * _chars doesn't need a size_t size()
     //   The size may never exceed an uint16_t anyways.
-    // * _charOffsets doesn't need a size() at all
-    //   The length is already stored in _columns.
 
     // Most text uses only a single wchar_t per codepoint / grapheme cluster.
     // That's why TextBuffer allocates a large blob of virtual memory which we can use as
@@ -301,7 +307,10 @@ private:
     //
     // In other words, _charOffsets tells us both the width in chars and width in columns.
     // See CharOffsetsTrailer for more information.
-    std::span<uint16_t> _charOffsets;
+    // Derive the span length from _columnCount instead of storing it twice.
+    // This leaves room for the borrowed budget pointer without growing ROW.
+    uint16_t* _charOffsets = nullptr;
+    std::span<uint16_t> _offsets() const noexcept { return { _charOffsets, static_cast<size_t>(_columnCount) + 1 }; }
     // _attr is a run-length-encoded vector of TextAttribute with a decompressed
     // length equal to _columnCount (= 1 TextAttribute per column).
     RowAttributes _attr;
@@ -318,6 +327,7 @@ private:
 
     // Stores any image content covering the row.
     ImageSlice::Pointer _imageSlice;
+    BufferBudget* _budget = nullptr;
 };
 
 #ifdef UNIT_TESTING
