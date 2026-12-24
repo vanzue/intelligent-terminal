@@ -242,6 +242,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
             // A fast exit must not turn a successful launch into a lookup error.
             const auto guard = _evidenceLock.lock_exclusive();
             _evidence.rootPid = _piClient.dwProcessId;
+            _evidence.stage = LaunchStage::ProcessCreated;
             _processStarted.store(true, std::memory_order_release);
             constexpr DWORD rights = SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION;
             THROW_IF_WIN32_BOOL_FALSE(DuplicateHandle(GetCurrentProcess(), _piClient.hProcess, GetCurrentProcess(), _rootEvidence.addressof(), rights, FALSE, 0));
@@ -590,6 +591,22 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 
         _startTime = std::chrono::high_resolution_clock::now();
 
+        if (_applicationOutputOnly)
+        {
+            const auto guard = _evidenceLock.lock_exclusive();
+            _evidence.stage = LaunchStage::StartingReader;
+        }
+
+#ifdef WT_TEST_CONPTY_READER_FAILURE
+        // Only the isolated fault fixture builds this variant. Ensure the
+        // silent native probe actually ran before failing reader setup.
+        if (_applicationOutputOnly)
+        {
+            THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_TIMEOUT), WaitForSingleObject(_piClient.hProcess, 5000) != WAIT_OBJECT_0);
+            THROW_HR(HRESULT_FROM_WIN32(ERROR_NO_SYSTEM_RESOURCES));
+        }
+#endif
+
         // Create our own output handling thread
         // This must be done after the pipes are populated.
         // Each connection needs to make sure to drain the output from its backing host.
@@ -615,6 +632,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         if (_applicationOutputOnly)
         {
             const auto guard = _evidenceLock.lock_exclusive();
+            _evidence.stage = LaunchStage::Ready;
             _evidence.result = S_OK;
         }
         _transitionToState(ConnectionState::Connected);
@@ -845,6 +863,14 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
     {
         // Process cleanup precedes Failed; retain launch evidence for this connection.
         return _processStarted.load(std::memory_order_acquire);
+    }
+
+    HRESULT STDMETHODCALLTYPE ConptyConnection::RetainReservation(::IUnknown* reservation) noexcept
+    {
+        RETURN_HR_IF_NULL(E_POINTER, reservation);
+        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, !_applicationOutputOnly || _reservation || _nativeStartClaimed.load());
+        _reservation.copy_from(reservation);
+        return S_OK;
     }
 
     HRESULT STDMETHODCALLTYPE ConptyConnection::GetLaunchEvidence(LaunchEvidence* evidence) noexcept

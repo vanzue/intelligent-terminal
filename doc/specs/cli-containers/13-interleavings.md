@@ -63,12 +63,32 @@ They are not extra thread schedules:
 | DC-04: execution reply lost with `wtcli` after handoff | 4 | 4 duplicate starts if the new invocation allocates a fresh request; 2 if only missing records are recreated |
 | DC-07: staged output at end of stream | 8 | 4 lost tails if sealing first; 6 false complete reports if all endings count as clean |
 
+## M1.2c handoff: split the shutdown steps
+
+The M0 lifetime check treated release and quit as one step. The native owner
+can release its last charge on a worker. For [ordinary and explicit quit](08-system-architecture.md#three-shutdown-paths-to-qualify-in-m12c),
+check two additional models before integrating the window manager:
+
+| Case | Histories | Counterexample when a rule is removed |
+| --- | ---: | --- |
+| Last window, release A and admission B, with or without reopening | 270 | 8 premature quits on a stale count; 138 ignoring windows; 29 missed quits without rechecks; 34 late admissions; 167 stale routing hosts |
+| Confirmation, duplicate Quit, decision and competing work | 120 | 120 bypasses on duplicate; 60 admissions during confirmation; 6 admissions not restored on cancel; 19 early quits; 6 missed retirements of B |
+
+Start with one window and a charge for A. Only a release to zero schedules a
+recheck. `last → releaseA → reserveB → notifyA` must leave B running; a notice
+is not permission to quit. Check the route separately from the window count.
+Assume a healthy local recovery path, no other keep-alive and eventual dispatch.
+In the explicit case the window remains open. Confirmation includes all work
+admitted before the prompt and still held at the decision. Release can also
+happen naturally. A cancelled request must restore admission without retiring
+anything. The explicit model folds the last release and its recheck together.
+
 ## Reproduce
 
 Run the following self-contained block with Python 3.10+ and assertions enabled.
-It needs no repository imports, files or Windows APIs. A passing run checks
-**16,054** guarded histories, **18** fixed scenarios and the expected
-counterexample counts separately.
+It needs no repository imports, files or Windows APIs. The M0 baseline covers
+**16,054** guarded histories and **18** fixed scenarios. The two later models
+add **390** histories. Check the expected mutation counts separately.
 
 ```python
 from itertools import product
@@ -487,6 +507,78 @@ def drain(case, fault):
 
 check('drain', product(['eof', 'error', 'cancel', 'partial UTF-8'], [True, False]),
       drain, 8, seal_first=4, always_clean=6)
+
+
+def auto_quit(t, fault):
+    held, notices = {'A'}, set()
+    window = route = True
+    committed = False
+    for step in t:
+        if step == 'reserve':
+            if not committed or fault == 'late_admit':
+                held.add('B')
+        elif committed:
+            continue  # No subsequent activation in this owner.
+        elif step == 'last':
+            window = False
+            route = bool(held) and fault == 'keep_host'
+            committed = not held
+        elif step == 'open':
+            window = route = True
+        elif step.startswith('release'):
+            held.remove(step[-1])
+            if not held:
+                notices.add(step[-1])
+        elif step[-1] in notices and fault != 'drop':
+            committed = ((not held or fault == 'stale_count') and
+                         (not window or fault == 'stale_window'))
+        if route != window or (committed and (window or held)):
+            return False
+    return committed == (not window)
+
+
+orders = (t for ui in (['last'], ['last', 'open'])
+          for t in merge(ui, ['releaseA', 'notifyA'], ['reserve', 'releaseB', 'notifyB']))
+check('auto quit', orders, auto_quit, 270, late_admit=34, keep_host=167,
+      drop=29, stale_count=8, stale_window=138)
+
+
+def explicit_quit(case, fault):
+    t, confirm = case
+    held, retired = {'A'}, set()
+    pending = stopping = quit_posted = False
+    for i, step in enumerate(t):
+        if step == 'ask':
+            pending = True
+        elif step == 'again' and fault == 'bypass':
+            quit_posted = True
+        elif step == 'answer':
+            pending = not confirm and fault == 'never_reopen'
+            stopping = confirm
+            if confirm:
+                retired.update(held)
+                if fault == 'forget_B':
+                    retired.discard('B')
+        elif step == 'reserve':
+            admit = not stopping and (not pending or fault == 'no_freeze')
+            if admit != (i < t.index('ask') or (not confirm and i > t.index('answer'))):
+                return False
+            if admit:
+                held.add('B')
+        elif step.startswith('release'):
+            held.discard(step[-1])
+        if stopping and (not held or fault == 'quit_early'):
+            quit_posted = True
+        if quit_posted != (confirm and i >= t.index('answer') and not held):
+            return False
+    expected = {r for r in 'AB' if t.index('release' + r) > t.index('answer')
+                and (r == 'A' or t.index('reserve') < t.index('ask'))}
+    return retired == (expected if confirm else set())
+
+
+orders = merge(['ask', 'again', 'answer'], ['reserve', 'releaseB'], ['releaseA'])
+check('explicit quit', product(orders, [False, True]), explicit_quit, 120,
+      bypass=120, never_reopen=6, no_freeze=60, quit_early=19, forget_B=6)
 ```
 
 The checks assume atomic steps. Replacement, lost replies, budget changes and

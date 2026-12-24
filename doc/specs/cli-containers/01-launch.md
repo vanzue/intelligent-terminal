@@ -62,7 +62,7 @@ boundary. Supply the absolute executable explicitly; encode `argv[0]` and the
 ordered arguments once using the qualified Windows C runtime convention. The
 `args` array excludes `argv[0]`. A literal `%TEST_LABEL%` stays literal even
 when the host or child environment defines `TEST_LABEL`. Do not route the
-encoded line through [legacy environment expansion](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L360)
+encoded line through [legacy environment expansion](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L361)
 or [shell](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L206)
 and [WSL rewriting](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L224).
 Retain those behaviors for existing profile launches. Reject before handoff
@@ -135,9 +135,17 @@ supplies `lpApplicationName` explicitly. It records the PID at `CreateProcessW`
 success and keeps a wait/query-only handle until explicit close, independent of
 last-client disconnect. [LaunchEvidence](../../../src/cascadia/TerminalConnection/ConptyLaunch.h)
 reports `E_PENDING` before startup settles, `S_OK` after reader setup, or the
-startup HRESULT. A nonzero PID with an error means the program may have run.
-A process exit code is a separate observation. This private one-shot connection
-cannot establish owner registration, approval or logical request idempotency.
+startup HRESULT. It also records the last stage reached: `BeforeCreation`,
+`ProcessCreated`, `StartingReader` or `Ready`. The PID and `ProcessCreated`
+are recorded together before duplicating the process handle. A later failure
+does not clear either the PID or the stage reached. `Ready` means the output
+thread was created, not that the application is still running or accepts input.
+
+A nonzero PID with an error means the program may have run. The owner returns
+the failure evidence without publishing a content ID. Its release event tracks
+resource cleanup, not root or process-tree exit. A process exit code is a
+separate observation. This private one-shot connection cannot establish owner
+registration, approval or logical request idempotency.
 
 ### Separate launch from session readiness
 

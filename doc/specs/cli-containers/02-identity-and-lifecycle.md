@@ -54,7 +54,7 @@ end stop accepting human and programmatic input; while draining, wait for the
 is already bound, keep it read-only. An unbound final grid can be shown under
 the same policy. Neither path starts another application.
 
-Guard the [Enter and Ctrl+D shortcuts](../../../src/cascadia/TerminalControl/ControlCore.cpp#L928)
+Guard the [Enter and Ctrl+D shortcuts](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1010)
 before dispatch, not only at the connection writer. On a final managed view,
 Enter cannot restart and Ctrl+D cannot release content. Allow scrolling,
 selection, authorized copy, detach and explicit close. A new launch requires

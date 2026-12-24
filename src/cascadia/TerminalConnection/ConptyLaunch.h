@@ -5,6 +5,14 @@
 
 namespace winrt::Microsoft::Terminal::TerminalConnection
 {
+    enum class LaunchStage : uint32_t
+    {
+        BeforeCreation,
+        ProcessCreated,
+        StartingReader,
+        Ready,
+    };
+
     // Private transport evidence, not a registry receipt or an application result.
     // A nonzero PID survives failure of a later step. S_OK requires reader setup.
     struct LaunchEvidence
@@ -14,9 +22,11 @@ namespace winrt::Microsoft::Terminal::TerminalConnection
         DWORD columns{};
         DWORD rows{};
         HRESULT result{ E_PENDING };
+        LaunchStage stage{ LaunchStage::BeforeCreation };
     };
 
-    struct __declspec(uuid("c7a0142c-578c-4e35-a61e-57b7d124e8dc")) IConptyLaunch : ::IUnknown
+    // New IID for the larger output structure: old callers have a smaller buffer.
+    struct __declspec(uuid("24294336-a37c-4898-a157-3c0ae9aa600f")) IConptyLaunch : ::IUnknown
     {
         virtual HRESULT STDMETHODCALLTYPE GetLaunchEvidence(LaunchEvidence* evidence) noexcept = 0;
         // A caller-owned, wait/query-only duplicate, available until Close.

@@ -13,9 +13,9 @@ that today's cold-start path already works.
 | Source and internal experiment | Consequence for the design |
 | --- | --- |
 | [Terminal::Create](../../../src/cascadia/TerminalCore/Terminal.cpp#L43) takes cells, history and a `Renderer&` and creates the buffer and VT state machine. | Reuse that path. Headless means no presentation requirement, **not** a null renderer. A logical renderer may still receive invalidations. |
-| [ControlCore construction](../../../src/cascadia/TerminalControl/ControlCore.cpp#L230) sets up a dispatcher, connection, callbacks and renderer. [Initialize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L782) creates the Atlas engine and derives cells from pixels. [InitializeHeadless](../../../src/cascadia/TerminalControl/ControlCore.cpp#L752) takes cells directly. | Separate grid readiness from engine readiness. Audit [settings updates](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1352), DPI, appearance, timers and error recovery for a missing engine. A true `_initializedTerminal` alone is not sufficient. |
+| [ControlCore construction](../../../src/cascadia/TerminalControl/ControlCore.cpp#L230) sets up a dispatcher, connection, callbacks and renderer. [Initialize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L863) creates the Atlas engine and derives cells from pixels. [InitializeHeadless](../../../src/cascadia/TerminalControl/ControlCore.cpp#L767) takes cells directly. | Separate grid readiness from engine readiness. Audit [settings updates](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1438), DPI, appearance, timers and error recovery for a missing engine. A true `_initializedTerminal` alone is not sufficient. |
 | [TermControl startup](../../../src/cascadia/TerminalControl/TermControl.cpp#L1462) waits for layout. [Reattach](../../../src/cascadia/TerminalControl/TermControl.cpp#L592) tries to use a previous swap chain. | Neither path is a cold first attach. Prepare presentation without creating a second grid or starting another connection. |
-| [Core output handling](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2808) parses and collects replies. [Conhost](../../../src/host/outputStream.cpp#L50) explicitly leaves replies to the terminal in VT I/O mode. | Application queries must work without a page, view event handler, user input grant or paint. |
+| [Core output handling](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2895) parses and collects replies. [Conhost](../../../src/host/outputStream.cpp#L50) explicitly leaves replies to the terminal in VT I/O mode. | Application queries must work without a page, view event handler, user input grant or paint. |
 
 ## What survives without an engine
 
@@ -82,16 +82,16 @@ attach halfway through the interval. Leave unmanaged rendering unchanged.
 
 ### The first reply can precede `Connected`
 
-[Start](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L515)
+[Start](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L516)
 creates an output thread before publishing `Connected`, while
-[WriteInput](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L721)
+[WriteInput](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L739)
 checks for that state. This permits the ordering `parse → reply → connected`;
 it is a source-level possibility, not a measured failure rate. Registering a
 callback before start is necessary but not sufficient.
 
 Give each connection incarnation one ordered writer. ControlCore extracts the
 replies under the grid lock and submits them after unlocking, before dispatching
-optional notifications. The [internal reply path](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2768)
+optional notifications. The [internal reply path](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2855)
 orders handoffs and flushes on readiness. The application-only connection's
 [writer](../../../src/cascadia/TerminalConnection/ConptyInput.h) charges queued
 and in-flight UTF-8 bytes against a 256 KiB experimental limit. A thread-pool
@@ -109,7 +109,7 @@ optional stream for that connection. Replacement invalidates old batches.
 This queue protects `VtSequenceReceived`, not arbitrary raw `TerminalOutput`
 subscribers. Keep those on the trusted parser path, not the external observer
 path. While unbound, suppress presentation-only effects such as
-[blocking MIDI playback](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2170);
+[blocking MIDI playback](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2256);
 do not stall parsing or play them later on attach.
 
 The writer owns readiness, buffered replies and retirement. Opening the pipe is
@@ -132,7 +132,7 @@ pipes in G2.
 [The output loop](../../../src/cascadia/TerminalConnection/ConptyOutput.h)
 issues the next read while a decoded chunk still awaits delivery. It must
 publish that chunk before acting on either an immediate or pending read
-failure. [Disconnect handling](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L700)
+failure. [Disconnect handling](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L718)
 changes connection state before the ordinary interactive status line. The
 [internal fixture](12-validation-and-proof.md#m12a-native-conpty) opts out of
 that line, not the host's VT shutdown sequences. Neither a state notification
@@ -141,7 +141,7 @@ nor a signaled root process is a parser barrier.
 The private [transport result](../../../src/cascadia/TerminalConnection/ConptyDrain.h)
 separates EOF from cancellation, timeout and errors. The core also checks parser
 state and outstanding replies under the terminal lock. The lifecycle owner must
-serialize [CancelAndWait](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L874)
+serialize [CancelAndWait](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L900)
 with startup and close. A timeout fences the result, not the callback's lifetime.
 Keep ownership until a subsequent join succeeds, then close. Never perform
 blocking cleanup on the owner dispatcher or call it from the output thread.
@@ -169,6 +169,16 @@ last read settles → stop new reads and external input → consume staged data
 - For a coherent prefix, release any presentation hold, seal once, then publish
   the immutable final revision. Do not put host banners in that grid. [Managed exit policy](02-identity-and-lifecycle.md#final-content-is-not-a-restart-prompt)
   applies whether a view existed at disconnect or was attached later.
+
+In the M1.2b experiment, [sealing](../../../src/cascadia/TerminalControl/ControlCore.cpp#L797)
+happens under the same lock as parsing, before the owner receives the final
+notification. Clean EOF or a coherent prefix with truncated UTF-8/VT can yield
+a [read-only copy](04-observation.md#internal-final-screen-copy). Cancellation,
+unverified close and expired deadlines do not. The 8 MiB per-record limit covers
+row records, UTF-16 payload and cell offsets, not allocator overhead or the live
+buffer. An oversized copy returns `ERROR_NOT_ENOUGH_QUOTA` without changing
+the drain result. Do not interpret a complete stream as proof of an available
+snapshot.
 
 ## Three presentation paths
 

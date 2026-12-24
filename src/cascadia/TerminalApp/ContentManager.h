@@ -30,6 +30,8 @@ Abstract:
 #include "ContentManager.g.h"
 #include "SharedWta.h"
 #include "../inc/CopilotResumeReport.h"
+#include "../TerminalConnection/ConptyLaunch.h"
+#include "../TerminalControl/HeadlessControl.h"
 
 #include <inc/cppwinrt_utils.h>
 namespace winrt::TerminalApp::implementation
@@ -45,6 +47,31 @@ namespace winrt::TerminalApp::implementation
     {
     public:
         ContentManager() = default;
+        explicit ContentManager(uint32_t retentionMs) :
+            _retentionMs{ retentionMs } {}
+
+        // Internal owner experiment. No IDL or user admission path.
+        struct IndependentStart
+        {
+            uint64_t contentId{};
+            Microsoft::Terminal::TerminalConnection::LaunchEvidence launch;
+            wil::shared_event released;
+        };
+        struct IndependentUsage
+        {
+            uint32_t records{};
+            uint64_t cells{};
+        };
+        IndependentStart StartIndependent(const Microsoft::Terminal::Control::IControlSettings& settings,
+                                          const Windows::Foundation::Collections::ValueSet& recipe,
+                                          uint32_t columns,
+                                          uint32_t rows);
+        Microsoft::Terminal::Control::ControlInteractivity TryLookupIndependent(const winrt::guid& sessionId) const;
+        HRESULT GetIndependentFinalScreen(const winrt::guid& sessionId, Microsoft::Terminal::Control::IFinalScreen** screen) const noexcept;
+        uint32_t SweepIndependent(uint32_t pressureCount = 0);
+        bool CloseIndependent(const winrt::guid& sessionId);
+        IndependentUsage IndependentCharges() const;
+
         Microsoft::Terminal::Control::ControlInteractivity CreateCore(const Microsoft::Terminal::Control::IControlSettings& settings,
                                                                       const Microsoft::Terminal::Control::IControlAppearance& unfocusedAppearance,
                                                                       const Microsoft::Terminal::TerminalConnection::ITerminalConnection& connection);
@@ -250,7 +277,39 @@ namespace winrt::TerminalApp::implementation
             std::optional<CopilotResumeRegistration> copilotResumeReceiver;
             winrt::weak_ref<Microsoft::Terminal::TerminalConnection::ITerminalConnection> restoreConnection;
             NativeAgentRestoreState agentRestoreState;
+            winrt::guid sessionId{};
+            bool independent{ false };
         };
+        struct IndependentReservation;
+        enum class IndependentPhase
+        {
+            Starting,
+            Available,
+            Retiring
+        };
+        struct IndependentCleanup
+        {
+            Microsoft::Terminal::Control::ControlInteractivity content{ nullptr };
+            wil::unique_threadpool_work_nowait work;
+            static void CALLBACK Run(PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) noexcept;
+        };
+        struct IndependentSlot
+        {
+            uint64_t contentId;
+            std::unique_ptr<IndependentCleanup> cleanup;
+            IndependentPhase phase{ IndependentPhase::Starting };
+            uint64_t finalizedAtMs{};
+        };
+        // Only _content owns the control. The address stays reserved during
+        // teardown, even after removal from all lookups.
+        std::unordered_map<winrt::guid, IndependentSlot> _independent;
+        IndependentUsage _independentCharges;
+        static constexpr uint32_t _recordLimit = 16;
+        uint32_t _retentionMs{ 10 * 60 * 1000 };
+        Windows::System::DispatcherQueueTimer _retentionTimer{ nullptr };
+        void _ensureRetentionTimer();
+        bool _expired(uint64_t finalizedAtMs, uint64_t now) const noexcept;
+        bool _retireIndependent(const winrt::guid& sessionId, IndependentPhase expected, uint64_t contentId = 0);
         static void _FenceReplacedNativeAgentProgress(TerminalContent& content);
         static void _ConfirmNativeAgentOwner(TerminalContent& content, const winrt::hstring& providerId, const std::string& sessionId, const std::string& location);
         bool _UsesNativeAgentFallback(const TerminalContent& content) const noexcept;

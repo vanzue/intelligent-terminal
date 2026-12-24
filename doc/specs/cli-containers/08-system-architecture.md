@@ -63,6 +63,34 @@ not a new route. Keep final evidence by original connection, not by a mutable
 pointer to the current pane. Neither the internal `ContentId` nor a PID is a
 second public execution address.
 
+### Internal ownership experiment
+
+The M1.2b [owner entry](../../../src/cascadia/TerminalApp/ContentManager.cpp#L69)
+is C++ only. It runs on the `ContentManager` dispatcher, not through the shell,
+a protocol verb or the kept-tab UI. Reserve record and grid capacity before
+allocation. Activate `ControlInteractivity` and query the [private grid interface](../../../src/cascadia/TerminalControl/HeadlessControl.h)
+on its projected core. The control checks the reserved history under its write
+lock before resizing the connection. Unsupported controls cannot start.
+
+`_content` owns the control. A session index maps the connection GUID to its
+content ID and phase. Ordinary lookup excludes independent records. Only the
+`Available` phase is discoverable by independent lookup. A provisional entry
+becomes available only after the [launch evidence](01-launch.md#internal-creation-evidence)
+shows `Ready`, `S_OK`, a nonzero root PID and the reserved identity and size.
+Fast exit does not undo a successful creation. Retirement removes lookup before
+worker cleanup and reserves the GUID until the last [lifetime pin](../../../src/cascadia/inc/HeadlessLifetime.h)
+is released. This accounts for the grid, an executing observer, an outstanding
+final-screen reference and deferred connection destruction. It is not a process
+keep-alive or a byte quota.
+
+The [owner sweep](../../../src/cascadia/TerminalApp/ContentManager.cpp#L232)
+orders finalized, detached records by monotonic seal time, then content ID.
+Lookup enforces the original deadline even if the dispatcher tick is late.
+A timer reclaims expired records; an explicit pressure target can retire older
+eligible records sooner. This target is an internal input, not an OS memory
+pressure detector. Admission never sweeps to make room. No M1 record has a
+view or claim. M2 must exempt both and recheck the pin at retirement.
+
 ### Three different retention rules
 
 1. Ordinary terminals retain existing close, restore and assistant behavior.
@@ -108,6 +136,30 @@ globally or create an invisible XAML window per terminal.
 - On the last release, re-evaluate normal quit conditions. Operation summaries
   alone do not keep the host alive. The retention interval is an upper bound
   within a living owner, not a promise that a later invocation can revive it.
+
+### Three shutdown paths to qualify in M1.2c
+
+These are integration requirements, not behavior proved by the owner fixture.
+
+- **Ordinary last close.** Use the same independent-lifetime predicate in the
+  [persistence decision](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1270)
+  and [automatic quit](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1171).
+  When work survives, preserve the ordinary startup snapshot, not the closed
+  host in the routing array. A worker releasing the last charge requests a
+  dispatcher recheck. It does not post `WM_QUIT` itself: another admission or
+  window may already have won. Commit shutdown and close admission together.
+- **Explicit Quit.** [Page confirmation](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L16569)
+  currently leads to [a direct quit message](../../../src/cascadia/WindowsTerminal/AppHost.cpp#L1162),
+  bypassing automatic quit entirely. Freeze new independent admissions while
+  confirming the outstanding work. A second request during confirmation is
+  not consent. Cancellation or loss of the dialog restores admission unless
+  shutdown already won. On confirmation retire the records and resolve cleanup
+  **before** leaving the message loop: the [exit path](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L848)
+  terminates the process and cannot rely on ordinary destructors.
+- **OS end session.** Keep [system shutdown](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1481)
+  distinct. Do not wait for interactive confirmation or promise recovery across
+  process death. Persist ordinary layouts only, never an independent launch
+  recipe or a claim of successful worker completion.
 
 ### Recoverability without a tray icon
 
@@ -158,7 +210,7 @@ admission. Reclaiming content removes the screen, not the separate, bounded
 operation outcome. Explicit close removes access to the screen without waiting
 for expiry. Removal from lookup is not proof of disposal:
 [`ControlInteractivity::Close`](../../../src/cascadia/TerminalControl/ControlInteractivity.cpp#L131)
-raises `Closed` before closing the core, and the [current handler](../../../src/cascadia/TerminalApp/ContentManager.cpp#L879)
+raises `Closed` before closing the core, and the [ordinary close handler](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1219)
 can remove the table entry then. For managed content keep the lifetime reference
 and charges until callbacks, I/O and presentation resources are released.
 

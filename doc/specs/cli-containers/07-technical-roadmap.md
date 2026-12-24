@@ -74,10 +74,12 @@ No new product entry point, UI attachment, CLI or application adapter is needed.
   cover stalled writes, cancellation, output drain status, bounded VT observer
   delivery, creation-time root evidence and literal CRT argument round trips.
   The launch evidence is not a registry receipt.
-- **M1.2b — independent ownership.** Integrate [ContentManager](../../../src/cascadia/TerminalApp/ContentManager.cpp).
-  Reuse `ContentId` internally and the connection `session_id` for lookup.
-  Follow the [private control boundary](12-validation-and-proof.md#m12b-handoff)
-  and keep reservations through actual resource release.
+- **M1.2b — independent ownership.** The [private owner tests](12-validation-and-proof.md#m12b-handoff)
+  exercise the real `ContentManager`, exact session lookup, bounded final
+  text snapshots, timed retirement, delayed refunds and [reader setup failure](12-validation-and-proof.md#reader-setup-failure-after-creation).
+  The [resource runs](12-validation-and-proof.md#retention-and-resource-samples)
+  sample the test host, not a safe production budget. Still measure variable
+  payloads, reflow and whole-process costs.
 - **M1.2c — zero-window recovery.** Exercise the [owner policy](08-system-architecture.md)
   after the last window closes, including access to the local list and explicit
   close without the tray.

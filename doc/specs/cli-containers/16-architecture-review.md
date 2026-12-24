@@ -46,9 +46,9 @@ is the eventual M1–M3 round trip, not the scope of the first change.
 
 ## M1.1 handoff
 
-Start in [ControlCoreTests](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L34).
+Start in [ControlCoreTests](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L37).
 The [test project](../../../src/cascadia/UnitTests_Control/Control.UnitTests.vcxproj#L31)
-already links the control and core libraries; [test access](../../../src/cascadia/TerminalControl/ControlCore.h#L525)
+already links the control and core libraries; [test access](../../../src/cascadia/TerminalControl/ControlCore.h#L539)
 allows inspection without adding a public WinRT member. Use the production
 cell-initialization path, not a second emulator or a test-only parser.
 
@@ -59,10 +59,10 @@ cell-initialization path, not a second emulator or a test-only parser.
    tests this boundary. The fake supplies events and records handoffs; it must
    not implement the ordering rule being tested. Exercise the same readiness
    logic intended for the native writer. Run with normal callback dispatch too:
-   [the unit-test switch](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2137)
+   [the unit-test switch](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2223)
    changes scroll notification behavior. Keep lock checks enabled.
 2. **Separate the cell step.** Share grid creation and settings application
-   with [visible initialization](../../../src/cascadia/TerminalControl/ControlCore.cpp#L782).
+   with [visible initialization](../../../src/cascadia/TerminalControl/ControlCore.cpp#L863).
    Validate size before mutation. A repeated initialization must not recreate
    the grid, erase a marker, resize the connection or invoke a second start.
    Grid readiness cannot be the guard for operations requiring an Atlas engine.
@@ -74,8 +74,8 @@ cell-initialization path, not a second emulator or a test-only parser.
 4. **Stop at the test boundary.** No new production launch entry, managed user
    content, protocol verbs, package behavior, agent integration or public IDL.
    Record the native run and failures against G1. A recording writer does not
-   establish that [ConPTY writes](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L721)
-   progress or that [shutdown](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L909)
+   establish that [ConPTY writes](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L739)
+   progress or that [shutdown](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L935)
    completes under backpressure.
 
 ## Conditions for advancing

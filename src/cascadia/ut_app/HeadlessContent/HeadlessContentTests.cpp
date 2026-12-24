@@ -1,0 +1,714 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+#include "../../UnitTests_Control/pch.h"
+#include "../../UnitTests_Control/MockControlSettings.h"
+#include "../../TerminalApp/ContentManager.h"
+#include "../../TerminalControl/HeadlessControl.h"
+#include "../../TerminalConnection/ConptyLaunch.h"
+#include <fstream>
+#include <psapi.h>
+#include <tlhelp32.h>
+#include <winstring.h>
+
+using namespace WEX::TestExecution;
+using namespace winrt::Microsoft::Terminal;
+using Manager = winrt::TerminalApp::implementation::ContentManager;
+
+namespace TerminalAppUnitTests
+{
+    // No App, XAML island, window or pane. Construct the real ContentManager
+    // on its dispatcher and activate controls through the staged WinRT DLL.
+    class HeadlessContentTests
+    {
+        BEGIN_TEST_CLASS(HeadlessContentTests)
+            TEST_CLASS_PROPERTY(L"TestTimeout", L"0:0:45")
+        END_TEST_CLASS()
+
+        TEST_CLASS_SETUP(Setup)
+        {
+            winrt::init_apartment();
+            return true;
+        }
+
+        TEST_CLASS_CLEANUP(Cleanup)
+        {
+            winrt::uninit_apartment();
+            return true;
+        }
+
+        TEST_METHOD(OrdinaryContent);
+        TEST_METHOD(OwnerRetainsFastExit);
+        TEST_METHOD(OwnerRejectsBeforeLaunch);
+        TEST_METHOD(OwnerClosesDuringOutput);
+        TEST_METHOD(OwnerClosesDuringObserver);
+        void _closeDuringCallback(bool optionalObserver);
+        TEST_METHOD(OwnerRecordLimit);
+        TEST_METHOD(OwnerAutomaticExpiry);
+        TEST_METHOD(OwnerPressureOrder);
+        TEST_METHOD(OwnerResourceStress);
+        TEST_METHOD(OwnerResourceSoak);
+        TEST_METHOD(OwnerReaderFailure);
+        void _resourceStress(int cycles);
+
+        struct Owner
+        {
+            winrt::Windows::System::DispatcherQueueController dispatcher{ winrt::Windows::System::DispatcherQueueController::CreateOnDedicatedThread() };
+            winrt::com_ptr<Manager> manager;
+
+            explicit Owner(uint32_t retentionMs = 0)
+            {
+                run([&] { manager = retentionMs ? winrt::make_self<Manager>(retentionMs) : winrt::make_self<Manager>(); });
+            }
+
+            ~Owner()
+            {
+                try
+                {
+                    run([&] { manager = nullptr; });
+                    dispatcher.ShutdownQueueAsync().get();
+                }
+                CATCH_LOG();
+            }
+
+            void run(auto callback)
+            {
+                wil::unique_event finished;
+                finished.create();
+                std::exception_ptr error;
+                THROW_HR_IF(E_ABORT, !dispatcher.DispatcherQueue().TryEnqueue([&] {
+                    try
+                    {
+                        callback();
+                    }
+                    catch (...)
+                    {
+                        error = std::current_exception();
+                    }
+                    finished.SetEvent();
+                }));
+                // TAEF owns the hard timeout. Never abandon a callback which
+                // still has references into the test stack.
+                finished.wait();
+                if (error)
+                {
+                    std::rethrow_exception(error);
+                }
+            }
+        };
+
+        static wil::shared_event finalized(const Control::ControlInteractivity& content)
+        {
+            // Subscribe then recheck; native clients can finish before Start returns.
+            wil::shared_event ready;
+            ready.create(wil::EventOptions::ManualReset);
+            const auto core = content.Core();
+            core.ConnectionStateChanged([ready](const winrt::Windows::Foundation::IInspectable& sender, auto&&) {
+                if (sender.as<Control::IHeadlessControl>()->FinalizedAtMs())
+                {
+                    ready.SetEvent();
+                }
+            });
+            if (core.as<Control::IHeadlessControl>()->FinalizedAtMs())
+            {
+                ready.SetEvent();
+            }
+            return ready;
+        }
+
+        struct ResourceSample
+        {
+            SIZE_T privateBytes{};
+            DWORD handles{};
+            uint32_t threads{};
+        };
+
+        static ResourceSample sampleResources(const wchar_t* phase, int cycle)
+        {
+            PROCESS_MEMORY_COUNTERS_EX memory{};
+            memory.cb = sizeof(memory);
+            const auto process = GetCurrentProcess();
+            VERIFY_WIN32_BOOL_SUCCEEDED(K32GetProcessMemoryInfo(process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory)));
+            DWORD handles{};
+            VERIFY_WIN32_BOOL_SUCCEEDED(GetProcessHandleCount(process, &handles));
+            const wil::unique_hfile snapshot{ CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+            THROW_LAST_ERROR_IF(!snapshot);
+            THREADENTRY32 thread{};
+            thread.dwSize = sizeof(thread);
+            uint32_t threads = 0;
+            VERIFY_WIN32_BOOL_SUCCEEDED(Thread32First(snapshot.get(), &thread));
+            do
+            {
+                threads += thread.th32OwnerProcessID == GetCurrentProcessId();
+            } while (Thread32Next(snapshot.get(), &thread));
+            const auto sample = fmt::format(L"OwnerResources cycle={} phase={} private={} workingSet={} handles={} threads={}", cycle, phase, memory.PrivateUsage, memory.WorkingSetSize, handles, threads);
+            WEX::Logging::Log::Comment(sample.c_str());
+            return { memory.PrivateUsage, handles, threads };
+        }
+
+        static winrt::Windows::Foundation::Collections::ValueSet recipe(const winrt::hstring& role)
+        {
+            using winrt::Windows::Foundation::PropertyValue;
+            const auto directory = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(wil::GetModuleInstanceHandle()) }.parent_path();
+            const auto client = directory / L"HeadlessConptyClient.exe";
+            const winrt::hstring args[]{ role };
+            const winrt::Windows::Foundation::Collections::ValueSet launch;
+            launch.Insert(L"applicationOutputOnly", winrt::box_value(true));
+            launch.Insert(L"nativeExecutable", PropertyValue::CreateString(client.c_str()));
+            launch.Insert(L"nativeArguments", PropertyValue::CreateStringArray(args));
+            launch.Insert(L"startingDirectory", PropertyValue::CreateString(directory.c_str()));
+            launch.Insert(L"initialRows", winrt::box_value(24u));
+            launch.Insert(L"initialCols", winrt::box_value(80u));
+            return launch;
+        }
+    };
+
+    void HeadlessContentTests::OrdinaryContent()
+    {
+        Owner owner;
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            const TerminalConnection::EchoConnection connection;
+            const auto content = owner.manager->CreateCore(*settings, *settings, connection);
+            VERIFY_IS_TRUE(owner.manager->TryLookupCore(content.Id()) == content);
+            VERIFY_IS_TRUE(static_cast<bool>(content.Core().try_as<Control::IHeadlessControl>()));
+            content.Close();
+            VERIFY_IS_FALSE(static_cast<bool>(owner.manager->TryLookupCore(content.Id())));
+            VERIFY_IS_FALSE(owner.manager->HasKeptSessions());
+        });
+    }
+
+    void HeadlessContentTests::OwnerRetainsFastExit()
+    {
+        Owner owner;
+        Manager::IndependentStart receipt;
+        Control::ControlInteractivity borrowed{ nullptr };
+        wil::shared_event exited;
+        wil::shared_event closed;
+        closed.create();
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            settings->HistorySize(20);
+            receipt = owner.manager->StartIndependent(*settings, recipe(L"fast exit"), 120, 40);
+            VERIFY_ARE_EQUAL(S_OK, receipt.launch.result);
+            VERIFY_IS_TRUE(receipt.launch.stage == TerminalConnection::LaunchStage::Ready);
+            VERIFY_IS_TRUE(receipt.launch.rootPid != 0);
+            VERIFY_ARE_EQUAL(120u, receipt.launch.columns);
+            VERIFY_ARE_EQUAL(40u, receipt.launch.rows);
+            VERIFY_IS_FALSE(static_cast<bool>(owner.manager->TryLookupCore(receipt.contentId)));
+            VERIFY_IS_FALSE(owner.manager->HasKeptSessions());
+            VERIFY_IS_FALSE(owner.manager->IsKeptContent(receipt.contentId));
+            VERIFY_IS_FALSE(owner.manager->AcceptsAgentSessionEvents(receipt.launch.sessionId));
+            VERIFY_IS_FALSE(static_cast<bool>(owner.manager->TryLookupIndependent({})));
+            const winrt::Windows::Foundation::Collections::ValueSet collision;
+            collision.Insert(L"sessionId", winrt::box_value(receipt.launch.sessionId));
+            const TerminalConnection::ConptyConnection other;
+            other.Initialize(collision);
+            VERIFY_THROWS_SPECIFIC(
+                owner.manager->CreateCore(*settings, *settings, other),
+                wil::ResultException,
+                [](const wil::ResultException& e) { return e.GetErrorCode() == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS); });
+            VERIFY_IS_FALSE(other.ProcessStarted());
+            const auto content = owner.manager->TryLookupIndependent(receipt.launch.sessionId);
+            VERIFY_IS_TRUE(static_cast<bool>(content));
+            const auto conn = content.Core().Connection();
+            VERIFY_THROWS(content.Core().Connection(other), winrt::hresult_error);
+            VERIFY_IS_TRUE(content.Core().Connection() == conn);
+            exited = finalized(content);
+        });
+        VERIFY_IS_TRUE(exited.wait(8000));
+        VERIFY_THROWS_SPECIFIC(
+            owner.manager->CloseIndependent(receipt.launch.sessionId),
+            wil::ResultException,
+            [](const wil::ResultException& e) { return e.GetErrorCode() == RPC_E_WRONG_THREAD; });
+        owner.run([&] {
+            borrowed = owner.manager->TryLookupIndependent(receipt.launch.sessionId);
+            VERIFY_IS_TRUE(static_cast<bool>(borrowed));
+            VERIFY_ARE_EQUAL(receipt.contentId, borrowed.Id());
+            borrowed.Closed([closed](auto&&, auto&&) { closed.SetEvent(); });
+            VERIFY_IS_TRUE(borrowed.Core().as<Control::IHeadlessControl>()->HeadlessDrainStatus() == TerminalConnection::DrainStatus::Complete);
+            VERIFY_IS_TRUE(owner.manager->CloseIndependent(receipt.launch.sessionId));
+            VERIFY_IS_FALSE(owner.manager->CloseIndependent(receipt.launch.sessionId));
+            VERIFY_IS_FALSE(static_cast<bool>(owner.manager->TryLookupIndependent(receipt.launch.sessionId)));
+        });
+        VERIFY_IS_TRUE(closed.wait(5000));
+        VERIFY_IS_FALSE(receipt.released.wait(0));
+        VERIFY_ARE_EQUAL(1u, owner.manager->IndependentCharges().records);
+        VERIFY_ARE_EQUAL(12000ull, owner.manager->IndependentCharges().cells);
+        borrowed = nullptr;
+        VERIFY_IS_TRUE(receipt.released.wait(5000));
+        VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
+        VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
+    }
+
+    void HeadlessContentTests::OwnerClosesDuringOutput()
+    {
+        _closeDuringCallback(false);
+    }
+
+    void HeadlessContentTests::OwnerClosesDuringObserver()
+    {
+        _closeDuringCallback(true);
+    }
+
+    void HeadlessContentTests::_closeDuringCallback(const bool optionalObserver)
+    {
+        Owner owner;
+        Manager::IndependentStart receipt;
+        wil::unique_handle root;
+        const auto nonce = ::Microsoft::Console::Utils::GuidToPlainString(::Microsoft::Console::Utils::CreateGuid());
+        const auto prefix = L"Local\\WT.Grid." + nonce;
+        wil::unique_event acknowledged;
+        wil::unique_event resume;
+        wil::shared_event entered;
+        wil::shared_event release;
+        wil::shared_event closed;
+        wil::shared_event ready;
+        const auto timedOut = std::make_shared<std::atomic<bool>>(false);
+        acknowledged.create(wil::EventOptions::None, (prefix + L".ack").c_str());
+        resume.create(wil::EventOptions::None, (prefix + L".resume").c_str());
+        entered.create();
+        release.create(wil::EventOptions::ManualReset);
+        closed.create();
+        const auto cleanup = wil::scope_exit([&]() noexcept {
+            resume.SetEvent();
+            release.SetEvent();
+        });
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            settings->HistorySize(20);
+            const auto launch = recipe(L"owner fixture");
+            const winrt::hstring environment[]{ L"GRID_PROBE=120x40", L"GRID_LITERAL=%SystemRoot%", L"GRID_EMPTY=", L"tmp", winrt::hstring{ L"GRID_OWNER_BARRIER=" + nonce } };
+            launch.Insert(L"nativeEnvironment", winrt::Windows::Foundation::PropertyValue::CreateStringArray(environment));
+            receipt = owner.manager->StartIndependent(*settings, launch, 120, 40);
+            VERIFY_ARE_EQUAL(S_OK, receipt.launch.result);
+        });
+        VERIFY_IS_TRUE(acknowledged.wait(8000));
+        owner.run([&] {
+            // No content reference escaped the launch. Resolve the live grid
+            // through the same manager, using only the fresh session ID.
+            const auto content = owner.manager->TryLookupIndependent(receipt.launch.sessionId);
+            VERIFY_IS_TRUE(static_cast<bool>(content));
+            VERIFY_ARE_EQUAL(receipt.contentId, content.Id());
+            const auto core = content.Core();
+            VERIFY_IS_TRUE(core.Connection().SessionId() == receipt.launch.sessionId);
+            VERIFY_IS_TRUE(std::wstring_view{ core.ReadEntireBuffer() }.find(L"ABxyE") != std::wstring_view::npos);
+            VERIFY_ARE_EQUAL(0ull, core.SwapChainHandle());
+            winrt::com_ptr<Control::IFinalScreen> screen;
+            VERIFY_ARE_EQUAL(E_PENDING, owner.manager->GetIndependentFinalScreen(receipt.launch.sessionId, screen.put()));
+            VERIFY_ARE_EQUAL(0u, owner.manager->SweepIndependent(16)); // A parked live client is not eligible.
+            // Reject the very same connection before constructing an ordinary
+            // control. Destruction of a temporary control would close the client.
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            const auto live = core.Connection();
+            VERIFY_SUCCEEDED(live.as<TerminalConnection::IConptyLaunch>()->DuplicateRootProcess(root.addressof()));
+            VERIFY_THROWS_SPECIFIC(
+                owner.manager->CreateCore(*settings, *settings, live),
+                wil::ResultException,
+                [](const wil::ResultException& e) { return e.GetErrorCode() == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS); });
+            VERIFY_IS_TRUE(live.State() == TerminalConnection::ConnectionState::Connected);
+            content.Closed([closed, timedOut](const winrt::Windows::Foundation::IInspectable& sender, auto&&) {
+                const auto retiring = sender.as<Control::ControlInteractivity>();
+                const auto drain = retiring.Core().Connection().as<TerminalConnection::IConptyDrain>();
+                timedOut->store(drain->TransportEnd() == TerminalConnection::DrainStatus::DeadlineExpired);
+                closed.SetEvent();
+            });
+            if (optionalObserver)
+            {
+                ready = finalized(content);
+                core.VtSequenceReceived([entered, release](auto&&, const winrt::hstring& text) {
+                    if (std::wstring_view{ text }.ends_with(L"owner-tail"))
+                    {
+                        entered.SetEvent();
+                        release.wait(20000);
+                    }
+                });
+            }
+            else
+            {
+                core.Connection().TerminalOutput([entered, release](auto&&) {
+                    entered.SetEvent();
+                    release.wait(20000);
+                });
+            }
+        });
+        resume.SetEvent();
+        VERIFY_IS_TRUE(entered.wait(5000));
+        if (optionalObserver)
+        {
+            VERIFY_IS_TRUE(ready.wait(5000));
+        }
+        owner.run([&] {
+            if (optionalObserver)
+            {
+                VERIFY_ARE_EQUAL(1u, owner.manager->SweepIndependent(1));
+            }
+            else
+            {
+                VERIFY_IS_TRUE(owner.manager->CloseIndependent(receipt.launch.sessionId));
+            }
+            VERIFY_IS_FALSE(static_cast<bool>(owner.manager->TryLookupIndependent(receipt.launch.sessionId)));
+            VERIFY_IS_FALSE(static_cast<bool>(owner.manager->TryLookupCore(receipt.contentId)));
+        });
+        // Raw delivery blocks drain. The optional observer does not, but
+        // neither can relinquish the charge while its callback is executing.
+        VERIFY_IS_TRUE(closed.wait(9000));
+        VERIFY_ARE_EQUAL(!optionalObserver, timedOut->load());
+        VERIFY_IS_FALSE(receipt.released.wait(0));
+        VERIFY_ARE_EQUAL(12000ull, owner.manager->IndependentCharges().cells);
+        release.SetEvent();
+        VERIFY_IS_TRUE(receipt.released.wait(5000));
+        VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 5000));
+        VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
+        VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
+    }
+
+    void HeadlessContentTests::OwnerRecordLimit()
+    {
+        Owner owner;
+        std::array<Manager::IndependentStart, 16> receipts;
+        std::array<wil::unique_handle, 16> roots;
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            settings->HistorySize(20);
+            const auto launch = recipe(L"fast exit");
+            for (size_t i = 0; i < receipts.size(); ++i)
+            {
+                auto& receipt = receipts[i];
+                receipt = owner.manager->StartIndependent(*settings, launch, 120, 40);
+                VERIFY_ARE_EQUAL(S_OK, receipt.launch.result);
+                const auto content = owner.manager->TryLookupIndependent(receipt.launch.sessionId);
+                VERIFY_SUCCEEDED(content.Core().Connection().as<TerminalConnection::IConptyLaunch>()->DuplicateRootProcess(roots[i].addressof()));
+            }
+        });
+        // Wait for the fixture processes independently of the owner ledger.
+        // Cancellation or a zero charge is not evidence of process exit.
+        for (const auto& root : roots)
+        {
+            VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 5000));
+        }
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            settings->HistorySize(20);
+            const auto launch = recipe(L"fast exit");
+            VERIFY_THROWS_SPECIFIC(
+                owner.manager->StartIndependent(*settings, launch, 120, 40),
+                wil::ResultException,
+                [](const wil::ResultException& e) { return e.GetErrorCode() == HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA); });
+            VERIFY_ARE_EQUAL(16u, owner.manager->IndependentCharges().records);
+            VERIFY_ARE_EQUAL(16ull * 12000, owner.manager->IndependentCharges().cells);
+            for (const auto& receipt : receipts)
+            {
+                const auto content = owner.manager->TryLookupIndependent(receipt.launch.sessionId);
+                VERIFY_IS_TRUE(static_cast<bool>(content));
+                VERIFY_ARE_EQUAL(receipt.contentId, content.Id());
+                VERIFY_IS_TRUE(owner.manager->CloseIndependent(receipt.launch.sessionId));
+            }
+        });
+        for (const auto& receipt : receipts)
+        {
+            VERIFY_IS_TRUE(receipt.released.wait(5000));
+        }
+        VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
+        VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
+    }
+
+    void HeadlessContentTests::OwnerAutomaticExpiry()
+    {
+        Owner owner{ 1000 }; // Short qualification interval; no explicit sweep or close.
+        Manager::IndependentStart receipt;
+        wil::shared_event ready;
+        wil::shared_event closed;
+        closed.create();
+        winrt::com_ptr<Control::IFinalScreen> screen;
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            settings->HistorySize(20);
+            receipt = owner.manager->StartIndependent(*settings, recipe(L"final screen"), 120, 40);
+            VERIFY_ARE_EQUAL(S_OK, receipt.launch.result);
+            const auto content = owner.manager->TryLookupIndependent(receipt.launch.sessionId);
+            content.Closed([closed](auto&&, auto&&) { closed.SetEvent(); });
+            ready = finalized(content);
+        });
+        VERIFY_IS_TRUE(ready.wait(8000));
+        owner.run([&] {
+            VERIFY_SUCCEEDED(owner.manager->GetIndependentFinalScreen(receipt.launch.sessionId, screen.put()));
+            const auto core = owner.manager->TryLookupIndependent(receipt.launch.sessionId).Core();
+            VERIFY_IS_FALSE(core.SendCharEvent(L'\r', 0, {}));
+            VERIFY_IS_FALSE(core.SendCharEvent(4, 0, {}));
+            VERIFY_THROWS(core.SendInput(L"late"), winrt::hresult_error);
+            VERIFY_THROWS(core.ClearBuffer(Control::ClearBufferType::All), winrt::hresult_error);
+            VERIFY_THROWS(core.HardResetWithoutErase(), winrt::hresult_error);
+        });
+        VERIFY_IS_TRUE(closed.wait(5000));
+        owner.run([&] {
+            winrt::com_ptr<Control::IFinalScreen> late;
+            VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NOT_FOUND), owner.manager->GetIndependentFinalScreen(receipt.launch.sessionId, late.put()));
+            VERIFY_IS_FALSE(owner.manager->CloseIndependent(receipt.launch.sessionId));
+        });
+        VERIFY_IS_FALSE(receipt.released.wait(0));
+        VERIFY_ARE_EQUAL(12000ull, owner.manager->IndependentCharges().cells);
+        Control::FinalScreenInfo info;
+        VERIFY_SUCCEEDED(screen->GetInfo(&info));
+        VERIFY_IS_TRUE(info.sessionId == receipt.launch.sessionId);
+        VERIFY_IS_TRUE(info.drain == TerminalConnection::DrainStatus::Complete);
+        VERIFY_ARE_EQUAL(120u, info.columns);
+        VERIFY_ARE_EQUAL(40u, info.rows);
+        VERIFY_ARE_EQUAL(8, info.cursorX);
+        VERIFY_ARE_EQUAL(2, info.cursorY);
+        uint32_t offsets[121]{};
+        uint32_t readable{};
+        BOOL wrapped{};
+        wil::unique_any<HSTRING, decltype(&::WindowsDeleteString), ::WindowsDeleteString> text;
+        VERIFY_SUCCEEDED(screen->ReadRow(2, 121, offsets, &readable, &wrapped, text.addressof()));
+        VERIFY_IS_TRUE(std::wstring_view{ WindowsGetStringRawBuffer(text.get(), nullptr) }.starts_with(L"    ABxyE"));
+        screen = nullptr;
+        VERIFY_IS_TRUE(receipt.released.wait(5000));
+        VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
+    }
+
+    void HeadlessContentTests::OwnerPressureOrder()
+    {
+        Owner owner;
+        Manager::IndependentStart records[2];
+        for (auto& record : records)
+        {
+            wil::shared_event ready;
+            owner.run([&] {
+                const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+                record = owner.manager->StartIndependent(*settings, recipe(L"final screen"), 80, 25);
+                VERIFY_ARE_EQUAL(S_OK, record.launch.result);
+                ready = finalized(owner.manager->TryLookupIndependent(record.launch.sessionId));
+            });
+            VERIFY_IS_TRUE(ready.wait(8000));
+        }
+        owner.run([&] {
+            VERIFY_ARE_EQUAL(0u, owner.manager->SweepIndependent());
+            VERIFY_ARE_EQUAL(1u, owner.manager->SweepIndependent(1));
+            VERIFY_IS_FALSE(static_cast<bool>(owner.manager->TryLookupIndependent(records[0].launch.sessionId)));
+            VERIFY_ARE_EQUAL(records[1].contentId, owner.manager->TryLookupIndependent(records[1].launch.sessionId).Id());
+            VERIFY_ARE_EQUAL(1u, owner.manager->SweepIndependent(16));
+            VERIFY_ARE_EQUAL(0u, owner.manager->SweepIndependent(16));
+        });
+        for (const auto& record : records)
+        {
+            VERIFY_IS_TRUE(record.released.wait(5000));
+        }
+    }
+
+    void HeadlessContentTests::OwnerResourceStress()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:2:00")
+        END_TEST_METHOD_PROPERTIES()
+        _resourceStress(8);
+    }
+
+    void HeadlessContentTests::OwnerResourceSoak()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:10:00")
+        END_TEST_METHOD_PROPERTIES()
+        _resourceStress(128);
+    }
+
+    void HeadlessContentTests::_resourceStress(const int cycles)
+    {
+        Owner owner;
+        ResourceSample warm{};
+        sampleResources(L"baseline", 0);
+        for (int cycle = 1; cycle <= cycles; ++cycle)
+        {
+            const bool fill = cycle > 2;
+            // Eight records fill the cell ledger before reaching the record
+            // limit: 8 * 512 * (3584 + 2 * 256) = 16,777,216 cells.
+            {
+                std::array<Manager::IndependentStart, 8> records;
+                std::array<wil::shared_event, 8> ready;
+                std::array<wil::unique_handle, 8> roots;
+                owner.run([&] {
+                    const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+                    settings->HistorySize(3584);
+                    const auto launch = recipe(fill ? L"fill history" : L"final screen");
+                    for (size_t i = 0; i < records.size(); ++i)
+                    {
+                        auto& record = records[i];
+                        record = owner.manager->StartIndependent(*settings, launch, 512, 256);
+                        VERIFY_ARE_EQUAL(S_OK, record.launch.result);
+                        const auto content = owner.manager->TryLookupIndependent(record.launch.sessionId);
+                        ready[i] = finalized(content);
+                        VERIFY_SUCCEEDED(content.Core().Connection().as<TerminalConnection::IConptyLaunch>()->DuplicateRootProcess(roots[i].addressof()));
+                    }
+                    VERIFY_THROWS_SPECIFIC(
+                        owner.manager->StartIndependent(*settings, launch, 1, 1),
+                        wil::ResultException,
+                        [](const wil::ResultException& e) { return e.GetErrorCode() == HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA); });
+                });
+                for (size_t i = 0; i < records.size(); ++i)
+                {
+                    VERIFY_IS_TRUE(ready[i].wait(15000));
+                    VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(roots[i].get(), 5000));
+                    DWORD exitCode{};
+                    VERIFY_WIN32_BOOL_SUCCEEDED(GetExitCodeProcess(roots[i].get(), &exitCode));
+                    VERIFY_ARE_EQUAL(0u, exitCode);
+                    roots[i].reset();
+                }
+                VERIFY_ARE_EQUAL(8u, owner.manager->IndependentCharges().records);
+                VERIFY_ARE_EQUAL(16777216ull, owner.manager->IndependentCharges().cells);
+                owner.run([&] {
+                    for (const auto& record : records)
+                    {
+                        winrt::com_ptr<Control::IFinalScreen> screen;
+                        VERIFY_SUCCEEDED(owner.manager->GetIndependentFinalScreen(record.launch.sessionId, screen.put()));
+                        Control::FinalScreenInfo info;
+                        VERIFY_SUCCEEDED(screen->GetInfo(&info));
+                        VERIFY_IS_TRUE(info.drain == TerminalConnection::DrainStatus::Complete);
+                        if (fill)
+                        {
+                            VERIFY_ARE_EQUAL(6, info.cursorX);
+                            VERIFY_ARE_EQUAL(255, info.cursorY);
+                            uint32_t offsets[513]{};
+                            uint32_t readable{};
+                            BOOL wrapped{};
+                            wil::unique_any<HSTRING, decltype(&::WindowsDeleteString), ::WindowsDeleteString> text;
+                            VERIFY_SUCCEEDED(screen->ReadRow(255, 513, offsets, &readable, &wrapped, text.addressof()));
+                            VERIFY_IS_TRUE(std::wstring_view{ WindowsGetStringRawBuffer(text.get(), nullptr) }.starts_with(L"END-42"));
+                        }
+                    }
+                    sampleResources(fill ? L"filled" : L"sparse", cycle);
+                    VERIFY_ARE_EQUAL(8u, owner.manager->SweepIndependent(8));
+                });
+                for (const auto& record : records)
+                {
+                    VERIFY_IS_TRUE(record.released.wait(8000));
+                }
+            }
+            VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
+            VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
+            const auto released = sampleResources(L"released", cycle);
+            if (cycle >= 17 && cycle <= 32)
+            {
+                warm.privateBytes = std::max(warm.privateBytes, released.privateBytes);
+                warm.handles = std::max(warm.handles, released.handles);
+                warm.threads = std::max(warm.threads, released.threads);
+            }
+            else if (cycle > 32)
+            {
+                // Regression tripwires for sustained growth, not product budgets.
+                VERIFY_IS_TRUE(released.privateBytes <= warm.privateBytes + 16 * 1024 * 1024);
+                VERIFY_IS_TRUE(released.handles <= warm.handles + 32);
+                VERIFY_IS_TRUE(released.threads <= warm.threads + 8);
+            }
+            if (cycles > 32 && (cycle == 8 || cycle == cycles))
+            {
+                // A cold host has not activated the WinRT components. Compare
+                // matched idle windows on the same dispatcher after warm-up
+                // and after another 120 cycles. Do not force a pool trim.
+                Sleep(15000);
+                sampleResources(L"idle15", cycle);
+                Sleep(45000);
+                sampleResources(L"idle60", cycle);
+                Sleep(60000);
+                sampleResources(L"idle120", cycle);
+                VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
+                VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
+            }
+        }
+    }
+
+    void HeadlessContentTests::OwnerReaderFailure()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+        END_TEST_METHOD_PROPERTIES()
+        using namespace TerminalConnection;
+        constexpr auto failure = HRESULT_FROM_WIN32(ERROR_NO_SYSTEM_RESOURCES);
+        const auto log = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(wil::GetModuleInstanceHandle()) }.parent_path() / L"reader-starts.txt";
+        std::filesystem::remove(log);
+
+        // The child records its own WT_SESSION and PID before the injected
+        // failure. This oracle is independent of both the pipe and the owner.
+        Owner owner;
+        Manager::IndependentStart failed;
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            failed = owner.manager->StartIndependent(*settings, recipe(L"reader failure"), 120, 40);
+            VERIFY_ARE_EQUAL(failure, failed.launch.result);
+            VERIFY_ARE_EQUAL(0ull, failed.contentId);
+            VERIFY_IS_TRUE(failed.launch.rootPid != 0);
+            VERIFY_ARE_EQUAL(120u, failed.launch.columns);
+            VERIFY_ARE_EQUAL(40u, failed.launch.rows);
+            VERIFY_IS_FALSE(static_cast<bool>(owner.manager->TryLookupIndependent(failed.launch.sessionId)));
+            VERIFY_IS_FALSE(owner.manager->CloseIndependent(failed.launch.sessionId));
+            winrt::com_ptr<Control::IFinalScreen> screen;
+            VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NOT_FOUND), owner.manager->GetIndependentFinalScreen(failed.launch.sessionId, screen.put()));
+        });
+        VERIFY_IS_TRUE(failed.released.wait(5000));
+        VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
+        VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
+        std::wifstream starts{ log };
+        std::wstring session;
+        DWORD pid{};
+        VERIFY_IS_TRUE(static_cast<bool>(starts >> session >> pid));
+        VERIFY_ARE_EQUAL(::Microsoft::Console::Utils::GuidToPlainString(failed.launch.sessionId), session);
+        VERIFY_ARE_EQUAL(failed.launch.rootPid, pid);
+        VERIFY_IS_FALSE(static_cast<bool>(starts >> session));
+        VERIFY_IS_TRUE(failed.launch.stage == LaunchStage::StartingReader);
+
+        // Exercise the connection directly as well: no second Start, no
+        // success banner and no loss of process evidence at Close.
+        const ConptyConnection connection;
+        connection.Initialize(recipe(L"fast exit"));
+        const auto evidence = connection.as<IConptyLaunch>();
+        bool output = false;
+        const auto token = connection.TerminalOutput(winrt::auto_revoke, [&](auto&&) { output = true; });
+        VERIFY_THROWS_SPECIFIC(connection.Start(), winrt::hresult_error, [](const winrt::hresult_error& e) { return e.code() == failure; });
+        VERIFY_IS_TRUE(connection.ProcessStarted());
+        VERIFY_IS_TRUE(connection.State() == ConnectionState::Failed);
+        VERIFY_IS_TRUE(connection.as<IConptyDrain>()->TransportEnd() == DrainStatus::LaunchFailed);
+        wil::unique_handle root;
+        VERIFY_SUCCEEDED(evidence->DuplicateRootProcess(root.addressof()));
+        VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 5000));
+        DWORD code{};
+        VERIFY_WIN32_BOOL_SUCCEEDED(GetExitCodeProcess(root.get(), &code));
+        VERIFY_ARE_EQUAL(37u, code);
+        VERIFY_THROWS_SPECIFIC(connection.Start(), winrt::hresult_error, [](const winrt::hresult_error& e) { return e.code() == E_ILLEGAL_METHOD_CALL; });
+        connection.Close();
+        LaunchEvidence facts;
+        VERIFY_SUCCEEDED(evidence->GetLaunchEvidence(&facts));
+        VERIFY_ARE_EQUAL(failure, facts.result);
+        VERIFY_IS_TRUE(facts.stage == LaunchStage::StartingReader);
+        VERIFY_ARE_EQUAL(GetProcessId(root.get()), facts.rootPid);
+        VERIFY_IS_TRUE(facts.sessionId == connection.SessionId());
+        VERIFY_IS_FALSE(output);
+    }
+
+    void HeadlessContentTests::OwnerRejectsBeforeLaunch()
+    {
+        Owner owner;
+        Manager::IndependentStart failed;
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            settings->HistorySize(20);
+            const auto launch = recipe(L"fast exit");
+            VERIFY_THROWS(owner.manager->StartIndependent(*settings, launch, 0, 40), wil::ResultException);
+            VERIFY_THROWS(owner.manager->StartIndependent(*settings, launch, 32767, 32767), wil::ResultException);
+            VERIFY_THROWS(owner.manager->StartIndependent(*settings, launch, 4096, 4096), wil::ResultException);
+            VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
+            launch.Insert(L"sessionId", winrt::box_value(winrt::guid{}));
+            VERIFY_THROWS(owner.manager->StartIndependent(*settings, launch, 80, 25), winrt::hresult_error);
+            VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
+            const winrt::Windows::Foundation::Collections::ValueSet error;
+            error.Insert(L"applicationOutputOnly", winrt::box_value(true));
+            error.Insert(L"startupError", winrt::box_value(static_cast<int32_t>(E_ACCESSDENIED)));
+            failed = owner.manager->StartIndependent(*settings, error, 80, 25);
+            VERIFY_ARE_EQUAL(E_ACCESSDENIED, failed.launch.result);
+            VERIFY_IS_TRUE(failed.launch.stage == TerminalConnection::LaunchStage::BeforeCreation);
+            VERIFY_ARE_EQUAL(0u, failed.launch.rootPid);
+            VERIFY_IS_FALSE(static_cast<bool>(owner.manager->TryLookupIndependent(failed.launch.sessionId)));
+        });
+        VERIFY_IS_TRUE(failed.released.wait(5000));
+        VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
+    }
+}

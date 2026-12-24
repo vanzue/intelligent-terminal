@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Opt-in unpackaged tests. Link the production ContentManager without the
+     SettingsModel test DLL or the XAML test host. Build the solution targets first. -->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{36EC00A5-D74B-4579-BDD5-CA8BFDC495D0}</ProjectGuid>
+    <ProjectName>HeadlessContentTests</ProjectName>
+    <TargetName>HeadlessContent.Tests</TargetName>
+    <ConfigurationType>DynamicLibrary</ConfigurationType>
+    <OpenConsoleCppWinRTProject>true</OpenConsoleCppWinRTProject>
+    <TerminalThemeHelpers>true</TerminalThemeHelpers>
+  </PropertyGroup>
+  <Import Project="$(SolutionDir)common.openconsole.props" />
+  <Import Project="$(OpenConsoleDir)src\common.build.pre.props" />
+  <Import Project="$(OpenConsoleDir)src\common.nugetversions.props" />
+  <ItemGroup>
+    <ClCompile Include="HeadlessContentTests.cpp" />
+  </ItemGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <AdditionalIncludeDirectories>$(OpenConsoleDir)src\inc;$(OpenConsoleDir)src\inc\test;$(OpenConsoleDir)src\cascadia;$(OpenConsoleDir)src\cascadia\inc;$(OpenConsoleDir)src\cascadia\WinRTUtils\inc;$(WinRT_IncludePath)\..\cppwinrt\winrt;$(OpenConsoleDir)src\cascadia\TerminalApp\Generated Files;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories>$(OpenConsoleCommonOutDir);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>$(OpenConsoleCommonOutDir)TerminalAppLib\TerminalAppLib.lib;$(OpenConsoleCommonOutDir)TerminalSettingsAppAdapterLib\TerminalSettingsAppAdapterLib.lib;$(OpenConsoleCommonOutDir)WinRTUtils\WinRTUtils.lib;RichTabProvider.lib;ConTypes.lib;ConProps.lib;WindowsApp.lib;user32.lib;winmm.lib;shell32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalOptions>/INCLUDE:DllMain %(AdditionalOptions)</AdditionalOptions>
+    </Link>
+  </ItemDefinitionGroup>
+  <Import Project="$(OpenConsoleDir)src\common.build.post.props" />
+  <Import Project="$(OpenConsoleDir)src\common.build.tests.props" />
+  <Import Project="$(OpenConsoleDir)src\common.nugetversions.targets" />
+</Project>

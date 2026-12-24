@@ -9,6 +9,7 @@
 #include "ConptyInput.h"
 #include "ConptyLaunch.h"
 #include "NativeLaunch.h"
+#include "../inc/HeadlessLifetime.h"
 #include "ITerminalHandoff.h"
 
 #include <til/env.h>
@@ -16,9 +17,15 @@
 
 namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 {
-    struct ConptyConnection : ConptyConnectionT<ConptyConnection, IConptyDrain, IConptyLaunch>, BaseTerminalConnection<ConptyConnection>
+    struct ConptyConnection : ConptyConnectionT<ConptyConnection, IConptyDrain, IConptyLaunch, ::Microsoft::Terminal::IHeadlessLifetime>, BaseTerminalConnection<ConptyConnection>
     {
+    private:
+        // final_release runs asynchronously. Release this last, not at Closed.
+        winrt::com_ptr<::IUnknown> _reservation;
+
+    public:
         explicit ConptyConnection();
+        HRESULT STDMETHODCALLTYPE RetainReservation(::IUnknown* reservation) noexcept override;
         void Initialize(const Windows::Foundation::Collections::ValueSet& settings);
         void InitializeFromHandoff(HANDLE* in, HANDLE* out, HANDLE signal, HANDLE reference, HANDLE server, HANDLE client, const TERMINAL_STARTUP_INFO* startupInfo);
 

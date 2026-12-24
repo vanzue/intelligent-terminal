@@ -8,6 +8,7 @@
 #include "../TerminalControl/EventArgs.h"
 #include "../TerminalControl/ControlCore.h"
 #include "../TerminalControl/HeadlessVtQueue.h"
+#include "../TerminalControl/HeadlessControl.h"
 #include "MockControlSettings.h"
 #include "MockConnection.h"
 #include "../../inc/TestUtils.h"
@@ -15,6 +16,7 @@
 #include "../../renderer/inc/RenderEngineBase.hpp"
 #include <filesystem>
 #include <thread>
+#include <winstring.h>
 #include <winrt/Windows.Data.Json.h>
 
 using namespace Microsoft::Console;
@@ -28,6 +30,7 @@ using namespace winrt::Microsoft::Terminal;
 namespace ControlUnitTests
 {
     namespace Json = winrt::Windows::Data::Json;
+    using RowText = wil::unique_any<HSTRING, decltype(&::WindowsDeleteString), ::WindowsDeleteString>;
 
     // Record every write, even while connecting. The connection must not hide
     // early or reordered replies by buffering, echoing or dropping them itself.
@@ -176,6 +179,10 @@ namespace ControlUnitTests
         TEST_METHOD(ConptyBlockedWrite);
         TEST_METHOD(ConptyWriterOrderAndLimits);
         TEST_METHOD(HeadlessParserDrain);
+        TEST_METHOD(HeadlessFinalScreen);
+        TEST_METHOD(HeadlessFinalScreenBoundaries);
+        TEST_METHOD(HeadlessFinalScreenLimit);
+        TEST_METHOD(NativeConptyProjectedGrid);
         TEST_METHOD(NativeConptyInvalidLaunch);
         TEST_METHOD(NativeConptyFastExit);
         TEST_METHOD(NativeConptyStalledObserver);
@@ -1300,6 +1307,115 @@ namespace ControlUnitTests
         VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Complete);
     }
 
+    void ControlCoreTests::HeadlessFinalScreen()
+    {
+        using TerminalConnection::DrainStatus;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        const auto conn = winrt::make_self<RecordingConnection>();
+        const auto core = createCore(*settings, *conn);
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 5, 3 }));
+        winrt::com_ptr<Control::IFinalScreen> screen;
+        VERIFY_ARE_EQUAL(E_PENDING, core->GetFinalScreen(screen.put()));
+        conn->Emit(L"\x1b[?1049h\x1b[H\x1b[?25le\u0301\u4e2dxyZ");
+        conn->transportEnd = DrainStatus::TransportEof;
+        conn->Exit();
+        VERIFY_SUCCEEDED(core->GetFinalScreen(screen.put()));
+        const auto sealedAt = core->FinalizedAtMs();
+        VERIFY_IS_TRUE(sealedAt != 0);
+        Control::FinalScreenInfo info;
+        VERIFY_SUCCEEDED(screen->GetInfo(&info));
+        VERIFY_IS_TRUE(info.drain == DrainStatus::Complete);
+        VERIFY_IS_TRUE(info.revision != 0);
+        VERIFY_IS_FALSE(info.primary);
+        VERIFY_IS_FALSE(info.cursorVisible);
+        VERIFY_ARE_EQUAL(5u, info.columns);
+        VERIFY_ARE_EQUAL(3u, info.rows);
+        VERIFY_ARE_EQUAL(1, info.cursorX);
+        VERIFY_ARE_EQUAL(1, info.cursorY);
+        conn->Emit(L"\x1b[2J\x1b[?1049l"); // Too late to change the sealed revision.
+        conn->Exit();
+        winrt::com_ptr<Control::IFinalScreen> repeated;
+        VERIFY_SUCCEEDED(core->GetFinalScreen(repeated.put()));
+        VERIFY_ARE_EQUAL(sealedAt, core->FinalizedAtMs());
+        VERIFY_IS_TRUE(screen == repeated);
+        core->Close();
+        repeated = nullptr;
+        VERIFY_ARE_EQUAL(RO_E_CLOSED, core->GetFinalScreen(repeated.put()));
+
+        // A caller-owned immutable copy survives source teardown. Boundaries
+        // span the entire combining sequence and mark the wide continuation.
+        uint32_t offsets[6]{};
+        uint32_t readable{};
+        BOOL wrapped{};
+        RowText text;
+        VERIFY_FAILED(screen->ReadRow(3, 6, offsets, &readable, &wrapped, text.addressof()));
+        VERIFY_FAILED(screen->ReadRow(0, 5, offsets, &readable, &wrapped, text.addressof()));
+        VERIFY_SUCCEEDED(screen->ReadRow(0, 6, offsets, &readable, &wrapped, text.addressof()));
+        VERIFY_ARE_EQUAL(5u, readable);
+        VERIFY_IS_TRUE(wrapped);
+        VERIFY_IS_TRUE(std::wstring_view{ WindowsGetStringRawBuffer(text.get(), nullptr) } == L"e\u0301\u4e2dxy");
+        constexpr uint32_t expected[]{ 0, 2, 3, 3, 4, 5 };
+        VERIFY_IS_TRUE(std::ranges::equal(expected, offsets));
+        text.reset();
+        VERIFY_SUCCEEDED(screen->ReadRow(2, 6, offsets, &readable, &wrapped, text.addressof()));
+        VERIFY_IS_FALSE(wrapped);
+        VERIFY_IS_TRUE(std::wstring_view{ WindowsGetStringRawBuffer(text.get(), nullptr) } == L"     ");
+    }
+
+    void ControlCoreTests::HeadlessFinalScreenLimit()
+    {
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(0);
+        const auto conn = winrt::make_self<RecordingConnection>();
+        const auto core = createCore(*settings, *conn);
+        // The offset table alone exceeds the 8 MiB observation budget.
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 2048, 1024 }));
+        conn->transportEnd = TerminalConnection::DrainStatus::TransportEof;
+        conn->Exit();
+        winrt::com_ptr<Control::IFinalScreen> screen;
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA), core->GetFinalScreen(screen.put()));
+        VERIFY_IS_FALSE(static_cast<bool>(screen));
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == TerminalConnection::DrainStatus::Complete);
+    }
+
+    void ControlCoreTests::HeadlessFinalScreenBoundaries()
+    {
+        using TerminalConnection::DrainStatus;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(10);
+        for (const auto end : { DrainStatus::TransportEof, DrainStatus::TruncatedUtf8, DrainStatus::DeadlineExpired, DrainStatus::Cancelled, DrainStatus::Unverified })
+        {
+            const auto conn = winrt::make_self<RecordingConnection>();
+            const auto core = createCore(*settings, *conn);
+            VERIFY_IS_TRUE(core->InitializeHeadless({ 8, 3 }));
+            conn->Emit(L"one\r\ntwo\r\ntri\r\nfor\r\nfiv\x1b[3;");
+            core->UserScrollViewport(0);
+            conn->transportEnd = end;
+            conn->Exit();
+            winrt::com_ptr<Control::IFinalScreen> screen;
+            const auto result = core->GetFinalScreen(screen.put());
+            if (end != DrainStatus::TransportEof && end != DrainStatus::TruncatedUtf8)
+            {
+                VERIFY_FAILED(result);
+                VERIFY_IS_FALSE(static_cast<bool>(screen));
+                continue;
+            }
+            VERIFY_SUCCEEDED(result);
+            Control::FinalScreenInfo info;
+            VERIFY_SUCCEEDED(screen->GetInfo(&info));
+            VERIFY_IS_TRUE(info.primary);
+            VERIFY_IS_TRUE(info.drain == (end == DrainStatus::TransportEof ? DrainStatus::TruncatedVt : end));
+            VERIFY_ARE_EQUAL(3, info.cursorX);
+            VERIFY_ARE_EQUAL(2, info.cursorY);
+            uint32_t offsets[9]{};
+            uint32_t readable{};
+            BOOL wrapped{};
+            RowText text;
+            VERIFY_SUCCEEDED(screen->ReadRow(0, 9, offsets, &readable, &wrapped, text.addressof()));
+            VERIFY_IS_TRUE(std::wstring_view{ WindowsGetStringRawBuffer(text.get(), nullptr) } == L"tri     ");
+        }
+    }
+
     static winrt::Windows::Foundation::Collections::ValueSet nativeLaunch(const std::filesystem::path& directory, const hstring& role)
     {
         using winrt::Windows::Foundation::PropertyValue;
@@ -1316,6 +1432,46 @@ namespace ControlUnitTests
         launch.Insert(L"initialRows", winrt::box_value(24u));
         launch.Insert(L"initialCols", winrt::box_value(80u));
         return launch;
+    }
+
+    void ControlCoreTests::NativeConptyProjectedGrid()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+        END_TEST_METHOD_PROPERTIES()
+
+        // This suite also links the static control. Resolve the projected
+        // factory explicitly: the ABI check must exercise the staged DLL.
+        const auto directory = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(wil::GetModuleInstanceHandle()) }.parent_path();
+        const auto factory = winrt::get_activation_factory<Control::ControlInteractivity, Control::IControlInteractivityFactory>();
+        const auto module = GetModuleHandleW(L"Microsoft.Terminal.Control.dll");
+        VERIFY_IS_NOT_NULL(module);
+        VERIFY_IS_TRUE(std::filesystem::equivalent(directory / L"Microsoft.Terminal.Control.dll", wil::GetModuleFileNameW<std::wstring>(module)));
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(20);
+        const auto conn = winrt::make_self<RecordingConnection>(TerminalConnection::ConnectionState::NotConnected);
+        const auto content = factory.CreateInstance(*settings, *settings, *conn);
+        const auto close = wil::scope_exit([&]() noexcept { content.Close(); });
+        const auto core = content.Core();
+        const auto grid = core.try_as<Control::IHeadlessControl>();
+        VERIFY_IS_TRUE(static_cast<bool>(grid));
+        VERIFY_FAILED(grid->InitializeGrid(120, 40, 19)); // Undercharged history.
+        VERIFY_FAILED(grid->InitializeGrid(UINT32_MAX, 40, 20));
+        VERIFY_ARE_EQUAL(0, conn->resizes);
+        VERIFY_SUCCEEDED(grid->InitializeGrid(120, 40, 20));
+        VERIFY_FAILED(grid->InitializeGrid(80, 24, 20));
+        VERIFY_ARE_EQUAL(1, conn->resizes);
+        VERIFY_ARE_EQUAL(0, conn->starts);
+        VERIFY_ARE_EQUAL(0ull, core.SwapChainHandle());
+        conn->Start();
+        conn->SetState(TerminalConnection::ConnectionState::Connected);
+        conn->Emit(L"\x1b[2J\x1b[3;5HABCDE\x1b[3;7Hxy\x1b[6n");
+        VERIFY_ARE_EQUAL(std::wstring{ L"\x1b[3;9R" }, conn->input);
+        VERIFY_IS_TRUE(std::wstring_view{ core.ReadEntireBuffer() }.find(L"ABxyE") != std::wstring_view::npos);
+        conn->transportEnd = TerminalConnection::DrainStatus::TransportEof;
+        conn->Exit();
+        VERIFY_IS_TRUE(grid->HeadlessDrainStatus() == TerminalConnection::DrainStatus::Complete);
     }
 
     void ControlCoreTests::NativeConptyInvalidLaunch()
@@ -1389,6 +1545,7 @@ namespace ControlUnitTests
         LaunchEvidence facts;
         VERIFY_SUCCEEDED(evidence->GetLaunchEvidence(&facts));
         VERIFY_ARE_EQUAL(E_PENDING, facts.result);
+        VERIFY_IS_TRUE(facts.stage == LaunchStage::BeforeCreation);
         VERIFY_ARE_EQUAL(0u, facts.rootPid);
         const auto settings = winrt::make_self<MockControlSettings>();
         const auto core = winrt::make_self<Control::implementation::ControlCore>(*settings, *settings, connection);
@@ -1407,6 +1564,7 @@ namespace ControlUnitTests
         VERIFY_ARE_EQUAL(0ull, connection.RootProcessHandle());
         VERIFY_SUCCEEDED(evidence->GetLaunchEvidence(&facts));
         VERIFY_ARE_EQUAL(S_OK, facts.result);
+        VERIFY_IS_TRUE(facts.stage == LaunchStage::Ready);
         VERIFY_IS_TRUE(facts.sessionId == connection.SessionId());
         VERIFY_IS_TRUE(facts.rootPid != 0);
         wil::unique_handle root;
@@ -1457,6 +1615,7 @@ namespace ControlUnitTests
         TerminalConnection::LaunchEvidence facts;
         VERIFY_SUCCEEDED(connection.as<TerminalConnection::IConptyLaunch>()->GetLaunchEvidence(&facts));
         VERIFY_ARE_EQUAL(E_ACCESSDENIED, facts.result);
+        VERIFY_IS_TRUE(facts.stage == TerminalConnection::LaunchStage::BeforeCreation);
         VERIFY_ARE_EQUAL(0u, facts.rootPid);
         VERIFY_IS_FALSE(sawOutput);
         connection.Close();
@@ -1650,6 +1809,8 @@ namespace ControlUnitTests
             VERIFY_IS_TRUE(drain->TransportEnd() == DrainStatus::DeadlineExpired);
             VERIFY_IS_FALSE(disconnected.wait(0));
             VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Pending);
+            winrt::com_ptr<Control::IFinalScreen> unavailable;
+            VERIFY_ARE_EQUAL(E_PENDING, core->GetFinalScreen(unavailable.put()));
             VERIFY_THROWS(connection.WriteInput(winrt_wstring_to_array_view(L"late")), winrt::hresult_error);
             release.SetEvent();
             VERIFY_SUCCEEDED(drain->CancelAndWait(5000));
@@ -1657,11 +1818,19 @@ namespace ControlUnitTests
             VERIFY_IS_TRUE(disconnected.wait(0));
             VERIFY_IS_TRUE(drain->TransportEnd() == DrainStatus::DeadlineExpired);
             VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::DeadlineExpired);
+            VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NO_DATA), core->GetFinalScreen(unavailable.put()));
+            VERIFY_IS_FALSE(static_cast<bool>(unavailable));
             return;
         }
         VERIFY_IS_TRUE(disconnected.wait(10000));
         VERIFY_IS_TRUE(connection.State() == ConnectionState::Closed);
         VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Complete);
+        winrt::com_ptr<Control::IFinalScreen> screen;
+        VERIFY_SUCCEEDED(core->GetFinalScreen(screen.put()));
+        Control::FinalScreenInfo info;
+        VERIFY_SUCCEEDED(screen->GetInfo(&info));
+        VERIFY_IS_TRUE(info.sessionId == session);
+        VERIFY_IS_TRUE(info.drain == DrainStatus::Complete);
         if (scenario == NativeCase::Observer)
         {
             VERIFY_IS_FALSE(observerDone.wait(0));

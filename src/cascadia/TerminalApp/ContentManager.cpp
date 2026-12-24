@@ -6,6 +6,7 @@
 #include "ContentManager.g.cpp"
 #include "TerminalPage.h"
 #include "../inc/AgentRegistry.h"
+#include "../inc/HeadlessLifetime.h"
 
 #include <wil/token_helpers.h>
 #include <json/json.h>
@@ -25,6 +26,318 @@ using namespace winrt::Microsoft::Terminal::TerminalConnection;
 
 namespace winrt::TerminalApp::implementation
 {
+    // One charge follows the actual control, output observers and connection
+    // across DLL boundaries. In particular Closed precedes ControlCore::Close,
+    // and ConptyConnection::final_release can run on a different thread.
+    struct ContentManager::IndependentReservation : winrt::implements<IndependentReservation, ::IUnknown>
+    {
+        winrt::weak_ref<ContentManager> owner;
+        wil::shared_event released;
+        winrt::guid sessionId{};
+        uint64_t contentId{};
+        uint64_t cells{};
+
+        ~IndependentReservation()
+        {
+            if (cells)
+            {
+                if (const auto manager = owner.get())
+                {
+                    std::lock_guard lock{ manager->_mutex };
+                    if (contentId)
+                    {
+                        const auto it = manager->_independent.find(sessionId);
+                        if (it != manager->_independent.end() && it->second.contentId == contentId)
+                        {
+                            manager->_independent.erase(it);
+                        }
+                    }
+                    --manager->_independentCharges.records;
+                    manager->_independentCharges.cells -= cells;
+                }
+                released.SetEvent();
+            }
+        }
+    };
+
+    ContentManager::IndependentUsage ContentManager::IndependentCharges() const
+    {
+        std::lock_guard lock{ _mutex };
+        return _independentCharges;
+    }
+
+    ContentManager::IndependentStart ContentManager::StartIndependent(const IControlSettings& settings,
+                                                                      const Windows::Foundation::Collections::ValueSet& recipe,
+                                                                      const uint32_t columns,
+                                                                      const uint32_t rows)
+    {
+        _CheckThread();
+        THROW_HR_IF(E_INVALIDARG, !settings || !recipe || !winrt::unbox_value_or<bool>(recipe.TryLookup(L"applicationOutputOnly"), false));
+        const auto history = settings.as<Microsoft::Terminal::Core::ICoreSettings>().HistorySize();
+        THROW_HR_IF(E_INVALIDARG, !columns || columns > SHRT_MAX || !rows || rows > SHRT_MAX || history < 0 || history > SHRT_MAX);
+        THROW_HR_IF(E_INVALIDARG, rows + gsl::narrow_cast<uint32_t>(history) > SHRT_MAX);
+        const auto cells = columns * (2ull * rows + gsl::narrow_cast<uint32_t>(history));
+        constexpr uint64_t cellLimit = 16ull * 1024 * 1024;
+        const auto reservation = winrt::make_self<IndependentReservation>();
+        reservation->owner = get_weak();
+        reservation->released.create(wil::EventOptions::ManualReset);
+        {
+            std::lock_guard lock{ _mutex };
+            THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA), _independentCharges.records >= _recordLimit || cells > cellLimit - _independentCharges.cells);
+            ++_independentCharges.records;
+            _independentCharges.cells += cells;
+            reservation->cells = cells;
+        }
+
+        const auto token = reservation.as<::IUnknown>();
+        const ConptyConnection connection;
+        connection.Initialize(recipe);
+        const auto sessionId = connection.SessionId();
+        const auto launch = connection.as<IConptyLaunch>();
+        const auto drain = connection.as<IConptyDrain>();
+        THROW_HR_IF(E_INVALIDARG, sessionId == winrt::guid{} || drain->TransportEnd() != DrainStatus::Pending);
+        winrt::check_hresult(connection.as<::Microsoft::Terminal::IHeadlessLifetime>()->RetainReservation(token.get()));
+
+        const ControlInteractivity content{ settings, settings.as<IControlAppearance>(), connection };
+        const auto id = content.Id();
+        const auto core = content.Core();
+        const auto grid = core.as<IHeadlessControl>();
+        winrt::check_hresult(core.as<::Microsoft::Terminal::IHeadlessLifetime>()->RetainReservation(token.get()));
+        winrt::check_hresult(grid->InitializeGrid(columns, rows, gsl::narrow_cast<uint32_t>(history)));
+
+        // Subscribe before Start: a fast exit can finalize a provisional slot.
+        // Only retain the first timestamp, never the time of a later lookup.
+        core.ConnectionStateChanged([weak = get_weak(), sessionId, id](const Windows::Foundation::IInspectable& sender, auto&&) {
+            const auto at = sender.as<IHeadlessControl>()->FinalizedAtMs();
+            if (const auto owner = weak.get(); owner && at)
+            {
+                std::lock_guard lock{ owner->_mutex };
+                const auto it = owner->_independent.find(sessionId);
+                if (it != owner->_independent.end() && it->second.contentId == id && it->second.phase != IndependentPhase::Retiring && !it->second.finalizedAtMs)
+                {
+                    it->second.finalizedAtMs = at;
+                }
+            }
+        });
+        _ensureRetentionTimer();
+
+        // Reserve the cleanup handoff before starting the process. Closing a
+        // record must not require a fresh allocation on the dispatcher.
+        auto cleanup = std::make_unique<IndependentCleanup>();
+        cleanup->work.reset(CreateThreadpoolWork(IndependentCleanup::Run, cleanup.get(), nullptr));
+        THROW_LAST_ERROR_IF_NULL(cleanup->work);
+        TerminalContent entry{ content, {}, 0, 0, {} };
+        entry.sessionId = sessionId;
+        entry.independent = true;
+        {
+            std::lock_guard lock{ _mutex };
+            constexpr auto conflict = HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+            THROW_HR_IF(conflict, _content.contains(id) || std::ranges::any_of(_content, [&](const auto& item) { return item.second.sessionId == sessionId; }));
+            THROW_HR_IF(conflict, !_independent.emplace(sessionId, IndependentSlot{ id, std::move(cleanup) }).second);
+            reservation->sessionId = sessionId;
+            reservation->contentId = id;
+            _content.emplace(id, std::move(entry));
+        }
+
+        IndependentStart result{ 0, {}, reservation->released };
+        HRESULT startResult = S_OK;
+        try
+        {
+            connection.Start();
+        }
+        catch (...)
+        {
+            startResult = wil::ResultFromCaughtException();
+        }
+        const auto evidence = launch->GetLaunchEvidence(&result.launch);
+        if (FAILED(evidence) || FAILED(startResult) || result.launch.result != S_OK || result.launch.stage != LaunchStage::Ready ||
+            !result.launch.rootPid || result.launch.sessionId != sessionId || result.launch.columns != columns || result.launch.rows != rows)
+        {
+            // Creation may already have happened. Preserve the PID even when
+            // the reader failed to initialize. Never retry from a launch recipe.
+            const auto failure = FAILED(startResult) ? startResult : evidence;
+            if (FAILED(failure) || SUCCEEDED(result.launch.result))
+            {
+                result.launch.result = FAILED(failure) ? failure : E_UNEXPECTED;
+            }
+            THROW_HR_IF(E_UNEXPECTED, !_retireIndependent(sessionId, IndependentPhase::Starting, id));
+            return result;
+        }
+        {
+            std::lock_guard lock{ _mutex };
+            auto& slot = _independent.at(sessionId);
+            THROW_HR_IF(E_UNEXPECTED, slot.contentId != id || slot.phase != IndependentPhase::Starting);
+            slot.phase = IndependentPhase::Available;
+            result.contentId = id;
+        }
+        return result;
+    }
+
+    ControlInteractivity ContentManager::TryLookupIndependent(const winrt::guid& sessionId) const
+    {
+        _CheckThread();
+        std::lock_guard lock{ _mutex };
+        const auto it = _independent.find(sessionId);
+        if (it != _independent.end() && it->second.phase == IndependentPhase::Available && !_expired(it->second.finalizedAtMs, GetTickCount64()))
+        {
+            return _content.at(it->second.contentId).core;
+        }
+        return nullptr;
+    }
+
+    HRESULT ContentManager::GetIndependentFinalScreen(const winrt::guid& sessionId, IFinalScreen** screen) const noexcept
+    try
+    {
+        RETURN_HR_IF_NULL(E_POINTER, screen);
+        *screen = nullptr;
+        const auto content = TryLookupIndependent(sessionId);
+        if (!content)
+        {
+            return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        }
+        return content.Core().as<IHeadlessControl>()->GetFinalScreen(screen);
+    }
+    CATCH_RETURN()
+
+    bool ContentManager::_expired(const uint64_t finalizedAtMs, const uint64_t now) const noexcept
+    {
+        return finalizedAtMs && now >= finalizedAtMs && now - finalizedAtMs >= _retentionMs;
+    }
+
+    void ContentManager::_ensureRetentionTimer()
+    {
+        if (!_retentionTimer)
+        {
+            auto timer = _dispatcher.CreateTimer();
+            timer.Interval(std::chrono::milliseconds{ std::clamp(_retentionMs, 1u, 1000u) });
+            timer.IsRepeating(true);
+            timer.Tick([weak = get_weak()](const auto& sender, auto&&) {
+                if (const auto owner = weak.get())
+                {
+                    owner->SweepIndependent();
+                }
+                else
+                {
+                    sender.Stop();
+                }
+            });
+            _retentionTimer = std::move(timer);
+        }
+        if (!_retentionTimer.IsRunning())
+        {
+            _retentionTimer.Start();
+        }
+    }
+
+    uint32_t ContentManager::SweepIndependent(const uint32_t pressureCount)
+    {
+        _CheckThread();
+        struct Candidate
+        {
+            uint64_t finalizedAtMs;
+            uint64_t contentId;
+            winrt::guid sessionId;
+        };
+        std::array<Candidate, _recordLimit> candidates{};
+        size_t count = 0;
+        bool active = false;
+        {
+            std::lock_guard lock{ _mutex };
+            for (const auto& [sessionId, slot] : _independent)
+            {
+                active |= slot.phase != IndependentPhase::Retiring;
+                // All independent records are detached in M1. A future claim
+                // or view must pin the record without resetting this deadline.
+                if (slot.phase == IndependentPhase::Available && slot.finalizedAtMs)
+                {
+                    candidates.at(count++) = { slot.finalizedAtMs, slot.contentId, sessionId };
+                }
+            }
+        }
+        if (!active && _retentionTimer)
+        {
+            _retentionTimer.Stop();
+        }
+        auto eligible = std::span{ candidates }.first(count);
+        std::ranges::sort(eligible, [](const auto& a, const auto& b) {
+            return std::tie(a.finalizedAtMs, a.contentId) < std::tie(b.finalizedAtMs, b.contentId);
+        });
+        const auto now = GetTickCount64();
+        uint32_t retired = 0;
+        for (const auto& candidate : eligible)
+        {
+            if (retired >= pressureCount && !_expired(candidate.finalizedAtMs, now))
+            {
+                break;
+            }
+            if (_retireIndependent(candidate.sessionId, IndependentPhase::Available, candidate.contentId))
+            {
+                ++retired;
+            }
+        }
+        return retired;
+    }
+
+    bool ContentManager::CloseIndependent(const winrt::guid& sessionId)
+    {
+        _CheckThread();
+        return _retireIndependent(sessionId, IndependentPhase::Available);
+    }
+
+    bool ContentManager::_retireIndependent(const winrt::guid& sessionId, const IndependentPhase expected, const uint64_t contentId)
+    {
+        decltype(_content)::node_type node;
+        std::unique_ptr<IndependentCleanup> cleanup;
+        {
+            std::lock_guard lock{ _mutex };
+            const auto it = _independent.find(sessionId);
+            if (it == _independent.end())
+            {
+                return false;
+            }
+            auto& slot = it->second;
+            if (slot.phase != expected || (contentId && slot.contentId != contentId))
+            {
+                return false;
+            }
+            slot.phase = IndependentPhase::Retiring;
+            node = _content.extract(slot.contentId);
+            cleanup = std::move(slot.cleanup);
+        }
+        cleanup->content = std::move(node.mapped().core);
+        SubmitThreadpoolWork(cleanup.release()->work.get());
+        return true;
+    }
+
+    void CALLBACK ContentManager::IndependentCleanup::Run(PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) noexcept
+    {
+        // Access was withdrawn before publication. Even on timeout this worker
+        // retains the content until Close joins, never the owner dispatcher.
+        const auto hr = RoInitialize(RO_INIT_MULTITHREADED);
+        const auto uninitialize = wil::scope_exit([hr]() noexcept {
+            if (SUCCEEDED(hr))
+            {
+                RoUninitialize();
+            }
+        });
+        const std::unique_ptr<IndependentCleanup> cleanup{ static_cast<IndependentCleanup*>(context) };
+        try
+        {
+            const auto connection = cleanup->content.Core().Connection();
+            if (connection && connection.State() < ConnectionState::Closed)
+            {
+                const auto drain = connection.as<IConptyDrain>();
+                LOG_IF_FAILED(drain->CancelAndWait(5000));
+            }
+        }
+        CATCH_LOG();
+        try
+        {
+            cleanup->content.Close();
+        }
+        CATCH_LOG();
+    }
+
     ControlInteractivity ContentManager::CreateCore(const Microsoft::Terminal::Control::IControlSettings& settings,
                                                     const IControlAppearance& unfocusedAppearance,
                                                     const TerminalConnection::ITerminalConnection& connection)
@@ -38,19 +351,31 @@ namespace winrt::TerminalApp::implementation
                                                             const winrt::hstring& providerId,
                                                             const std::string& nativeAgentLaunchLocation)
     {
+        const auto sessionId = connection ? connection.SessionId() : winrt::guid{};
+        if (connection)
+        {
+            // Reject before constructing a second ControlCore: even destroying
+            // that temporary control would close the original live connection.
+            std::lock_guard lock{ _mutex };
+            THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS), _independent.contains(sessionId));
+        }
         const auto createdAtMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                           std::chrono::system_clock::now().time_since_epoch())
                                                           .count());
         ControlInteractivity content{ settings, unfocusedAppearance, connection };
         content.Closed({ get_weak(), &ContentManager::_closedHandler });
+        const auto id = content.Id();
 
         {
             std::lock_guard lock{ _mutex };
-            auto& entry = _content.emplace(content.Id(), TerminalContent{ content, providerId, createdAtMs, ++_nativeAgentPaneCreationSequence, nativeAgentLaunchLocation }).first->second;
+            // Registration is the commit point. Content creation can reenter.
+            THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS), _independent.contains(sessionId));
+            auto& entry = _content.emplace(id, TerminalContent{ content, providerId, createdAtMs, ++_nativeAgentPaneCreationSequence, nativeAgentLaunchLocation }).first->second;
+            entry.sessionId = sessionId;
             if (connection)
             {
                 entry.restoreConnection = winrt::make_weak(connection);
-                if (const auto pending = _pendingCopilotResumeReceivers.find(connection.SessionId());
+                if (const auto pending = _pendingCopilotResumeReceivers.find(sessionId);
                     pending != _pendingCopilotResumeReceivers.end() && pending->second.connection.get() == connection)
                 {
                     entry.copilotResumeReceiver = std::move(pending->second);
@@ -82,7 +407,7 @@ namespace winrt::TerminalApp::implementation
     {
         std::lock_guard lock{ _mutex };
         const auto it = _content.find(id);
-        return it != _content.end() ? it->second.core : ControlInteractivity{ nullptr };
+        return it != _content.end() && !it->second.independent ? it->second.core : ControlInteractivity{ nullptr };
     }
 
     void ContentManager::RegisterCopilotResumeReports(const ITerminalConnection& connection, const winrt::hstring& providerId, std::string token)
@@ -168,6 +493,10 @@ namespace winrt::TerminalApp::implementation
         std::lock_guard lock{ _mutex };
         for (const auto& [id, content] : _content)
         {
+            if (content.independent)
+            {
+                continue;
+            }
             const auto connection = content.core.Core().Connection();
             if (connection && connection.SessionId() == paneId)
             {
@@ -392,7 +721,7 @@ namespace winrt::TerminalApp::implementation
     {
         std::lock_guard lock{ _mutex };
         if (const auto it = _content.find(contentId);
-            it != _content.end() && !it->second.agentHelper && progressState <= 4 &&
+            it != _content.end() && !it->second.independent && !it->second.agentHelper && progressState <= 4 &&
             it->second.ownerGeneration == ownerGeneration)
         {
             if (const auto connection = it->second.core.Core().Connection();
@@ -628,9 +957,12 @@ namespace winrt::TerminalApp::implementation
     void ContentManager::RestartNativeAgentConnectionTracking(const uint64_t contentId, const ITerminalConnection& replacement)
     {
         _CheckThread();
+        const auto sessionId = replacement ? replacement.SessionId() : winrt::guid{};
         std::lock_guard lock{ _mutex };
         if (const auto it = _content.find(contentId); it != _content.end() && !it->second.agentHelper)
         {
+            THROW_HR_IF(E_ILLEGAL_METHOD_CALL, it->second.independent || _independent.contains(sessionId));
+            it->second.sessionId = sessionId;
             it->second.paneCreatedAtMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                                                                    std::chrono::system_clock::now().time_since_epoch())
                                                                    .count());
@@ -688,8 +1020,16 @@ namespace winrt::TerminalApp::implementation
     bool ContentManager::AcceptsAgentSessionEvents(const winrt::guid& paneId) const
     {
         std::lock_guard lock{ _mutex };
+        if (_independent.contains(paneId))
+        {
+            return false;
+        }
         for (const auto& [id, content] : _content)
         {
+            if (content.independent)
+            {
+                continue;
+            }
             const auto connection = content.core.Core().Connection();
             if (connection && connection.SessionId() == paneId)
             {
@@ -713,7 +1053,7 @@ namespace winrt::TerminalApp::implementation
         {
             std::lock_guard lock{ _mutex };
             const auto it = _content.find(contentId);
-            if (it == _content.end())
+            if (it == _content.end() || it->second.independent)
             {
                 return;
             }
@@ -1010,6 +1350,10 @@ namespace winrt::TerminalApp::implementation
             std::lock_guard lock{ _mutex };
             for (const auto& [id, content] : _content)
             {
+                if (content.independent)
+                {
+                    continue;
+                }
                 const auto connection = content.core.Core().Connection();
                 if (connection && connection.SessionId() == sessionId)
                 {

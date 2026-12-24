@@ -4,6 +4,7 @@
 #include "pch.h"
 #include "ControlCore.h"
 #include "HeadlessVtQueue.h"
+#include "FinalScreen.h"
 
 // MidiAudio
 #include <mmeapi.h>
@@ -520,6 +521,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     //   destruct, and close) during this call.
     void ControlCore::Connection(const TerminalConnection::ITerminalConnection& newConnection)
     {
+        // Independent content is indexed to one connection incarnation. A
+        // normal restart must not redirect that address or its reservation.
+        THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _reservation);
         auto oldState = ConnectionState(); // rely on ControlCore's automatic null handling
         // revoke ALL old handlers immediately
 
@@ -529,8 +533,12 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             const auto lock = _terminal->LockForWriting();
             if (newConnection && _initializedTerminal.load() && !_renderEngine)
             {
-                _headlessVt = std::make_shared<HeadlessVtQueue>();
+                _headlessVt = std::make_shared<HeadlessVtQueue>(_reservation);
             }
+            _finalizedAtMs.store(0);
+            _finalScreen = nullptr;
+            _screenResult = E_PENDING;
+            _outputRevision = 0;
             _drainStatus.store(newConnection ? TerminalConnection::DrainStatus::Pending : TerminalConnection::DrainStatus::Unverified);
             _responseState = newConnection ? TerminalConnection::ConnectionState::NotConnected : TerminalConnection::ConnectionState::Closed;
             _lastProgramStatusSnapshotRevision = 0;
@@ -567,22 +575,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                     {
                         _renderer->EndOutputStream();
                         _terminal->ProgramStatusProcessExited();
-                        using Status = TerminalConnection::DrainStatus;
-                        if (!_renderEngine && _initializedTerminal.load() && _drainStatus.load() == Status::Pending)
+                        if (_headlessVt && !_finalizedAtMs.load())
                         {
-                            // A closed connection (even a zero exit code) is not
-                            // evidence that all bytes reached this parser.
-                            const auto drain = sender.template try_as<TerminalConnection::IConptyDrain>();
-                            auto end = drain ? drain->TransportEnd() : Status::Unverified;
-                            if (end == Status::TransportEof)
-                            {
-                                end = _terminal->GetStateMachine().IsInGroundState() ? Status::Complete : Status::TruncatedVt;
-                                if (repliesPending)
-                                {
-                                    end = Status::WriteFailed;
-                                }
-                            }
-                            _drainStatus.store(end);
+                            _sealHeadlessUnderLock(sender, repliesPending);
                         }
                     }
                 }
@@ -631,6 +626,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     void ControlCore::HardResetWithoutErase()
     {
         const auto lock = _terminal->LockForWriting();
+        THROW_HR_IF(RO_E_CLOSED, _reservation && _finalizedAtMs.load());
         _terminal->HardResetWithoutErase();
     }
 
@@ -749,7 +745,26 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         _terminal->UpdateSettings(_settings);
     }
 
-    bool ControlCore::InitializeHeadless(const til::size cells, Render::RenderSettings::Clock now)
+    HRESULT STDMETHODCALLTYPE ControlCore::RetainReservation(::IUnknown* reservation) noexcept
+    {
+        RETURN_HR_IF_NULL(E_POINTER, reservation);
+        const auto lock = _terminal->LockForWriting();
+        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, _reservation || _closing.load() || _initializedTerminal.load());
+        _reservation.copy_from(reservation);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE ControlCore::InitializeGrid(const uint32_t columns, const uint32_t rows, const uint32_t reservedHistory) noexcept
+    try
+    {
+        RETURN_HR_IF(E_INVALIDARG, !columns || columns > SHRT_MAX || !rows || rows > SHRT_MAX || reservedHistory > SHRT_MAX - rows);
+        const til::size cells{ gsl::narrow_cast<int>(columns), gsl::narrow_cast<int>(rows) };
+        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, !InitializeHeadless(cells, std::chrono::steady_clock::now, gsl::narrow_cast<int32_t>(reservedHistory)));
+        return S_OK;
+    }
+    CATCH_RETURN()
+
+    bool ControlCore::InitializeHeadless(const til::size cells, Render::RenderSettings::Clock now, const std::optional<int32_t> reservedHistory)
     {
         const auto lock = _terminal->LockForWriting();
         if (!now || _closing.load() || _initializedTerminal.load(std::memory_order_relaxed))
@@ -760,17 +775,83 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         // Unlike a measured panel, explicit dimensions must not be silently
         // clamped. The primary buffer also has to fit the requested history.
         const auto history = Utils::ClampToShortMax(_settings.HistorySize(), 0);
+        // Check the owner's exact charge under the same lock as allocation.
+        // A changed setting cannot silently grow (or shrink) the reservation.
+        if (reservedHistory && *reservedHistory != history)
+        {
+            return false;
+        }
         if (cells.width < 1 || cells.width > SHRT_MAX || cells.height < 1 || cells.height > SHRT_MAX - history)
         {
             return false;
         }
 
-        auto observers = std::make_shared<HeadlessVtQueue>();
+        auto observers = std::make_shared<HeadlessVtQueue>(_reservation);
         _initializeGridUnderLock(cells, history);
         _headlessVt = std::move(observers);
         _renderer->EnableRetainedState(now);
         _initializedTerminal.store(true, std::memory_order_relaxed);
         return true;
+    }
+
+    void ControlCore::_sealHeadlessUnderLock(const TerminalConnection::ITerminalConnection& source, const bool repliesPending) noexcept
+    {
+        // A closed connection (even a zero exit code) is not evidence that all
+        // bytes reached this parser. Only the parser can promote EOF to Complete.
+        using Status = TerminalConnection::DrainStatus;
+        const auto drain = source.try_as<TerminalConnection::IConptyDrain>();
+        auto end = drain ? drain->TransportEnd() : Status::Unverified;
+        if (_drainStatus.load() == Status::DeliveryFailed)
+        {
+            end = Status::DeliveryFailed;
+        }
+        else if (end == Status::TransportEof)
+        {
+            end = _terminal->GetStateMachine().IsInGroundState() ? Status::Complete : Status::TruncatedVt;
+            if (repliesPending)
+            {
+                end = Status::WriteFailed;
+            }
+        }
+        else if (end == Status::Pending || end == Status::Cancelling || end == Status::Complete)
+        {
+            end = Status::Unverified;
+        }
+
+        _screenResult = HRESULT_FROM_WIN32(ERROR_NO_DATA);
+        if (end == Status::Complete || end == Status::TruncatedVt || end == Status::TruncatedUtf8)
+        {
+            try
+            {
+                const auto screen = winrt::make_self<FinalScreen>(*_terminal, source.SessionId(), ++_outputRevision, end, _reservation);
+                _finalScreen = screen.as<IFinalScreen>();
+                _screenResult = S_OK;
+            }
+            catch (...)
+            {
+                // A failed copy does not change the transport outcome.
+                _screenResult = wil::ResultFromCaughtException();
+            }
+        }
+        _drainStatus.store(end);
+        _finalizedAtMs.store(std::max<ULONGLONG>(1, GetTickCount64()));
+    }
+
+    HRESULT STDMETHODCALLTYPE ControlCore::GetFinalScreen(IFinalScreen** screen) noexcept
+    {
+        RETURN_HR_IF_NULL(E_POINTER, screen);
+        *screen = nullptr;
+        if (!_finalizedAtMs.load())
+        {
+            return _closing.load() ? RO_E_CLOSED : E_PENDING;
+        }
+        const auto lock = _terminal->LockForReading();
+        if (_closing.load())
+        {
+            return RO_E_CLOSED;
+        }
+        _finalScreen.copy_to(screen);
+        return _screenResult;
     }
 
     bool ControlCore::HeadlessObserverGap() const
@@ -892,6 +973,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     // - <none>
     void ControlCore::_sendInputToConnection(std::wstring_view wstr)
     {
+        THROW_HR_IF(RO_E_CLOSED, _reservation && _finalizedAtMs.load());
         if (_connection)
         {
             _connection.WriteInput(winrt_wstring_to_array_view(wstr));
@@ -934,6 +1016,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
         if (_connection && _connection.State() >= winrt::Microsoft::Terminal::TerminalConnection::ConnectionState::Closed)
         {
+            if (_reservation)
+            {
+                return false; // Retained final content is not a restart prompt.
+            }
             if (ch == CtrlD)
             {
                 CloseTerminalRequested.raise(*this, nullptr);
@@ -2357,6 +2443,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
     void ControlCore::RestoreFromPath(const wchar_t* path) const
     {
+        THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _reservation);
         wil::unique_handle file{ CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, nullptr) };
 
         // This block of code exists temporarily to fix buffer dumps that were
@@ -2816,7 +2903,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             bool hasResponses = false;
             {
                 const auto lock = _terminal->LockForWriting();
-                if (!source || _connectionGeneration.load() != generation)
+                if (!source || _connectionGeneration.load() != generation || _finalizedAtMs.load())
                 {
                     return;
                 }
@@ -2838,6 +2925,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                     });
                 });
                 _terminal->Write(winrt_array_to_wstring_view(str));
+                if (observers)
+                {
+                    ++_outputRevision;
+                }
                 hasResponses = !_pendingResponses.empty();
                 const auto state = source.State();
                 if (state == TerminalConnection::ConnectionState::Closed || state == TerminalConnection::ConnectionState::Failed)
@@ -2938,6 +3029,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     {
         {
             const auto lock = _terminal->LockForWriting();
+            THROW_HR_IF(RO_E_CLOSED, _reservation && _finalizedAtMs.load());
             // In absolute buffer coordinates, including the scrollback (= Y is offset by the scrollback height).
             const auto viewport = _terminal->GetViewport();
             // The absolute cursor coordinate.

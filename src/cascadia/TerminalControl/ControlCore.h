@@ -22,7 +22,8 @@
 #include "../../audio/midi/MidiAudio.hpp"
 #include "../../buffer/out/search.h"
 #include "../../cascadia/TerminalCore/Terminal.hpp"
-#include "../TerminalConnection/ConptyDrain.h"
+#include "HeadlessControl.h"
+#include "../inc/HeadlessLifetime.h"
 #include "../../renderer/inc/FontInfoDesired.hpp"
 
 namespace Microsoft::Console::Render::Atlas
@@ -97,8 +98,12 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         }
     };
 
-    struct ControlCore : ControlCoreT<ControlCore>
+    struct ControlCore : ControlCoreT<ControlCore, IHeadlessControl, ::Microsoft::Terminal::IHeadlessLifetime>
     {
+    private:
+        // Declared first: release the cell reservation after the grid and renderer.
+        winrt::com_ptr<::IUnknown> _reservation;
+
     public:
         ControlCore(Control::IControlSettings settings,
                     Control::IControlAppearance unfocusedAppearance,
@@ -109,8 +114,12 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                         const float actualHeight,
                         const float compositionScale);
         // Internal only. As with Initialize, the owner starts the connection.
-        bool InitializeHeadless(til::size cells, ::Microsoft::Console::Render::RenderSettings::Clock now = std::chrono::steady_clock::now);
-        TerminalConnection::DrainStatus HeadlessDrainStatus() const noexcept { return _drainStatus.load(); }
+        bool InitializeHeadless(til::size cells, ::Microsoft::Console::Render::RenderSettings::Clock now = std::chrono::steady_clock::now, std::optional<int32_t> reservedHistory = std::nullopt);
+        HRESULT STDMETHODCALLTYPE RetainReservation(::IUnknown* reservation) noexcept override;
+        HRESULT STDMETHODCALLTYPE InitializeGrid(uint32_t columns, uint32_t rows, uint32_t reservedHistory) noexcept override;
+        TerminalConnection::DrainStatus STDMETHODCALLTYPE HeadlessDrainStatus() const noexcept override { return _drainStatus.load(); }
+        uint64_t STDMETHODCALLTYPE FinalizedAtMs() const noexcept override { return _finalizedAtMs.load(); }
+        HRESULT STDMETHODCALLTYPE GetFinalScreen(IFinalScreen** screen) noexcept override;
         bool HeadlessObserverGap() const;
         void EnablePainting();
 
@@ -358,6 +367,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         void _setupDispatcherAndCallbacks();
         void _initializeGridUnderLock(til::size cells, til::CoordType history);
         void _closeConnection();
+        void _sealHeadlessUnderLock(const TerminalConnection::ITerminalConnection& source, bool repliesPending) noexcept;
         void _flushResponses(const TerminalConnection::ITerminalConnection& source, uint64_t generation);
 
         bool _setFontSizeUnderLock(float fontSize);
@@ -438,6 +448,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         std::wstring _pendingResponses;
         TerminalConnection::ConnectionState _responseState{ TerminalConnection::ConnectionState::NotConnected };
         std::atomic<TerminalConnection::DrainStatus> _drainStatus{ TerminalConnection::DrainStatus::Pending };
+        std::atomic<uint64_t> _finalizedAtMs{};
+        uint64_t _outputRevision{};
+        winrt::com_ptr<IFinalScreen> _finalScreen;
+        HRESULT _screenResult{ E_PENDING };
         bool _writingResponses{ false };
 
         // Font stuff.

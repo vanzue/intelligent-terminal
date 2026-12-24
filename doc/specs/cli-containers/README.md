@@ -5,8 +5,14 @@ The [M1.2a native fixture](12-validation-and-proof.md#m12a-native-conpty) ran
 through real ConPTY without a view. It verified structured CRT arguments,
 creation evidence after fast exit, continued I/O after root exit and
 [drain under backpressure](12-validation-and-proof.md#backpressure-cancellation-and-output-evidence).
-The test still owns the terminal. The [M1.2b handoff](12-validation-and-proof.md#m12b-handoff)
-covers independent ownership; user launch, recovery and attach remain unavailable.
+The [M1.2b owner tests](12-validation-and-proof.md#m12b-handoff) use
+`ContentManager` to retain and retire the same projected content without a
+view. They cover [failure after root creation](12-validation-and-proof.md#reader-setup-failure-after-creation),
+[sealed text screens, expiry and full-budget samples](12-validation-and-proof.md#retention-and-resource-samples).
+This is an isolated integration path, not a user launch feature. Production
+resource limits, zero-window recovery and attach remain unqualified. The
+[next shutdown checks](13-interleavings.md#m12c-handoff-split-the-shutdown-steps)
+are finite models, not a running window-manager test.
 
 **A terminal is independent of its presentation.** Start a shell, a build or
 an agent once. Show it in a pane now, later, or never. Detach the view and

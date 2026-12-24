@@ -14,6 +14,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     class HeadlessVtQueue final : public std::enable_shared_from_this<HeadlessVtQueue>
     {
     public:
+        explicit HeadlessVtQueue(winrt::com_ptr<::IUnknown> reservation = {}) :
+            _reservation{ std::move(reservation) } {}
+
         struct Batch
         {
             std::vector<hstring> sequences;
@@ -133,6 +136,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             Disconnect();
         }
 
+        // An executing observer can outlive disconnect and the grid itself.
+        winrt::com_ptr<::IUnknown> _reservation;
         wil::srwlock _lock;
         std::deque<std::shared_ptr<Batch>> _batches;
         size_t _count{};

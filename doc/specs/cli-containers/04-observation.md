@@ -28,6 +28,22 @@ return the sealed revision with `complete` or `incomplete` and a reason for
 incomplete output. A location change must not splice together two samples.
 History, viewport, event subscriptions and future output are separately negotiated.
 
+### Internal final-screen copy
+
+The [private interface](../../../src/cascadia/TerminalControl/HeadlessControl.h)
+returns `E_PENDING` before sealing. After sealing it returns one immutable
+[logical text screen](../../../src/cascadia/TerminalControl/FinalScreen.h) for
+that connection, or an explicit error. Each row supplies its readable width,
+wrap flag and UTF-16 boundaries. For column `i` take `[offset[i], offset[i+1])`;
+equal offsets denote the continuation of a wide glyph, not a blank. The leading
+cell owns the complete grapheme. Blank cells contain spaces. Readable width
+can be less than the grid width, for example on a double-width line.
+
+The revision counts parsed output batches and the final seal within this
+connection. It is not an event-stream cursor. This copy excludes scrollback,
+attributes, palette and images; it cannot replace the retained terminal for
+rendering. It is neither a public capture operation nor a live subscription.
+
 ### Active grid versus visible rows
 
 Read the active buffer and its [mutable bounds](../../../src/cascadia/TerminalCore/Terminal.cpp#L1040)

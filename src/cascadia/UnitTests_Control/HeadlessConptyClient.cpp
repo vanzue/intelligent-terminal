@@ -66,7 +66,14 @@ static int run(const std::filesystem::path& self, std::wstring_view role)
         return 14;
     }
 
-    const auto prefix = std::wstring{ L"Local\\WT.Grid." } + session;
+    // A registry owner allocates WT_SESSION internally. Let the test create
+    // its independent barrier before launch without choosing that session ID.
+    wchar_t barrier[37]{};
+    if (role == L"owner fixture" && GetEnvironmentVariableW(L"GRID_OWNER_BARRIER", barrier, ARRAYSIZE(barrier)) != 36)
+    {
+        return 17;
+    }
+    const auto prefix = std::wstring{ L"Local\\WT.Grid." } + (role == L"owner fixture" ? barrier : session);
     const auto acknowledged = OpenEventW(EVENT_MODIFY_STATE, FALSE, (prefix + L".ack").c_str());
     const auto resume = OpenEventW(SYNCHRONIZE, FALSE, (prefix + L".resume").c_str());
     if (!acknowledged || !resume)
@@ -128,6 +135,13 @@ static int run(const std::filesystem::path& self, std::wstring_view role)
         return 7;
     }
 
+    // The owner can subscribe only after the first barrier. This optional
+    // event must not delay delivery of the remaining bytes.
+    if (role == L"owner fixture" && !writeAll(output, "\x1b]2;owner-tail\x07"))
+    {
+        return 22;
+    }
+
     // Twice the pipe capacity. Split U+4E2D at the client write boundary, then
     // exit immediately after the last marker without a flush or sleep.
     std::string block(4096, '~');
@@ -151,7 +165,46 @@ int wmain(int argc, wchar_t** argv)
     {
         return 37;
     }
-    if (role != L"native fixture" && role != L"root fixture" && role != L"last client")
+    if (role == L"reader failure")
+    {
+        // This observation must not require a functioning output reader.
+        char session[37]{};
+        if (GetEnvironmentVariableA("WT_SESSION", session, ARRAYSIZE(session)) != 36)
+        {
+            return 23;
+        }
+        std::ofstream log{ L"reader-starts.txt", std::ios::app };
+        log << session << ' ' << GetCurrentProcessId() << std::endl;
+        return log ? 37 : 24;
+    }
+    if (role == L"final screen" || role == L"fill history")
+    {
+        const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!SetConsoleMode(output, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING | ENABLE_WRAP_AT_EOL_OUTPUT))
+        {
+            return 18;
+        }
+        if (role == L"fill history")
+        {
+            // Touch the 512 x (3584 history + 256 active) primary buffer.
+            // Stay one column short to avoid implicit wrapping at the margin.
+            std::string block;
+            for (int line = 0; line < 32; ++line)
+            {
+                block.append(511, 'x').append("\r\n");
+            }
+            for (int batch = 0; batch < 120; ++batch)
+            {
+                if (!writeAll(output, block))
+                {
+                    return 20;
+                }
+            }
+            return writeAll(output, "END-42") ? 0 : 21;
+        }
+        return writeAll(output, "\x1b[2J\x1b[3;5HABCDE\x1b[3;7Hxy") ? 0 : 19;
+    }
+    if (role != L"native fixture" && role != L"root fixture" && role != L"last client" && role != L"owner fixture")
     {
         return 11;
     }
@@ -167,7 +220,7 @@ int wmain(int argc, wchar_t** argv)
     {
         return 15;
     }
-    if (role != L"last client")
+    if (role != L"last client" && role != L"owner fixture")
     {
         // The CRT's argv, not a reparse of GetCommandLineW, is the oracle.
         constexpr std::wstring_view expected[]{ L"", L"a b", L"\u4e2d\u6587", L"a\"b", LR"(C:\dir with space\)", LR"(slash\\\"quote)", L"%SystemRoot%", L"one;two", L"\t" };
