@@ -10,7 +10,7 @@ not an assumption about processes running as the same Windows user.
 ## Authorization lifecycle
 
 1. **Discover support, not authority.** Negotiate a versioned feature profile
-   and effective limits. The [existing COM surface](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L732)
+   and effective limits. The [existing COM surface](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L795)
    lists methods; a method name is not a guarantee of target, lifetime or
    authorization semantics. Unknown required fields, older peers or an absent
    owner yield `unsupported` or `unavailable` before mutation. No retry using
@@ -187,5 +187,5 @@ console. [Disconnect](../../../src/cascadia/TerminalConnection/ConptyConnection.
 resets the original process handles. The [private launch evidence](../../../src/cascadia/TerminalConnection/ConptyLaunch.h)
 keeps the root PID and a limited wait/query handle independently of that reset.
 The handle is never a protocol result. Neither this evidence nor the
-[existing exit tests](../../../src/cascadia/LocalTests_TerminalApp/TabTests.cpp#L6608)
+[existing exit tests](../../../src/cascadia/LocalTests_TerminalApp/TabTests.cpp#L6589)
 prove owner registration or the issue/execute/reconcile contract.

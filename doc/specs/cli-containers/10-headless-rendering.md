@@ -250,7 +250,7 @@ view. Keep these source-level constraints in the first silent-grid experiment:
    for the retained core without either creating the grid or starting a client.
    [Enabling paint](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1041)
    alone does nothing without a render engine.
-3. Instrument the [tab insertion path](../../../src/cascadia/TerminalApp/TabManagement.cpp#L501)
+3. Instrument the [tab insertion path](../../../src/cascadia/TerminalApp/TabManagement.cpp#L478)
    for work queued before publication. Revalidate the exact destination and
    view generation after every yield. Recovery-only islands are never valid
    attach targets. Prove that abandoning a candidate has no live-core effects

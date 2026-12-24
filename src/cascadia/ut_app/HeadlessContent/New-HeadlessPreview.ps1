@@ -59,5 +59,4 @@ New-Item -ItemType Directory "$layout\settings" | Out-Null
     initialCols = 110
     initialRows = 30
 } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8NoBOM "$layout\settings\settings.json"
-'{"agentFreCompleted":true}' | Set-Content -Encoding utf8NoBOM "$layout\settings\state.json"
 Join-Path $layout 'WindowsTerminal.exe'

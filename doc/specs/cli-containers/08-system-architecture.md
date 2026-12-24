@@ -148,39 +148,39 @@ is enabled only for the separately staged unpackaged, portable host with the
 entry point.
 
 - **Ordinary last close.** Use the same independent-lifetime predicate in the
-  [persistence decision](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1385)
-  and [automatic quit](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1198).
+  [persistence decision](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1382)
+  and [automatic quit](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1195).
   When work survives, preserve the ordinary startup snapshot, not the closed
   host in the routing array. A worker releasing the last charge never posts
   `WM_QUIT`. While waiting for shutdown, the preview arms a one-shot 250 ms
   recheck on the owner dispatcher. Every tick checks the current windows and
   reservations, not a cached count. The [quit commit](../../../src/cascadia/TerminalApp/ContentManager.cpp#L210)
   fences admission before the host leaves its message loop.
-- **Explicit Quit.** [Page confirmation](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L16589)
-  used to lead to a direct quit message. [AppHost](../../../src/cascadia/WindowsTerminal/AppHost.cpp#L1162)
+- **Explicit Quit.** [Page confirmation](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L16096)
+  used to lead to a direct quit message. [AppHost](../../../src/cascadia/WindowsTerminal/AppHost.cpp#L1124)
   now routes this to the emperor, preserving immediate quit outside the
   preview. Freeze new independent admissions while
   confirming the outstanding work. A second request during confirmation is
   not consent. Cancellation or loss of the dialog restores admission unless
   shutdown already won. On confirmation retire the records and resolve cleanup
-  **before** leaving the message loop: the [exit path](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L863)
+  **before** leaving the message loop: the [exit path](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L860)
   terminates the process and cannot rely on ordinary destructors.
-- **OS end session.** Keep [system shutdown](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1597)
+- **OS end session.** Keep [system shutdown](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1594)
   distinct. Do not wait for interactive confirmation or promise recovery across
   process death. Persist ordinary layouts only, never an independent launch
   recipe or a claim of successful worker completion.
 
 ### Recoverability without a tray icon
 
-An owner can be alive but unreachable. The [tray path](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L2153)
+An owner can be alive but unreachable. The [tray path](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L2154)
 now separates [requested and registered](../../../src/cascadia/inc/NotificationIconRegistration.h)
 state. Only a successful add and version negotiation count as registered.
 `TaskbarCreated` invalidates the registration, not the user preference. The
-[protocol page list](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1316)
+[protocol page list](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1313)
 can be empty even with live independent content.
 
 Make the local management list accessible from a normal window opened through
-[existing single-instance activation](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L613)
+[existing single-instance activation](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L610)
 in the same instance scope. Resolve it from the receiving owner's registry,
 not the focused pane or launcher. This path needs neither an existing page nor
 a working agent. If activation reaches another owner, report that the original
@@ -215,7 +215,7 @@ different binary at the same path.
 - With a visible preview, disable new starts but preserve the list, Close and
   Quit. At zero normal windows the existing dispatcher recheck also checks the
   route, even if another keep-alive would prevent automatic quit.
-- On loss with actionable work, [WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1226)
+- On loss with actionable work, [WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1223)
   creates one visible, non-activating `IslandWindow` containing the [same list](../../../src/cascadia/TerminalApp/IndependentPreview.h#L179).
   It has no `AppHost`, `TerminalPage`, tab, shell, `TermControl` or launch
   button. It is not a persisted window or a new lifetime reason. Recheck after

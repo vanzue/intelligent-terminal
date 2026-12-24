@@ -158,7 +158,7 @@ Terminal owns the connection. The application runtime owns the conversation.
 The delegating framework owns the return route for an assignment. A helper
 can display a result without being its sole owner.
 
-This distinction matters for WTA: [prompt forwarding](../../../tools/wta/src/master/mod.rs#L4912)
+This distinction matters for WTA: [prompt forwarding](../../../tools/wta/src/master/mod.rs#L4914)
 can drop a response when its original helper has gone, and [session MCP](../../../tools/wta/src/master/session_mcp.rs#L1275)
 requires the owning helper. Do not infer continued result delivery or continuing
 action authority from a resident master or a pooled agent process.

@@ -133,16 +133,16 @@ independent user work. The latter is still unavailable.
    with a fixture that confirms the reply outside the VT stream. Cover both
    immediate and deferred read failure. A successful `WriteInput` return does
    not acknowledge delivery to the application.
-2. **Content boundary.** [TerminalApp](../../../src/cascadia/TerminalApp/TerminalAppLib.vcxproj#L543)
+2. **Content boundary.** [TerminalApp](../../../src/cascadia/TerminalApp/TerminalAppLib.vcxproj#L527)
    consumes the [projected control](../../../src/cascadia/TerminalControl/ControlCore.idl#L87),
    not the C++ implementation used by G1. Review a private initialization
    boundary inside TerminalControl before registry integration. Do not cast
    across DLLs, synthesize pixel dimensions or expose a public launch API.
-3. **Zero-window recovery.** A same-instance [handoff](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1563)
-   can [create a window](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L982)
+3. **Zero-window recovery.** A same-instance [handoff](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1560)
+   can [create a window](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L979)
    even with no surviving page. Independent lifetime must affect **both**
-   [quit](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1198) and
-   [last-window persistence](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1385):
+   [quit](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1195) and
+   [last-window persistence](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1382):
    otherwise the window count can reach zero with a closing host still in the
    routing list. Order reservation, last release and quit on the owner queue.
    Test opening the registry-backed list with no tray, verify the original
