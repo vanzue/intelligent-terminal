@@ -10,6 +10,9 @@
 #include "../../types/inc/GlyphWidth.hpp"
 
 #include <IDataSource.h>
+#ifdef _DEBUG
+#include <crtdbg.h>
+#endif
 
 template<>
 class WEX::TestExecution::VerifyOutputTraits<wchar_t>
@@ -690,6 +693,51 @@ class ReflowTests
 
             y++;
         }
+    }
+
+    // Each source row owns a separate 256 KiB pixel allocation. Keep one
+    // row and drop one; both source rows must be destroyed after copying.
+    // Use the Debug CRT's outstanding allocations, not the working set:
+    // the process heap can retain pages even after the vectors are freed.
+    TEST_METHOD(ResizeTraditionalReleasesRowStorage)
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+        END_TEST_METHOD_PROPERTIES()
+
+#ifdef _DEBUG
+        _CrtMemState before{}, populated{}, after{};
+        _CrtMemCheckpoint(&before);
+#endif
+        bool copied = true;
+        for (int i = 0; i < 4; ++i)
+        {
+            TextBuffer buffer{ til::size{ 512, 2 }, TextAttribute{}, 0, false, &renderer };
+            for (int y = 0; y < 2; ++y)
+            {
+                auto image = std::make_unique<ImageSlice>(til::size{ 8, 16 });
+                image->MutablePixels(0, 512)->rgbBlue = static_cast<BYTE>(42 + y);
+                buffer.GetMutableRowByOffset(y).SetImageSlice(std::move(image));
+            }
+#ifdef _DEBUG
+            if (i == 0)
+            {
+                _CrtMemCheckpoint(&populated);
+            }
+#endif
+            buffer.ResizeTraditional({ 512, 1 });
+            const auto image = buffer.GetRowByOffset(0).GetImageSlice();
+            copied = copied && image && image->Pixels().size() == 65536 && image->Pixels().front().rgbBlue == 42;
+        }
+#ifdef _DEBUG
+        _CrtMemCheckpoint(&after);
+        const auto baseline = before.lSizes[_NORMAL_BLOCK];
+        Log::Comment(NoThrowString().Format(L"Normal-block bytes: before=%zu populated=%zu after=%zu", baseline, populated.lSizes[_NORMAL_BLOCK], after.lSizes[_NORMAL_BLOCK]));
+        constexpr size_t slice = 256 * 1024;
+        VERIFY_IS_TRUE(populated.lSizes[_NORMAL_BLOCK] >= baseline + 2 * slice);
+        VERIFY_IS_TRUE(after.lSizes[_NORMAL_BLOCK] < baseline + slice);
+#endif
+        VERIFY_IS_TRUE(copied);
     }
 
     TEST_METHOD(TestReflowCases)

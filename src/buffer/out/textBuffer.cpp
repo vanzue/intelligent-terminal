@@ -1057,6 +1057,11 @@ void TextBuffer::ResizeTraditional(til::size newSize)
         CopyRow(srcRow, dstRow, newBuffer);
     }
 
+    // The arena owns raw storage, not the ROW objects constructed in it.
+    // Destroy all old rows (including cropped ones) after copying succeeds
+    // and before replacing the arena, its stride and its commit watermark.
+    _destroy();
+
     // NOTE: Keep this in sync with _reserve().
     _buffer = std::move(newBuffer._buffer);
     _bufferEnd = newBuffer._bufferEnd;
