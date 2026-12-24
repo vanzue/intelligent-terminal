@@ -523,9 +523,11 @@ try
 }
 CATCH_RETURN()
 
-void Terminal::SetBufferBudget(std::function<HRESULT(uint64_t)> exchange) noexcept
+void Terminal::SetBufferBudget(std::function<HRESULT(uint64_t)> exchange, std::function<HRESULT(int64_t)> adjustImages)
 {
     _assertLocked();
+    _imageBudget = std::make_shared<ImageBudget>();
+    _imageBudget->adjust = std::move(adjustImages);
     _exchangeCells = std::move(exchange);
 }
 
@@ -576,6 +578,15 @@ HRESULT Terminal::SetPageBufferCells(const uint64_t cells) noexcept
 
 void Terminal::Write(std::wstring_view stringView)
 {
+    if (!_imageBudget)
+    {
+        _stateMachine->ProcessString(stringView);
+        return;
+    }
+    // A parser-side refusal is terminal. An explicit resize, by contrast,
+    // can discard its candidate and leave the old grid fully usable.
+    auto saved = std::exchange(_imageBudget->rejectOutput, [this]() noexcept { _stateMachine->RejectImageStorage(); });
+    const auto restore = wil::scope_exit([&]() noexcept { _imageBudget->rejectOutput = std::move(saved); });
     _stateMachine->ProcessString(stringView);
 }
 

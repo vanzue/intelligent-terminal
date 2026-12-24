@@ -12,8 +12,8 @@ Abstract:
 #pragma once
 
 #include "til.h"
+#include "ImageAllocator.hpp"
 #include <span>
-#include <vector>
 
 class ROW;
 class TextBuffer;
@@ -24,7 +24,7 @@ public:
     using Pointer = std::unique_ptr<ImageSlice>;
 
     ImageSlice(const ImageSlice& rhs) = default;
-    ImageSlice(const til::size cellSize) noexcept;
+    ImageSlice(const til::size cellSize, std::shared_ptr<ImageBudget> budget = {}) noexcept;
 
     void BumpRevision() noexcept;
     uint64_t Revision() const noexcept;
@@ -50,7 +50,7 @@ private:
 
     uint64_t _revision = 0;
     til::size _cellSize;
-    std::vector<RGBQUAD> _pixelBuffer;
+    ImagePixels<RGBQUAD> _pixelBuffer;
     til::CoordType _columnBegin = 0;
     til::CoordType _columnEnd = 0;
     til::CoordType _pixelWidth = 0;

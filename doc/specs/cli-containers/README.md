@@ -19,6 +19,8 @@ still manageable. M1.2f adds [matched recovery samples](12-validation-and-proof.
 and [limits on unfinished sequences and retained links](08-system-architecture.md#managed-output-limits).
 [M1.2g](12-validation-and-proof.md#m12g-dec-page-capacity) charges DEC page
 buffers only when allocated and includes temporary overlap during resize.
+[M1.2h](12-validation-and-proof.md#m12h-decoded-images) limits decoded image
+storage per terminal and across the owner, including copies and reallocation.
 None of these paths exposes a general launch command, public protocol or
 attached view. Production resource limits remain open.
 

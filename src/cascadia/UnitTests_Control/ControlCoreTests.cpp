@@ -112,6 +112,20 @@ namespace ControlUnitTests
             uint64_t cells{ 12000 };
             uint64_t limit{ 12000 };
             uint64_t peak{ 12000 };
+            int64_t imageLimit{ 16 * 1024 * 1024 };
+            int64_t imageBytes{};
+            int64_t peakImages{};
+
+            HRESULT STDMETHODCALLTYPE AdjustImageBytes(int64_t delta) noexcept override
+            {
+                if (delta > imageLimit - imageBytes)
+                {
+                    return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA);
+                }
+                imageBytes += delta;
+                peakImages = std::max(peakImages, imageBytes);
+                return S_OK;
+            }
 
             HRESULT STDMETHODCALLTYPE SetCellCharge(uint64_t value) noexcept override
             {
@@ -214,6 +228,9 @@ namespace ControlUnitTests
         TEST_METHOD(HeadlessAlternateBudget);
         TEST_METHOD(HeadlessPageBudget);
         TEST_METHOD(HeadlessPageRefusal);
+        TEST_METHOD(HeadlessImageBudget);
+        TEST_METHOD(HeadlessImageCopies);
+        TEST_METHOD(HeadlessImageDecode);
         TEST_METHOD(NativeConptyProjectedGrid);
         TEST_METHOD(NativeConptyInvalidLaunch);
         TEST_METHOD(NativeConptyFastExit);
@@ -2307,6 +2324,173 @@ namespace ControlUnitTests
         VERIFY_IS_TRUE(conn->input.empty());
         VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::PageStorageFailed);
         VERIFY_ARE_EQUAL(10400ull, budget->cells);
+    }
+
+    void ControlCoreTests::HeadlessImageBudget()
+    {
+        using TerminalConnection::DrainStatus;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(0);
+        for (const bool managed : { false, true })
+        {
+            const auto conn = winrt::make_self<RecordingConnection>();
+            conn->transportEnd = DrainStatus::Pending;
+            const auto core = createCore(*settings, *conn);
+            const auto budget = winrt::make_self<RecordingBudget>();
+            if (managed)
+            {
+                VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+            }
+            VERIFY_IS_TRUE(core->InitializeHeadless({ 256, 128 }));
+            // A six-unit command requests an opaque full-screen background:
+            // 13,107,200 indexed bytes plus 26,214,400 retained pixel bytes.
+            conn->Emit(L"\x1bPq~\x1b\\\x1b[6n");
+            uint64_t bytes = 0;
+            {
+                const auto lock = core->_terminal->LockForReading();
+                const auto [buffer, viewport, primary] = core->_terminal->GetBufferAndViewport();
+                for (auto y = viewport.top; y < viewport.bottom; ++y)
+                {
+                    if (const auto image = buffer.GetRowByOffset(y).GetImageSlice())
+                    {
+                        VERIFY_IS_FALSE(image->Pixels().empty());
+                        bytes += image->Pixels().size_bytes();
+                    }
+                }
+            }
+            Log::Comment(fmt::format(L"Sixel managed={} retained={} bytes", managed, bytes).c_str());
+            if (managed)
+            {
+                // Only 17 complete 204,800-byte rows fit alongside the decoder.
+                VERIFY_ARE_EQUAL(17ull * 204800, bytes);
+                VERIFY_ARE_EQUAL(13107200ll + 17 * 204800, budget->peakImages);
+                VERIFY_ARE_EQUAL(static_cast<int64_t>(bytes), budget->imageBytes);
+                VERIFY_IS_TRUE(conn->input.empty());
+                VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::ImageStorageFailed);
+                VERIFY_THROWS(core->SendInput(L"late"), wil::ResultException);
+                VERIFY_FAILED(core->ResizeGrid(80, 25));
+                conn->transportEnd = DrainStatus::TransportEof;
+                conn->Exit();
+                VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::ImageStorageFailed);
+                winrt::com_ptr<Control::IFinalScreen> screen;
+                VERIFY_FAILED(core->GetFinalScreen(screen.put()));
+            }
+            else
+            {
+                VERIFY_ARE_EQUAL(26214400ull, bytes);
+                VERIFY_IS_FALSE(conn->input.empty());
+            }
+        }
+    }
+
+    void ControlCoreTests::HeadlessImageDecode()
+    {
+        using TerminalConnection::DrainStatus;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(0);
+        // 10 x 4: initial raster is 100 x 12 x 2. Growing to a full background
+        // requires the old allocation AND 100 x 80 x 2. Flush adds 32,000 RGB bytes.
+        for (const auto limit : { 2399, 18399, 47999, 48000 })
+        {
+            const auto conn = winrt::make_self<RecordingConnection>();
+            conn->transportEnd = DrainStatus::Pending;
+            const auto core = createCore(*settings, *conn);
+            const auto budget = winrt::make_self<RecordingBudget>();
+            budget->imageLimit = limit;
+            VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+            VERIFY_IS_TRUE(core->InitializeHeadless({ 10, 4 }));
+            conn->Emit(L"\x1bPq");
+            VERIFY_ARE_EQUAL(limit < 2400 ? 0ll : 2400ll, budget->imageBytes);
+            conn->Emit(L"~");
+            VERIFY_ARE_EQUAL(limit < 18400 ? 0ll : 16000ll, budget->imageBytes);
+            conn->Emit(L"\x1b\\\x1b[6n");
+            if (limit < 48000)
+            {
+                VERIFY_ARE_EQUAL(limit < 18400 ? 0ll : 24000ll, budget->imageBytes);
+                VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::ImageStorageFailed);
+                conn->Emit(L"\033c\x1b[6n");
+                VERIFY_IS_TRUE(conn->input.empty());
+            }
+            else
+            {
+                VERIFY_ARE_EQUAL(48000ll, budget->peakImages);
+                VERIFY_ARE_EQUAL(32000ll, budget->imageBytes);
+                VERIFY_IS_FALSE(conn->input.empty());
+                conn->Emit(L"\x1b[2J");
+                VERIFY_ARE_EQUAL(0ll, budget->imageBytes);
+                conn->Emit(L"\x1bPq~\x1b\\\033c");
+                VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Pending);
+                VERIFY_ARE_EQUAL(0ll, budget->imageBytes);
+            }
+        }
+    }
+
+    void ControlCoreTests::HeadlessImageCopies()
+    {
+        using TerminalConnection::DrainStatus;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(0);
+        for (const bool alternate : { false, true })
+        {
+            const auto conn = winrt::make_self<RecordingConnection>();
+            conn->transportEnd = DrainStatus::Pending;
+            const auto core = createCore(*settings, *conn);
+            const auto budget = winrt::make_self<RecordingBudget>();
+            VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+            VERIFY_IS_TRUE(core->InitializeHeadless({ 10, 4 }));
+            if (alternate)
+            {
+                conn->Emit(L"\x1b[?1049h");
+            }
+            conn->Emit(L"\x1bPq~\x1b\\\x1b[4;1H");
+            VERIFY_ARE_EQUAL(32000ll, budget->imageBytes);
+            // A rejected owner resize can discard the candidate. No parser
+            // failure and no signal to the client until it actually succeeds.
+            budget->imageLimit = 63999;
+            const auto before = conn->resizes;
+            VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA), core->ResizeGrid(11, 4));
+            VERIFY_ARE_EQUAL(before, conn->resizes);
+            VERIFY_ARE_EQUAL(32000ll, budget->imageBytes);
+            VERIFY_ARE_EQUAL(80ull, budget->cells);
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Pending);
+            budget->imageLimit = 64000;
+            VERIFY_ARE_EQUAL(S_OK, core->ResizeGrid(11, 4));
+            VERIFY_ARE_EQUAL(64000ll, budget->peakImages);
+            VERIFY_ARE_EQUAL(32000ll, budget->imageBytes);
+            conn->Emit(L"\x1b[6n");
+            VERIFY_IS_FALSE(conn->input.empty());
+            if (alternate)
+            {
+                conn->Emit(L"\x1b[?1049l");
+                VERIFY_ARE_EQUAL(0ll, budget->imageBytes);
+            }
+            else
+            {
+                // The save copy for page 1 duplicates each image slice.
+                budget->imageLimit = 63999;
+                conn->input.clear();
+                conn->Emit(L"\x1b[2 P\x1b[6n");
+                VERIFY_IS_TRUE(conn->input.empty());
+                VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::ImageStorageFailed);
+                VERIFY_ARE_EQUAL(56000ll, budget->imageBytes);
+            }
+        }
+
+        // A deferred main reflow runs inside a client-requested buffer switch.
+        // It cannot be retried as if the original owner resize never happened.
+        const auto conn = winrt::make_self<RecordingConnection>();
+        conn->transportEnd = DrainStatus::Pending;
+        const auto core = createCore(*settings, *conn);
+        const auto budget = winrt::make_self<RecordingBudget>();
+        VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 10, 4 }));
+        conn->Emit(L"\x1bPq~\x1b\\\x1b[4;1H\x1b[?1049h");
+        VERIFY_ARE_EQUAL(S_OK, core->ResizeGrid(11, 4));
+        budget->imageLimit = 63999;
+        conn->Emit(L"\x1b[?1049l\x1b[6n");
+        VERIFY_IS_TRUE(conn->input.empty());
+        VERIFY_ARE_EQUAL(32000ll, budget->imageBytes);
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::ImageStorageFailed);
     }
 
     void ControlCoreTests::TestAdjustAcrylic()

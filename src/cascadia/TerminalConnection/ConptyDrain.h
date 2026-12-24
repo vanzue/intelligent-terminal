@@ -26,6 +26,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection
         SequenceLimitExceeded,
         HyperlinkLimitExceeded,
         PageStorageFailed,
+        ImageStorageFailed,
     };
 
     struct __declspec(uuid("0919f988-73ab-4ed0-b00f-fbcf5e1c8137")) IConptyDrain : ::IUnknown

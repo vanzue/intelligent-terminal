@@ -791,7 +791,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             // Negotiate the quota capability before creating or starting the
             // grid. The callback touches only the shared capacity ledger.
             const auto budget = _reservation.as<::Microsoft::Terminal::IHeadlessBudget>();
-            _terminal->SetBufferBudget([budget](uint64_t charge) noexcept { return budget->SetCellCharge(charge); });
+            _terminal->SetBufferBudget([budget](uint64_t charge) noexcept { return budget->SetCellCharge(charge); },
+                                       [budget](int64_t delta) noexcept { return budget->AdjustImageBytes(delta); });
         }
         auto observers = std::make_shared<HeadlessVtQueue>(_reservation);
         _initializeGridUnderLock(cells, history);
@@ -881,7 +882,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         const auto drain = source.try_as<TerminalConnection::IConptyDrain>();
         auto end = drain ? drain->TransportEnd() : Status::Unverified;
         const auto parsed = _drainStatus.load();
-        if (parsed == Status::SequenceLimitExceeded || parsed == Status::HyperlinkLimitExceeded || parsed == Status::PageStorageFailed)
+        if (parsed == Status::SequenceLimitExceeded || parsed == Status::HyperlinkLimitExceeded ||
+            parsed == Status::PageStorageFailed || parsed == Status::ImageStorageFailed)
         {
             end = parsed;
         }
@@ -2993,6 +2995,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             return Status::HyperlinkLimitExceeded;
         case Limit::PageStorage:
             return Status::PageStorageFailed;
+        case Limit::ImageStorage:
+            return Status::ImageStorageFailed;
         default:
             return Status::DeliveryFailed;
         }

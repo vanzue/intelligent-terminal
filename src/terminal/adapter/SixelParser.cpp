@@ -47,7 +47,8 @@ SixelParser::SixelParser(AdaptDispatch& dispatcher, const StateMachine& stateMac
     _stateMachine{ stateMachine },
     _conformanceLevel{ conformanceLevel },
     _cellSize{ CellSizeForLevel(conformanceLevel) },
-    _maxColors{ MaxColorsForLevel(conformanceLevel) }
+    _maxColors{ MaxColorsForLevel(conformanceLevel) },
+    _imageBuffer{ ImageAllocator<IndexedPixel>{ dispatcher._api.GetImageBudget() } }
 {
     // We initialize the first 16 color entries with the VT340 palette, which is
     // also compatible with the 4-color VT125 and VT240. The remaining entries
@@ -93,12 +94,21 @@ std::function<bool(wchar_t)> SixelParser::DefineImage(const VTInt macroParameter
             try
             {
                 _parseCommandChar(ch);
+                if (ch != AsciiChars::ESC)
+                {
+                    return true;
+                }
             }
             catch (...)
             {
-                // Ignore all further content.
+                if (const auto budget = _imageBuffer.get_allocator().budget; budget && budget->rejectOutput)
+                {
+                    budget->rejectOutput();
+                }
+                _releaseManagedPixels();
                 return false;
             }
+            _releaseManagedPixels();
             return true;
         };
     }
@@ -672,13 +682,27 @@ void SixelParser::_initImageBuffer()
     }
 }
 
+void SixelParser::_releaseManagedPixels()
+{
+    // Ordinary terminals keep their reusable decoder capacity. For managed
+    // output the retained RGB slices are sufficient between complete images.
+    const auto allocator = _imageBuffer.get_allocator();
+    if (allocator.budget)
+    {
+        ImagePixels<IndexedPixel>{ allocator }.swap(_imageBuffer);
+    }
+}
+
 void SixelParser::_resizeImageBuffer(const til::CoordType requiredHeight)
 {
-    const auto requiredSize = (_imageCursor.y + requiredHeight) * _imageMaxWidth;
+    // The raster can be much larger than the encoded stream. Check before
+    // narrowing to the signed offsets used by the drawing routines.
+    const auto requiredSize = (static_cast<int64_t>(_imageCursor.y) + requiredHeight) * _imageMaxWidth;
+    THROW_HR_IF(E_INVALIDARG, requiredSize < 0 || requiredSize > INT_MAX);
     if (static_cast<size_t>(requiredSize) > _imageBuffer.size())
     {
         static constexpr auto transparentPixel = IndexedPixel{ .transparent = true };
-        _imageBuffer.resize(requiredSize, transparentPixel);
+        _imageBuffer.resize(static_cast<size_t>(requiredSize), transparentPixel);
     }
 }
 
@@ -920,12 +944,17 @@ void SixelParser::_maybeFlushImageBuffer(const bool endOfSequence)
                 {
                     auto& dstRow = page.Buffer().GetMutableRowByOffset(rowOffset);
                     auto dstSlice = dstRow.GetMutableImageSlice();
+                    ImageSlice::Pointer candidate;
                     if (!dstSlice)
                     {
-                        dstSlice = dstRow.SetImageSlice(std::make_unique<ImageSlice>(_cellSize));
-                        __assume(dstSlice != nullptr);
+                        candidate = std::make_unique<ImageSlice>(_cellSize, _imageBuffer.get_allocator().budget);
+                        dstSlice = candidate.get();
                     }
                     auto dstIterator = dstSlice->MutablePixels(columnBegin, columnEnd);
+                    if (candidate)
+                    {
+                        dstRow.SetImageSlice(std::move(candidate));
+                    }
                     for (auto pixelRow = 0; pixelRow < _cellSize.height; pixelRow++)
                     {
                         for (auto pixelColumn = 0; pixelColumn < _imageWidth; pixelColumn++)

@@ -13,6 +13,7 @@ Abstract:
 
 #include "til.h"
 #include "DispatchTypes.hpp"
+#include "../../buffer/out/ImageAllocator.hpp"
 
 class Cursor;
 class TextBuffer;
@@ -108,6 +109,7 @@ namespace Microsoft::Console::VirtualTerminal
         bool _colorTableChanged = false;
 
         void _initImageBuffer();
+        void _releaseManagedPixels();
         void _resizeImageBuffer(const til::CoordType requiredHeight);
         void _fillImageBackground();
         void _fillImageBackground(const int backgroundHeight);
@@ -117,7 +119,7 @@ namespace Microsoft::Console::VirtualTerminal
         void _eraseImageBufferRows(const int rowCount, const til::CoordType startRow = 0) noexcept;
         void _maybeFlushImageBuffer(const bool endOfSequence = false);
 
-        std::vector<IndexedPixel> _imageBuffer;
+        ImagePixels<IndexedPixel> _imageBuffer;
         til::point _imageOriginCell;
         til::point _imageCursor;
         til::CoordType _imageWidth = 0;

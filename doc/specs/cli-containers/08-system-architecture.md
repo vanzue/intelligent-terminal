@@ -65,7 +65,7 @@ second public execution address.
 
 ### Internal ownership experiment
 
-The M1.2b [owner entry](../../../src/cascadia/TerminalApp/ContentManager.cpp#L243)
+The M1.2b [owner entry](../../../src/cascadia/TerminalApp/ContentManager.cpp#L270)
 is C++ only. It runs on the `ContentManager` dispatcher, not through the shell,
 a protocol verb or the kept-tab UI. Reserve record and grid capacity before
 allocation. Activate `ControlInteractivity` and query the [private grid interface](../../../src/cascadia/TerminalControl/HeadlessControl.h)
@@ -83,7 +83,7 @@ is released. This accounts for the grid, an executing observer, an outstanding
 final-screen reference and deferred connection destruction. It is not a process
 keep-alive or a byte quota.
 
-The [owner sweep](../../../src/cascadia/TerminalApp/ContentManager.cpp#L410)
+The [owner sweep](../../../src/cascadia/TerminalApp/ContentManager.cpp#L437)
 orders finalized, detached records by monotonic seal time, then content ID.
 Lookup enforces the original deadline even if the dispatcher tick is late.
 A timer reclaims expired records; an explicit pressure target can retire older
@@ -154,7 +154,7 @@ entry point.
   host in the routing array. A worker releasing the last charge never posts
   `WM_QUIT`. While waiting for shutdown, the preview arms a one-shot 250 ms
   recheck on the owner dispatcher. Every tick checks the current windows and
-  reservations, not a cached count. The [quit commit](../../../src/cascadia/TerminalApp/ContentManager.cpp#L210)
+  reservations, not a cached count. The [quit commit](../../../src/cascadia/TerminalApp/ContentManager.cpp#L237)
   fences admission before the host leaves its message loop.
 - **Explicit Quit.** [Page confirmation](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L16096)
   used to lead to a direct quit message. [AppHost](../../../src/cascadia/WindowsTerminal/AppHost.cpp#L1124)
@@ -216,7 +216,7 @@ different binary at the same path.
   Quit. At zero normal windows the existing dispatcher recheck also checks the
   route, even if another keep-alive would prevent automatic quit.
 - On loss with actionable work, [WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1223)
-  creates one visible, non-activating `IslandWindow` containing the [same list](../../../src/cascadia/TerminalApp/IndependentPreview.h#L184).
+  creates one visible, non-activating `IslandWindow` containing the [same list](../../../src/cascadia/TerminalApp/IndependentPreview.h#L189).
   It has no `AppHost`, `TerminalPage`, tab, shell, `TermControl` or launch
   button. It is not a persisted window or a new lifetime reason. Recheck after
   XAML setup, which can pump messages. Closing this surface minimizes it;
@@ -235,6 +235,7 @@ smaller limits on constrained hosts; qualify them before release.
 | --- | --- |
 | Managed content | 16 records per owner, counting starting, claimed, closing and retained content as well as running terminals. Reserve before launch; if capacity is unavailable, reject. A rejected request cannot evict another terminal. |
 | Grid and history | Positive dimensions representable by both backends. Check `rows + history <= 32767` and use the [reservation ledger](#buffer-reservations) with checked arithmetic. Initial target: 16,777,216 charged cells across the owner. |
+| Decoded images | [Pixel arrays](#image-storage) share 16 MiB per terminal and 64 MiB per owner, including temporary overlap. No up-front reservation. |
 | Final content | Detached final content expires 10 minutes after finalization or earlier under independent owner memory pressure, oldest eligible first. Pin while attached or claimed. On unpin use the original deadline. Only the owner's retention sweep can reclaim content for pressure; never evict running content. |
 | Operations | At most 1,024 outstanding or retained records per owner. Unused issues expire after 2 minutes; retain finished receipts for 10 minutes unless the owner exits. Reject new operations on exhaustion; reserve a separate path for close, quit and revocation. Never forget an in-flight claim to free a slot. |
 | Waiting callers | Use a finite deadline per call (target: default 5 seconds, maximum 30 seconds, zero to poll). Return `pending` for an unfinished operation or timeout for a connection wait. Neither cancels the work. |
@@ -249,7 +250,7 @@ admission. Reclaiming content removes the screen, not the separate, bounded
 operation outcome. Explicit close removes access to the screen without waiting
 for expiry. Removal from lookup is not proof of disposal:
 [`ControlInteractivity::Close`](../../../src/cascadia/TerminalControl/ControlInteractivity.cpp#L131)
-raises `Closed` before closing the core, and the [ordinary close handler](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1397)
+raises `Closed` before closing the core, and the [ordinary close handler](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1424)
 can remove the table entry then. For managed content keep the lifetime reference
 and charges until callbacks, I/O and presentation resources are released.
 
@@ -271,8 +272,32 @@ continues draining and explicit Close stays available. A clean transport EOF
 cannot overrule the parser result. These are logical limits, not resident-byte
 ceilings. The fragmented sequence and decoded OSC may coexist; old and new
 maps can overlap during reflow. String capacity, map overhead, grapheme and
-attribute expansion and decoded images require separate accounting before
-general admission, including on background pages.
+attribute expansion still require separate accounting before general
+admission, including on background pages.
+
+### Image storage
+
+A short Sixel can request a full background without transmitting a pixel for
+much of it. At the default virtual cell size (10 × 20 pixels), the decoder uses
+400 bytes of indexed pixels per full cell and the row uses another 800 bytes
+of RGB data. A 256 × 128 screen can therefore need 37.5 MiB before allowing
+for temporary growth. The encoded sequence length is not a storage bound.
+
+The [pixel allocator](../../../src/buffer/out/ImageAllocator.hpp) charges the
+requested array capacity, not the number of colored pixels. The [owner](../../../src/cascadia/TerminalApp/ContentManager.cpp#L66)
+checks both limits under the existing ledger lock before allocation. An
+allocation failure rolls back that reservation. Free storage before refunding
+it. Row copies, partial-cell copies and growing slices keep the account of the
+original terminal. Moving between DEC pages or buffers cannot reset the budget.
+The old and new arrays count together, even for an explicit grid resize.
+
+Managed output releases decoder storage on completion or a failed Sixel
+command. An interrupted or unfinished stream may retain a charged decoder
+until disposal. Ordinary terminals retain their reuse policy and do not enter
+the owner ledger. Erasing a few pixels is not a refund. Releasing the last
+slice frees its storage, independently of the separate record and cell pin.
+These bounds exclude allocator metadata, parser tables, snapshots, graphics
+resources, OpenConsole and the application. They are not process memory caps.
 
 ### Buffer reservations
 
@@ -294,7 +319,7 @@ commits memory separately.
    temporary buffers. A smaller viewport, `Closed` event or failed resize is
    not a release. Retiring records remain charged until cleanup completes.
 
-The [M1.2d budget callback](../../../src/cascadia/TerminalCore/Terminal.cpp#L543)
+The [M1.2d budget callback](../../../src/cascadia/TerminalCore/Terminal.cpp#L545)
 uses the original primary viewport and history, not the scroll position or
 reloaded profile. For each record let `M` be resident primary capacity, `A`
 the current alternate (zero when inactive), `P` the proposed primary if it
@@ -312,7 +337,7 @@ starts at zero, not six times the viewport. It includes any backing store for
 **the visible page**: moving between visible pages copies rows rather than
 releasing the destination's backing store. The six slots may have different
 dimensions after a resize; none includes history. To replace a slot of area
-`old` (zero if empty) with area `next`, [reserve](../../../src/cascadia/TerminalCore/Terminal.cpp#L556)
+`old` (zero if empty) with area `next`, [reserve](../../../src/cascadia/TerminalCore/Terminal.cpp#L558)
 `B + next` in addition to the non-page charge, then settle to `B + next − old`
 only after the old arena is gone. A failed allocation returns its temporary
 credit. A multi-slot operation that fails on its second slot still owns and

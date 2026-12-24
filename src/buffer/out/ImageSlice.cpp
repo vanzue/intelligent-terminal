@@ -9,8 +9,9 @@
 
 static std::atomic<uint64_t> s_revision{ 0 };
 
-ImageSlice::ImageSlice(const til::size cellSize) noexcept :
-    _cellSize{ cellSize }
+ImageSlice::ImageSlice(const til::size cellSize, std::shared_ptr<ImageBudget> budget) noexcept :
+    _cellSize{ cellSize },
+    _pixelBuffer{ ImageAllocator<RGBQUAD>{ std::move(budget) } }
 {
 }
 
@@ -59,30 +60,29 @@ RGBQUAD* ImageSlice::MutablePixels(const til::CoordType columnBegin, const til::
     // IF the buffer is empty or isn't large enough for the requested range, we'll need to resize it.
     if (_pixelBuffer.empty() || columnBegin < _columnBegin || columnEnd > _columnEnd)
     {
-        const auto oldColumnBegin = _columnBegin;
-        const auto oldPixelWidth = _pixelWidth;
+        // Keep the old geometry valid if the replacement cannot be admitted.
         const auto existingData = !_pixelBuffer.empty();
-        _columnBegin = existingData ? std::min(_columnBegin, columnBegin) : columnBegin;
-        _columnEnd = existingData ? std::max(_columnEnd, columnEnd) : columnEnd;
-        _pixelWidth = (_columnEnd - _columnBegin) * _cellSize.width;
-        const auto bufferSize = _pixelWidth * _cellSize.height;
+        const auto newBegin = existingData ? std::min(_columnBegin, columnBegin) : columnBegin;
+        const auto newEnd = existingData ? std::max(_columnEnd, columnEnd) : columnEnd;
+        const auto newWidth = (newEnd - newBegin) * _cellSize.width;
+        const auto bufferSize = static_cast<size_t>(newWidth) * _cellSize.height;
         if (existingData)
         {
             // If there is existing data in the buffer, we need to copy it
             // across to the appropriate position in the new buffer.
-            auto newPixelBuffer = std::vector<RGBQUAD>(bufferSize);
-            const auto newPixelOffset = (oldColumnBegin - _columnBegin) * _cellSize.width;
+            auto newPixelBuffer = ImagePixels<RGBQUAD>(bufferSize, _pixelBuffer.get_allocator());
+            const auto newPixelOffset = (_columnBegin - newBegin) * _cellSize.width;
             auto newIterator = std::next(newPixelBuffer.data(), newPixelOffset);
             auto oldIterator = _pixelBuffer.data();
             // Because widths are rounded up to multiples of 4, it's possible
             // that the old width will extend past the right border of the new
             // buffer, so the range that we copy must be clamped to fit.
-            const auto newPixelRange = std::min(oldPixelWidth, _pixelWidth - newPixelOffset);
+            const auto newPixelRange = std::min(_pixelWidth, newWidth - newPixelOffset);
             for (auto i = 0; i < _cellSize.height; i++)
             {
                 std::memcpy(newIterator, oldIterator, newPixelRange * sizeof(RGBQUAD));
-                std::advance(oldIterator, oldPixelWidth);
-                std::advance(newIterator, _pixelWidth);
+                std::advance(oldIterator, _pixelWidth);
+                std::advance(newIterator, newWidth);
             }
             _pixelBuffer = std::move(newPixelBuffer);
         }
@@ -91,6 +91,9 @@ RGBQUAD* ImageSlice::MutablePixels(const til::CoordType columnBegin, const til::
             // Otherwise we just initialize the buffer to the correct size.
             _pixelBuffer.resize(bufferSize);
         }
+        _columnBegin = newBegin;
+        _columnEnd = newEnd;
+        _pixelWidth = newWidth;
     }
     const auto pixelOffset = (columnBegin - _columnBegin) * _cellSize.width;
     return &til::at(_pixelBuffer, pixelOffset);
@@ -141,10 +144,11 @@ void ImageSlice::CopyCells(const ROW& srcRow, const til::CoordType srcColumn, RO
     else
     {
         auto dstSlice = dstRow.GetMutableImageSlice();
+        Pointer candidate;
         if (!dstSlice)
         {
-            dstSlice = dstRow.SetImageSlice(std::make_unique<ImageSlice>(srcSlice->CellSize()));
-            __assume(dstSlice != nullptr);
+            candidate = std::make_unique<ImageSlice>(srcSlice->CellSize(), srcSlice->_pixelBuffer.get_allocator().budget);
+            dstSlice = candidate.get();
         }
         const auto scale = srcRow.GetLineRendition() != LineRendition::SingleWidth ? 1 : 0;
         if (dstSlice->_copyCells(*srcSlice, srcColumn << scale, dstColumnBegin << scale, dstColumnEnd << scale))
@@ -152,6 +156,11 @@ void ImageSlice::CopyCells(const ROW& srcRow, const til::CoordType srcColumn, RO
             // If _copyCells returns true, that means the destination was
             // completely erased, so we can delete this slice.
             dstRow.SetImageSlice(nullptr);
+        }
+        else if (candidate)
+        {
+            // Do not publish an empty slice if its first allocation fails.
+            dstRow.SetImageSlice(std::move(candidate));
         }
     }
 }

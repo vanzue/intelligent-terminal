@@ -103,6 +103,10 @@ No new product entry point, UI attachment, CLI or application adapter is needed.
   against the same owner limit, including old and new page storage during lazy
   resize. Refuse an unaffordable page operation without parsing its suffix on
   the wrong page. Ordinary terminals do not opt into this ledger.
+- **M1.2h — decoded images.** Bound [Sixel pixel allocations](12-validation-and-proof.md#m12h-decoded-images)
+  per terminal and across the owner. Count both decoder and row storage, even
+  while expanding or copying a row. Distinguish an explicit resize that can
+  discard its candidate from a failure inside a running VT command.
 
 **M1 exit:** both G1 and G2. Any hidden control or required window measurement
 fails the headless test. M2, not M1, is responsible for showing the first frame.

@@ -277,6 +277,27 @@ int wmain(int argc, wchar_t** argv)
         log << session << ' ' << GetCurrentProcessId() << std::endl;
         return log ? 37 : 24;
     }
+    if (role == L"retain image" || role == L"image overflow")
+    {
+        const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+        if (!SetConsoleMode(output, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING | ENABLE_WRAP_AT_EOL_OUTPUT) ||
+            !writeAll(output, "BEFORE\x1b[H\x1bPq~\x1b\\"))
+        {
+            return 45;
+        }
+        if (role == L"image overflow")
+        {
+            const std::string block(4096, 'x');
+            for (int i = 0; i < 64; ++i)
+            {
+                if (!writeAll(output, block))
+                {
+                    return 46;
+                }
+            }
+        }
+        return writeAll(output, "\x1b[HAFTER!") ? 0 : 47;
+    }
     if (role == L"sequence boundary" || role == L"sequence overflow" || role == L"link overflow" || role == L"page switch")
     {
         const auto output = GetStdHandle(STD_OUTPUT_HANDLE);

@@ -41,6 +41,7 @@ namespace winrt::TerminalApp::implementation
         winrt::guid sessionId{};
         uint64_t contentId{};
         uint64_t cells{};
+        uint64_t imageBytes{};
 
         HRESULT STDMETHODCALLTYPE SetCellCharge(const uint64_t next) noexcept override
         {
@@ -62,8 +63,34 @@ namespace winrt::TerminalApp::implementation
             return S_OK;
         }
 
+        HRESULT STDMETHODCALLTYPE AdjustImageBytes(const int64_t delta) noexcept override
+        {
+            const auto guard = ledger->lock.lock_exclusive();
+            auto& usage = ledger->usage;
+            if (delta > 0)
+            {
+                const auto bytes = static_cast<uint64_t>(delta);
+                if (bytes > _imageLimit - imageBytes || bytes > _ownerImageLimit - usage.imageBytes)
+                {
+                    return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA);
+                }
+                imageBytes += bytes;
+                usage.imageBytes += bytes;
+                usage.peakImageBytes = std::max(usage.peakImageBytes, usage.imageBytes);
+            }
+            else
+            {
+                RETURN_HR_IF(E_INVALIDARG, delta < -static_cast<int64_t>(imageBytes));
+                const auto bytes = static_cast<uint64_t>(-delta);
+                imageBytes -= bytes;
+                usage.imageBytes -= bytes;
+            }
+            return S_OK;
+        }
+
         ~IndependentReservation()
         {
+            assert(imageBytes == 0);
             if (cells)
             {
                 if (const auto manager = owner.get())

@@ -58,6 +58,7 @@ namespace TerminalAppUnitTests
         TEST_METHOD(OwnerResizeReservations);
         TEST_METHOD(OwnerSequenceBudget);
         TEST_METHOD(OwnerPageBudget);
+        TEST_METHOD(OwnerImageBudget);
         void _resourceStress(int cycles);
 
         struct Owner
@@ -1158,6 +1159,87 @@ namespace TerminalAppUnitTests
         }
         VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
         VERIFY_ARE_EQUAL(retained + 16800ull, owner.manager->IndependentCharges().peakCells);
+    }
+
+    void HeadlessContentTests::OwnerImageBudget()
+    {
+        using TerminalConnection::DrainStatus;
+        Owner owner;
+        const auto launch = [&](const bool oversized, const bool refused) {
+            Manager::IndependentStart receipt;
+            wil::unique_handle root;
+            wil::shared_event ready;
+            owner.run([&] {
+                const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+                settings->HistorySize(0);
+                receipt = owner.manager->StartIndependent(*settings, recipe(oversized ? L"image overflow" : L"retain image"), 128, oversized ? 128 : 96);
+                VERIFY_ARE_EQUAL(S_OK, receipt.launch.result);
+                const auto content = owner.manager->TryLookupIndependent(receipt.launch.sessionId);
+                ready = finalized(content);
+                VERIFY_SUCCEEDED(content.Core().Connection().as<TerminalConnection::IConptyLaunch>()->DuplicateRootProcess(root.addressof()));
+            });
+            VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 15000));
+            DWORD code{};
+            VERIFY_WIN32_BOOL_SUCCEEDED(GetExitCodeProcess(root.get(), &code));
+            VERIFY_ARE_EQUAL(0u, code);
+            VERIFY_IS_TRUE(ready.wait(10000));
+            owner.run([&] {
+                const auto core = owner.manager->TryLookupIndependent(receipt.launch.sessionId).Core();
+                const auto grid = core.as<Control::IHeadlessControl>();
+                VERIFY_IS_TRUE(core.Connection().as<TerminalConnection::IConptyDrain>()->TransportEnd() == DrainStatus::TransportEof);
+                VERIFY_IS_TRUE(grid->HeadlessDrainStatus() == (refused ? DrainStatus::ImageStorageFailed : DrainStatus::Complete));
+                VERIFY_IS_TRUE(std::wstring_view{ core.ReadBufferTail(1, 128) }.starts_with(refused ? L"BEFORE" : L"AFTER!"));
+                winrt::com_ptr<Control::IFinalScreen> screen;
+                VERIFY_ARE_EQUAL(refused ? HRESULT_FROM_WIN32(ERROR_NO_DATA) : S_OK, grid->GetFinalScreen(screen.put()));
+            });
+            return receipt;
+        };
+        const auto close = [&](const Manager::IndependentStart& receipt) {
+            owner.run([&] { VERIFY_IS_TRUE(owner.manager->CloseIndependent(receipt.launch.sessionId)); });
+            VERIFY_IS_TRUE(receipt.released.wait(8000));
+        };
+        constexpr uint64_t row = 128 * 10 * 20 * 4;
+        constexpr uint64_t retained = row * 96;
+        sampleResources(L"beforeImages", 0);
+        const auto large = launch(true, true);
+        VERIFY_ARE_EQUAL(row * 99, owner.manager->IndependentCharges().imageBytes);
+        close(large);
+        VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().imageBytes);
+        std::vector<Manager::IndependentStart> held;
+        for (size_t i = 1; i <= 6; ++i)
+        {
+            held.push_back(launch(false, false));
+            VERIFY_ARE_EQUAL(retained * i, owner.manager->IndependentCharges().imageBytes);
+        }
+        // The seventh copy fits per terminal, but only 31 RGB rows fit next
+        // to the six retained images and the in-progress indexed raster.
+        sampleResources(L"retainedImages", 6);
+        const auto seventh = launch(false, true);
+        sampleResources(L"refusedImage", 7);
+        VERIFY_ARE_EQUAL(6 * retained + 31 * row, owner.manager->IndependentCharges().imageBytes);
+        VERIFY_ARE_EQUAL(6 * retained + 31 * row + retained / 2, owner.manager->IndependentCharges().peakImageBytes);
+        close(seventh);
+        winrt::com_ptr<Control::IHeadlessControl> borrowed;
+        owner.run([&] {
+            borrowed = owner.manager->TryLookupIndependent(held.back().launch.sessionId).Core().as<Control::IHeadlessControl>();
+            VERIFY_IS_TRUE(owner.manager->CloseIndependent(held.back().launch.sessionId));
+        });
+        VERIFY_IS_FALSE(held.back().released.wait(0));
+        VERIFY_ARE_EQUAL(6 * retained, owner.manager->IndependentCharges().imageBytes);
+        borrowed = nullptr;
+        VERIFY_IS_TRUE(held.back().released.wait(8000));
+        held.pop_back();
+        VERIFY_ARE_EQUAL(5 * retained, owner.manager->IndependentCharges().imageBytes);
+        held.push_back(launch(false, false));
+        for (const auto& receipt : held)
+        {
+            close(receipt);
+        }
+        const auto usage = owner.manager->IndependentCharges();
+        VERIFY_ARE_EQUAL(0ull, usage.imageBytes);
+        VERIFY_ARE_EQUAL(0ull, usage.cells);
+        VERIFY_ARE_EQUAL(0u, usage.records);
+        sampleResources(L"releasedImages", 0);
     }
 
     void HeadlessContentTests::OwnerRejectsBeforeLaunch()

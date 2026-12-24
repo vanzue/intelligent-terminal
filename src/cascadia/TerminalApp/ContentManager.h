@@ -63,6 +63,8 @@ namespace winrt::TerminalApp::implementation
             uint32_t records{};
             uint64_t cells{};
             uint64_t peakCells{};
+            uint64_t imageBytes{};
+            uint64_t peakImageBytes{};
         };
         IndependentStart StartIndependent(const Microsoft::Terminal::Control::IControlSettings& settings,
                                           const Windows::Foundation::Collections::ValueSet& recipe,
@@ -336,6 +338,8 @@ namespace winrt::TerminalApp::implementation
         };
         std::shared_ptr<IndependentLedger> _independentLedger{ std::make_shared<IndependentLedger>() };
         static constexpr uint64_t _cellLimit = 16ull * 1024 * 1024;
+        static constexpr uint64_t _imageLimit = 16ull * 1024 * 1024;
+        static constexpr uint64_t _ownerImageLimit = 64ull * 1024 * 1024;
         static constexpr uint32_t _recordLimit = 16;
         uint32_t _retentionMs{ 10 * 60 * 1000 };
         Windows::System::DispatcherQueueTimer _retentionTimer{ nullptr };

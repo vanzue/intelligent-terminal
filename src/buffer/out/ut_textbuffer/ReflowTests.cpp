@@ -796,6 +796,54 @@ class ReflowTests
         VERIFY_ARE_EQUAL(0u, buffer.RegisterHyperlink(L"still full", {}));
     }
 
+    TEST_METHOD(ManagedImageSliceGrowth)
+    {
+        const auto account = std::make_shared<ImageBudget>();
+        int64_t limit = 800;
+        int64_t used = 0;
+        int64_t peak = 0;
+        account->adjust = [&](const int64_t delta) noexcept -> HRESULT {
+            if (delta > limit - used)
+            {
+                return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA);
+            }
+            used += delta;
+            peak = std::max(peak, used);
+            return S_OK;
+        };
+        {
+            TextBuffer buffer{ til::size{ 10, 3 }, TextAttribute{}, 0, false, &renderer };
+            auto& source = buffer.GetMutableRowByOffset(0);
+            auto& target = buffer.GetMutableRowByOffset(1);
+            auto image = source.SetImageSlice(std::make_unique<ImageSlice>(til::size{ 10, 20 }, account));
+            image->MutablePixels(3, 4)->rgbRed = 42;
+            VERIFY_ARE_EQUAL(800ll, used);
+            // A failed copy cannot leave an empty slice attached to a row.
+            VERIFY_THROWS(ImageSlice::CopyCells(source, 3, target, 1, 2), wil::ResultException);
+            VERIFY_IS_NULL(target.GetImageSlice());
+            VERIFY_ARE_EQUAL(800ll, used);
+            limit = 3199;
+            VERIFY_THROWS(image->MutablePixels(1, 2), wil::ResultException);
+            VERIFY_ARE_EQUAL(3, image->ColumnOffset());
+            VERIFY_ARE_EQUAL(10, image->PixelWidth());
+            VERIFY_ARE_EQUAL(42, static_cast<int>(image->Pixels(3)->rgbRed));
+            VERIFY_ARE_EQUAL(800ll, used);
+            limit = 3200;
+            image->MutablePixels(1, 2)->rgbBlue = 17;
+            VERIFY_ARE_EQUAL(3200ll, peak);
+            VERIFY_ARE_EQUAL(2400ll, used);
+            VERIFY_ARE_EQUAL(42, static_cast<int>(image->Pixels(3)->rgbRed));
+            ImageSlice::CopyCells(source, 3, target, 1, 2);
+            VERIFY_ARE_EQUAL(3200ll, used);
+            VERIFY_ARE_EQUAL(42, static_cast<int>(target.GetImageSlice()->Pixels(1)->rgbRed));
+            ImageSlice::EraseCells(source, 1, 2);
+            VERIFY_ARE_EQUAL(3200ll, used); // Erasing pixels is not freeing the array.
+            ImageSlice::EraseCells(source, 1, 4);
+            VERIFY_ARE_EQUAL(800ll, used);
+        }
+        VERIFY_ARE_EQUAL(0ll, used);
+    }
+
     TEST_METHOD(TestReflowCases)
     {
         BEGIN_TEST_METHOD_PROPERTIES()

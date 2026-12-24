@@ -13,6 +13,7 @@ param(
     [switch] $ReaderFailure,
     [switch] $Soak,
     [switch] $ReflowSoak,
+    [switch] $ImageSoak,
     [switch] $SkipBuild
 )
 
@@ -23,9 +24,9 @@ if ($platform -notin 'arm64', 'x64') {
 }
 $root = (Resolve-Path "$PSScriptRoot\..\..\..").Path
 $build = Join-Path $root "bin\$platform\$Configuration"
-$modes = @($ReaderFailure, $Soak, $ReflowSoak | Where-Object { $_ })
+$modes = @($ReaderFailure, $Soak, $ReflowSoak, $ImageSoak | Where-Object { $_ })
 if ($modes.Count -gt 1 -or ($modes.Count -and -not $Owner)) {
-    throw 'Use -Owner with at most one of -ReaderFailure, -Soak and -ReflowSoak.'
+    throw 'Use -Owner with at most one of -ReaderFailure, -Soak, -ReflowSoak and -ImageSoak.'
 }
 $connection = 'TerminalConnection'
 $testOptions = @('/runIgnoredTests')
@@ -37,7 +38,7 @@ if ($Owner) {
     $filter = '*HeadlessContentTests::*'
     $expected = 'OrdinaryContent', 'OwnerRetainsFastExit', 'OwnerRejectsBeforeLaunch', 'OwnerClosesDuringOutput', 'OwnerRecordLimit',
         'OwnerAutomaticExpiry', 'OwnerPressureOrder', 'OwnerClosesDuringObserver', 'OwnerResourceStress', 'OwnerQuitBarrier', 'OwnerResizeReservations',
-        'OwnerRecoveryAdmission', 'IconRegistrationFailure', 'OwnerSequenceBudget', 'OwnerPageBudget'
+        'OwnerRecoveryAdmission', 'IconRegistrationFailure', 'OwnerSequenceBudget', 'OwnerPageBudget', 'OwnerImageBudget'
     if ($ReaderFailure) {
         $connection = 'HeadlessReaderFailure'
         $expected = 'OwnerReaderFailure'
@@ -45,9 +46,9 @@ if ($Owner) {
     } elseif ($Soak) {
         $expected = 'OwnerResourceSoak'
         $filter = "*HeadlessContentTests::$expected"
-    } elseif ($ReflowSoak) {
+    } elseif ($ReflowSoak -or $ImageSoak) {
         # Unlike -Repeat, loop inside one test host so growth remains visible.
-        $expected = 'OwnerResizeReservations'
+        $expected = if ($ImageSoak) { 'OwnerImageBudget' } else { 'OwnerResizeReservations' }
         $filter = "*HeadlessContentTests::$expected"
         $passes = 12
         $testOptions = @('/testMode:Loop', "/loopTest:$passes")
