@@ -62,6 +62,7 @@ namespace winrt::TerminalApp::implementation
         {
             uint32_t records{};
             uint64_t cells{};
+            uint64_t peakCells{};
         };
         IndependentStart StartIndependent(const Microsoft::Terminal::Control::IControlSettings& settings,
                                           const Windows::Foundation::Collections::ValueSet& recipe,
@@ -323,7 +324,15 @@ namespace winrt::TerminalApp::implementation
         // Only _content owns the control. The address stays reserved during
         // teardown, even after removal from all lookups.
         std::unordered_map<winrt::guid, IndependentSlot> _independent;
-        IndependentUsage _independentCharges;
+        // Buffer switches happen on the parser thread. Never take the content
+        // registry lock from inside Terminal::UserResize or a VT dispatch.
+        struct IndependentLedger
+        {
+            wil::srwlock lock;
+            IndependentUsage usage;
+        };
+        std::shared_ptr<IndependentLedger> _independentLedger{ std::make_shared<IndependentLedger>() };
+        static constexpr uint64_t _cellLimit = 16ull * 1024 * 1024;
         static constexpr uint32_t _recordLimit = 16;
         uint32_t _retentionMs{ 10 * 60 * 1000 };
         Windows::System::DispatcherQueueTimer _retentionTimer{ nullptr };

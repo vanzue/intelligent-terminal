@@ -84,6 +84,12 @@ No new product entry point, UI attachment, CLI or application adapter is needed.
   exercises the [owner policy](08-system-architecture.md) with a real window,
   a fixed native counter and a local management list. This is not a general
   launch UI or a substitute for the M3 protocol and authorization gate.
+- **M1.2d — resize and deferred reflow.** The [native budget test](12-validation-and-proof.md#m12d-deferred-reflow)
+  changes the live alternate grid, supersedes its pending main size, checks
+  admission during the overlap, and measures reflow and cancellation. This is
+  an owner-serialized grid operation, not a user resize command or a view.
+  Still qualify loss of the local recovery route and bound variable payloads
+  before broadening admission.
 
 **M1 exit:** both G1 and G2. Any hidden control or required window measurement
 fails the headless test. M2, not M1, is responsible for showing the first frame.

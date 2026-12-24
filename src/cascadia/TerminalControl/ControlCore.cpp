@@ -245,7 +245,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             // Bound replies deferred across output callbacks while waiting for
             // the writer. Fail the stream rather than sending partial sequences.
             constexpr size_t maxDeferredChars = 64 * 1024;
-            if ((_responseState != State::Connected || _writingResponses) &&
+            if ((_responseState != State::Connected || _writingResponses || _resizingGrid) &&
                 (wstr.size() > maxDeferredChars || _pendingResponses.size() > maxDeferredChars - wstr.size()))
             {
                 _responseState = State::Failed;
@@ -786,6 +786,13 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             return false;
         }
 
+        if (_reservation)
+        {
+            // Negotiate the quota capability before creating or starting the
+            // grid. The callback touches only the shared capacity ledger.
+            const auto budget = _reservation.as<::Microsoft::Terminal::IHeadlessBudget>();
+            _terminal->SetBufferBudget([budget](uint64_t charge) noexcept { return budget->SetCellCharge(charge); });
+        }
         auto observers = std::make_shared<HeadlessVtQueue>(_reservation);
         _initializeGridUnderLock(cells, history);
         _headlessVt = std::move(observers);
@@ -794,6 +801,71 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         return true;
     }
 
+    HRESULT STDMETHODCALLTYPE ControlCore::ResizeGrid(const uint32_t columns, const uint32_t rows) noexcept
+    try
+    {
+        RETURN_HR_IF(E_INVALIDARG, !columns || columns > SHRT_MAX || !rows || rows > SHRT_MAX);
+        const til::size target{ gsl::narrow_cast<int>(columns), gsl::narrow_cast<int>(rows) };
+        const auto lock = _terminal->LockForWriting();
+        RETURN_HR_IF(RO_E_CLOSED, _closing.load() || _finalizedAtMs.load());
+        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, !_reservation || !_headlessVt || _renderEngine || !_connection);
+        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), _resizingGrid || _writingResponses);
+        const auto source = _connection;
+        const auto generation = _connectionGeneration.load();
+        const auto drain = source.as<TerminalConnection::IConptyDrain>();
+        // TransportEnd can precede StateChanged, including while its handler
+        // is waiting for this very lock. Never resize an already ended stream.
+        const auto live = [&] {
+            using State = TerminalConnection::ConnectionState;
+            using Status = TerminalConnection::DrainStatus;
+            return !_closing.load() && _responseState == State::Connected && source.State() == State::Connected &&
+                   _drainStatus.load() == Status::Pending && drain->TransportEnd() == Status::Pending;
+        };
+        RETURN_HR_IF(RO_E_CLOSED, !live());
+        const auto previous = _terminal->GetBufferAndViewport().viewport;
+        const auto result = _terminal->UserResize(target);
+        if (result != S_OK && _terminal->GetBufferAndViewport().viewport == previous)
+        {
+            return result; // Includes no-op and pre-allocation quota rejection.
+        }
+
+        // Resizing the grid is irreversible. Never try to undo reflow with a
+        // second resize. Preserve the new charge and fail closed if the signal
+        // cannot be submitted or the stream ended during the handoff.
+        _resizingGrid = true;
+        HRESULT signal = result;
+        {
+            const auto suspension = _terminal->SuspendLock();
+            try
+            {
+                if (SUCCEEDED(result))
+                {
+                    source.Resize(rows, columns);
+                }
+            }
+            catch (...)
+            {
+                signal = wil::ResultFromCaughtException();
+            }
+        }
+        _resizingGrid = false;
+        RETURN_HR_IF(RO_E_CLOSED, generation != _connectionGeneration.load() || _finalizedAtMs.load());
+        if (FAILED(signal) || !live())
+        {
+            _responseState = TerminalConnection::ConnectionState::Failed;
+            _pendingResponses.clear();
+            _drainStatus.store(TerminalConnection::DrainStatus::DeliveryFailed);
+            return FAILED(signal) ? signal : RO_E_CLOSED;
+        }
+        if (!_pendingResponses.empty())
+        {
+            const auto suspension = _terminal->SuspendLock();
+            _flushResponses(source, generation);
+        }
+        return S_OK;
+    }
+    CATCH_RETURN()
+
     void ControlCore::_sealHeadlessUnderLock(const TerminalConnection::ITerminalConnection& source, const bool repliesPending) noexcept
     {
         // A closed connection (even a zero exit code) is not evidence that all
@@ -801,7 +873,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         using Status = TerminalConnection::DrainStatus;
         const auto drain = source.try_as<TerminalConnection::IConptyDrain>();
         auto end = drain ? drain->TransportEnd() : Status::Unverified;
-        if (_drainStatus.load() == Status::DeliveryFailed)
+        if (_resizingGrid || FAILED(_terminal->BufferFailure()) || _drainStatus.load() == Status::DeliveryFailed)
         {
             end = Status::DeliveryFailed;
         }
@@ -973,7 +1045,12 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     // - <none>
     void ControlCore::_sendInputToConnection(std::wstring_view wstr)
     {
-        THROW_HR_IF(RO_E_CLOSED, _reservation && _finalizedAtMs.load());
+        if (_reservation)
+        {
+            const auto lock = _terminal->LockForReading();
+            THROW_HR_IF(RO_E_CLOSED, _closing.load() || _finalizedAtMs.load() || _drainStatus.load() != TerminalConnection::DrainStatus::Pending);
+            THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), _resizingGrid);
+        }
         if (_connection)
         {
             _connection.WriteInput(winrt_wstring_to_array_view(wstr));
@@ -2855,7 +2932,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     void ControlCore::_flushResponses(const TerminalConnection::ITerminalConnection& source, const uint64_t generation)
     {
         const auto lock = _terminal->LockForWriting();
-        if (_connectionGeneration.load() != generation || _writingResponses)
+        if (_connectionGeneration.load() != generation || _writingResponses || _resizingGrid)
         {
             return;
         }
@@ -2903,7 +2980,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             bool hasResponses = false;
             {
                 const auto lock = _terminal->LockForWriting();
-                if (!source || _connectionGeneration.load() != generation || _finalizedAtMs.load())
+                if (!source || _connectionGeneration.load() != generation || _finalizedAtMs.load() ||
+                    (_reservation && _drainStatus.load() == TerminalConnection::DrainStatus::DeliveryFailed))
                 {
                     return;
                 }
@@ -2925,6 +3003,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                     });
                 });
                 _terminal->Write(winrt_array_to_wstring_view(str));
+                THROW_IF_FAILED(_terminal->BufferFailure());
                 if (observers)
                 {
                     ++_outputRevision;
@@ -2994,6 +3073,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                 {
                     _headlessVt->Disconnect(); // An uncommitted batch cannot be overtaken.
                 }
+                _responseState = TerminalConnection::ConnectionState::Failed;
+                _pendingResponses.clear();
                 _drainStatus.store(TerminalConnection::DrainStatus::DeliveryFailed);
             }
         }

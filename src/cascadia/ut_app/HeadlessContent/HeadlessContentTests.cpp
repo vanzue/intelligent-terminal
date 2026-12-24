@@ -6,6 +6,7 @@
 #include "../../TerminalApp/ContentManager.h"
 #include "../../inc/IndependentHost.h"
 #include "../../TerminalControl/HeadlessControl.h"
+#include "../../TerminalControl/HeadlessResize.h"
 #include "../../TerminalConnection/ConptyLaunch.h"
 #include <fstream>
 #include <psapi.h>
@@ -51,6 +52,7 @@ namespace TerminalAppUnitTests
         TEST_METHOD(OwnerResourceSoak);
         TEST_METHOD(OwnerReaderFailure);
         TEST_METHOD(OwnerQuitBarrier);
+        TEST_METHOD(OwnerResizeReservations);
         void _resourceStress(int cycles);
 
         struct Owner
@@ -121,6 +123,7 @@ namespace TerminalAppUnitTests
         struct ResourceSample
         {
             SIZE_T privateBytes{};
+            SIZE_T workingSet{};
             DWORD handles{};
             uint32_t threads{};
         };
@@ -143,9 +146,12 @@ namespace TerminalAppUnitTests
             {
                 threads += thread.th32OwnerProcessID == GetCurrentProcessId();
             } while (Thread32Next(snapshot.get(), &thread));
-            const auto sample = fmt::format(L"OwnerResources cycle={} phase={} private={} workingSet={} handles={} threads={}", cycle, phase, memory.PrivateUsage, memory.WorkingSetSize, handles, threads);
-            WEX::Logging::Log::Comment(sample.c_str());
-            return { memory.PrivateUsage, handles, threads };
+            if (phase)
+            {
+                const auto sample = fmt::format(L"OwnerResources cycle={} phase={} private={} workingSet={} handles={} threads={}", cycle, phase, memory.PrivateUsage, memory.WorkingSetSize, handles, threads);
+                WEX::Logging::Log::Comment(sample.c_str());
+            }
+            return { memory.PrivateUsage, memory.WorkingSetSize, handles, threads };
         }
 
         static winrt::Windows::Foundation::Collections::ValueSet recipe(const winrt::hstring& role)
@@ -754,6 +760,171 @@ namespace TerminalAppUnitTests
             const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
             VERIFY_THROWS(idle.manager->StartIndependent(*settings, recipe(L"fast exit"), 120, 40), wil::ResultException);
         });
+    }
+
+    void HeadlessContentTests::OwnerResizeReservations()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:2:00")
+        END_TEST_METHOD_PROPERTIES()
+        for (const auto cancel : { false, true })
+        {
+            Owner owner;
+            const auto nonce = ::Microsoft::Console::Utils::GuidToPlainString(::Microsoft::Console::Utils::CreateGuid());
+            const auto prefix = L"Local\\WT.Grid." + nonce;
+            wil::unique_event ack;
+            wil::unique_event resume;
+            ack.create(wil::EventOptions::None, (prefix + L".ack").c_str());
+            resume.create(wil::EventOptions::None, (prefix + L".resume").c_str());
+            Manager::IndependentStart first;
+            Manager::IndependentStart second;
+            wil::unique_handle root;
+            wil::shared_event ready;
+            winrt::com_ptr<Control::IHeadlessResize> grid;
+            const auto cleanup = wil::scope_exit([&]() noexcept {
+                resume.SetEvent();
+                try
+                {
+                    owner.run([&] {
+                        owner.manager->CloseIndependent(first.launch.sessionId);
+                        owner.manager->CloseIndependent(second.launch.sessionId);
+                    });
+                }
+                CATCH_LOG();
+                if (root)
+                {
+                    WaitForSingleObject(root.get(), 5000);
+                }
+            });
+            owner.run([&] {
+                const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+                settings->HistorySize(10000);
+                const auto launch = recipe(L"resize fixture");
+                const winrt::hstring environment[]{ winrt::hstring{ L"GRID_OWNER_BARRIER=" + nonce } };
+                launch.Insert(L"nativeEnvironment", winrt::Windows::Foundation::PropertyValue::CreateStringArray(environment));
+                first = owner.manager->StartIndependent(*settings, launch, 1000, 40);
+                VERIFY_ARE_EQUAL(S_OK, first.launch.result);
+                const auto content = owner.manager->TryLookupIndependent(first.launch.sessionId);
+                const auto core = content.Core();
+                ready = finalized(content);
+                VERIFY_SUCCEEDED(core.Connection().as<TerminalConnection::IConptyLaunch>()->DuplicateRootProcess(root.addressof()));
+                grid = core.try_as<Control::IHeadlessResize>();
+            });
+            VERIFY_IS_TRUE(static_cast<bool>(grid));
+            const auto waitForClient = [&](const bool measure = false) {
+                const HANDLE waits[]{ ack.get(), root.get() };
+                const auto start = GetTickCount64();
+                ResourceSample peak{};
+                uint32_t count = 0;
+                DWORD result;
+                while ((result = WaitForMultipleObjects(2, waits, FALSE, measure ? 1 : 15000)) == WAIT_TIMEOUT && measure && GetTickCount64() - start < 15000)
+                {
+                    // Sampling never unlocks the barrier. Only the client's
+                    // next CPR proves the reader has completed the main reflow.
+                    const auto sample = sampleResources(nullptr, 0);
+                    peak.privateBytes = std::max(peak.privateBytes, sample.privateBytes);
+                    peak.workingSet = std::max(peak.workingSet, sample.workingSet);
+                    peak.handles = std::max(peak.handles, sample.handles);
+                    peak.threads = std::max(peak.threads, sample.threads);
+                    ++count;
+                }
+                VERIFY_ARE_EQUAL(WAIT_OBJECT_0, result);
+                if (measure)
+                {
+                    const auto log = fmt::format(L"ReflowInterval samples={} private={} workingSet={} handles={} threads={}", count, peak.privateBytes, peak.workingSet, peak.handles, peak.threads);
+                    WEX::Logging::Log::Comment(log.c_str());
+                }
+            };
+            waitForClient(); // The native client received its CPR after entering alt.
+            VERIFY_ARE_EQUAL(10080000ull, owner.manager->IndependentCharges().cells);
+            sampleResources(L"alt", cancel);
+            VERIFY_ARE_EQUAL(S_FALSE, grid->ResizeGrid(1000, 40));
+            VERIFY_ARE_EQUAL(E_INVALIDARG, grid->ResizeGrid(80, 22768));
+            VERIFY_ARE_EQUAL(E_INVALIDARG, grid->ResizeGrid(UINT32_MAX, 1));
+            const auto resizeAlt = [&](const uint32_t width) {
+                VERIFY_ARE_EQUAL(S_OK, grid->ResizeGrid(width, 40));
+                resume.SetEvent();
+                waitForClient();
+                VERIFY_ARE_EQUAL(10040000ull + width * 10080ull, owner.manager->IndependentCharges().cells);
+            };
+            resizeAlt(100);
+            constexpr auto quota = HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA);
+            const auto competitor = [&] {
+                const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+                settings->HistorySize(10000);
+                return owner.manager->StartIndependent(*settings, recipe(L"fast exit"), 1000, 40);
+            };
+            owner.run([&] {
+                VERIFY_THROWS_SPECIFIC(competitor(), wil::ResultException, [](const wil::ResultException& e) { return e.GetErrorCode() == quota; });
+            });
+            VERIFY_ARE_EQUAL(11048000ull, owner.manager->IndependentCharges().cells);
+            VERIFY_ARE_EQUAL(11088000ull, owner.manager->IndependentCharges().peakCells);
+            sampleResources(L"pending", cancel);
+            if (!cancel)
+            {
+                resizeAlt(500);
+                resizeAlt(600); // Fits only if the superseded promise is exchanged.
+                VERIFY_ARE_EQUAL(quota, grid->ResizeGrid(700, 40));
+                VERIFY_ARE_EQUAL(16088000ull, owner.manager->IndependentCharges().cells);
+                VERIFY_ARE_EQUAL(16108000ull, owner.manager->IndependentCharges().peakCells);
+                sampleResources(L"superseded", cancel);
+                resizeAlt(100);
+                resume.SetEvent(); // Exit alt and reflow the old primary.
+                waitForClient(true);
+                VERIFY_ARE_EQUAL(1008000ull, owner.manager->IndependentCharges().cells);
+                sampleResources(L"reflowed", cancel);
+                owner.run([&] {
+                    const auto core = owner.manager->TryLookupIndependent(first.launch.sessionId).Core();
+                    const auto marker = L"ROW-42:e" + std::wstring(32, L'\u0301') + L"\u4e2dlink";
+                    VERIFY_IS_TRUE(std::wstring_view{ core.ReadBufferTail(4, 4096) }.find(marker) != std::wstring_view::npos);
+                });
+                wil::shared_event otherReady;
+                owner.run([&] {
+                    second = competitor();
+                    VERIFY_ARE_EQUAL(S_OK, second.launch.result);
+                    otherReady = finalized(owner.manager->TryLookupIndependent(second.launch.sessionId));
+                });
+                VERIFY_IS_TRUE(otherReady.wait(8000));
+                VERIFY_ARE_EQUAL(11088000ull, owner.manager->IndependentCharges().cells);
+                VERIFY_ARE_EQUAL(quota, grid->ResizeGrid(1000, 40));
+                VERIFY_ARE_EQUAL(11088000ull, owner.manager->IndependentCharges().cells);
+                sampleResources(L"deniedGrowth", cancel);
+                owner.run([&] { VERIFY_IS_TRUE(owner.manager->CloseIndependent(second.launch.sessionId)); });
+                VERIFY_IS_TRUE(second.released.wait(8000));
+                VERIFY_ARE_EQUAL(S_OK, grid->ResizeGrid(1000, 40));
+                VERIFY_ARE_EQUAL(10080000ull, owner.manager->IndependentCharges().cells);
+                resume.SetEvent();
+                VERIFY_IS_TRUE(ready.wait(15000));
+                VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 5000));
+                DWORD code{};
+                VERIFY_WIN32_BOOL_SUCCEEDED(GetExitCodeProcess(root.get(), &code));
+                VERIFY_ARE_EQUAL(0u, code);
+                VERIFY_ARE_EQUAL(RO_E_CLOSED, grid->ResizeGrid(200, 40));
+                owner.run([&] {
+                    winrt::com_ptr<Control::IFinalScreen> screen;
+                    VERIFY_SUCCEEDED(owner.manager->GetIndependentFinalScreen(first.launch.sessionId, screen.put()));
+                    Control::FinalScreenInfo info;
+                    VERIFY_SUCCEEDED(screen->GetInfo(&info));
+                    VERIFY_ARE_EQUAL(1000u, info.columns);
+                    VERIFY_IS_TRUE(info.primary && info.sessionId == first.launch.sessionId && info.drain == TerminalConnection::DrainStatus::Complete);
+                    uint32_t offsets[1001]{};
+                    uint32_t readable{};
+                    BOOL wrapped{};
+                    wil::unique_any<HSTRING, decltype(&::WindowsDeleteString), ::WindowsDeleteString> text;
+                    VERIFY_SUCCEEDED(screen->ReadRow(0, 1001, offsets, &readable, &wrapped, text.addressof()));
+                    VERIFY_IS_TRUE(std::wstring_view{ WindowsGetStringRawBuffer(text.get(), nullptr) }.starts_with(L"RESIZED-42"));
+                });
+            }
+            owner.run([&] { VERIFY_IS_TRUE(owner.manager->CloseIndependent(first.launch.sessionId)); });
+            VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 8000));
+            VERIFY_IS_FALSE(first.released.wait(0));
+            VERIFY_ARE_EQUAL(cancel ? 11048000ull : 10080000ull, owner.manager->IndependentCharges().cells);
+            grid = nullptr;
+            VERIFY_IS_TRUE(first.released.wait(8000));
+            VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
+            VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
+            sampleResources(L"resizeReleased", cancel);
+        }
     }
 
     void HeadlessContentTests::OwnerRejectsBeforeLaunch()

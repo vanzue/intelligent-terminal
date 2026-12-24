@@ -50,6 +50,10 @@ namespace ControlUnitTests
         void Resize(uint32_t rows, uint32_t columns)
         {
             ++resizes;
+            if (auto callback = std::exchange(onResize, {}))
+            {
+                callback();
+            }
             size = { gsl::narrow<int>(columns), gsl::narrow<int>(rows) };
         }
         void Close()
@@ -90,6 +94,7 @@ namespace ControlUnitTests
         til::size size{};
         til::size startSize{};
         std::function<void()> onWrite;
+        std::function<void()> onResize;
         std::wstring input;
         til::event<TerminalConnection::TerminalOutputHandler> TerminalOutput;
         til::typed_event<TerminalConnection::ITerminalConnection, IInspectable> StateChanged;
@@ -101,6 +106,24 @@ namespace ControlUnitTests
     namespace
     {
         using namespace ::Microsoft::Console::Render;
+
+        struct RecordingBudget : winrt::implements<RecordingBudget, ::Microsoft::Terminal::IHeadlessBudget>
+        {
+            uint64_t cells{ 12000 };
+            uint64_t limit{ 12000 };
+            uint64_t peak{ 12000 };
+
+            HRESULT STDMETHODCALLTYPE SetCellCharge(uint64_t value) noexcept override
+            {
+                if (value > limit)
+                {
+                    return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA);
+                }
+                cells = value;
+                peak = std::max(peak, value);
+                return S_OK;
+            }
+        };
 
         // Record the engine handoff, not the parser's working font buffer.
         class RecordingFontEngine final : public RenderEngineBase
@@ -182,6 +205,9 @@ namespace ControlUnitTests
         TEST_METHOD(HeadlessFinalScreen);
         TEST_METHOD(HeadlessFinalScreenBoundaries);
         TEST_METHOD(HeadlessFinalScreenLimit);
+        TEST_METHOD(HeadlessResizeSignal);
+        TEST_METHOD(HeadlessResizeEndBarrier);
+        TEST_METHOD(HeadlessAlternateBudget);
         TEST_METHOD(NativeConptyProjectedGrid);
         TEST_METHOD(NativeConptyInvalidLaunch);
         TEST_METHOD(NativeConptyFastExit);
@@ -1360,6 +1386,150 @@ namespace ControlUnitTests
         VERIFY_SUCCEEDED(screen->ReadRow(2, 6, offsets, &readable, &wrapped, text.addressof()));
         VERIFY_IS_FALSE(wrapped);
         VERIFY_IS_TRUE(std::wstring_view{ WindowsGetStringRawBuffer(text.get(), nullptr) } == L"     ");
+    }
+
+    void ControlCoreTests::HeadlessResizeSignal()
+    {
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(20);
+        const auto conn = winrt::make_self<RecordingConnection>();
+        const auto core = createCore(*settings, *conn);
+        const auto budget = winrt::make_self<RecordingBudget>();
+        VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+        VERIFY_ARE_EQUAL(RO_E_CLOSED, core->ResizeGrid(80, 25)); // An unverified transport is not live.
+        conn->transportEnd = TerminalConnection::DrainStatus::Pending;
+        budget->limit = 12799; // Old primary (7200) plus the new pair (5600).
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA), core->ResizeGrid(80, 25));
+        VERIFY_ARE_EQUAL(12000ull, budget->cells);
+        VERIFY_ARE_EQUAL(1, conn->resizes);
+        VERIFY_ARE_EQUAL(S_FALSE, core->ResizeGrid(120, 40));
+        budget->limit = 12800;
+        bool early = false;
+        HRESULT nested{};
+        HRESULT input{};
+        conn->onResize = [&] {
+            nested = core->ResizeGrid(80, 25);
+            try
+            {
+                core->SendInput(L"stale");
+            }
+            catch (...)
+            {
+                input = wil::ResultFromCaughtException();
+            }
+            conn->Emit(L"\x1b[2;7H\x1b[6n");
+            early = !conn->input.empty();
+        };
+        VERIFY_ARE_EQUAL(S_OK, core->ResizeGrid(80, 25));
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_BUSY), nested);
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_BUSY), input);
+        VERIFY_IS_FALSE(early);
+        VERIFY_ARE_EQUAL(std::wstring{ L"\x1b[2;7R" }, conn->input);
+        VERIFY_ARE_EQUAL(5600ull, budget->cells);
+        VERIFY_ARE_EQUAL(12800ull, budget->peak);
+        conn->onResize = [] { winrt::throw_hresult(E_ABORT); };
+        VERIFY_ARE_EQUAL(E_ABORT, core->ResizeGrid(90, 25));
+        VERIFY_ARE_EQUAL(6300ull, budget->cells); // Local grid changed; no fake rollback.
+        VERIFY_ARE_EQUAL(80, conn->size.width);
+        VERIFY_FAILED(core->ResizeGrid(80, 25));
+        VERIFY_THROWS(core->SendInput(L"late"), wil::ResultException);
+        conn->transportEnd = TerminalConnection::DrainStatus::TransportEof;
+        conn->Exit();
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == TerminalConnection::DrainStatus::DeliveryFailed);
+        winrt::com_ptr<Control::IFinalScreen> screen;
+        VERIFY_FAILED(core->GetFinalScreen(screen.put()));
+    }
+
+    void ControlCoreTests::HeadlessResizeEndBarrier()
+    {
+        using TerminalConnection::DrainStatus;
+        for (const auto before : { true, false })
+        {
+            const auto settings = winrt::make_self<MockControlSettings>();
+            settings->HistorySize(20);
+            const auto conn = winrt::make_self<RecordingConnection>();
+            const auto core = createCore(*settings, *conn);
+            const auto budget = winrt::make_self<RecordingBudget>();
+            budget->limit = 12800;
+            VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+            VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+            if (before)
+            {
+                // The transport publishes its result before StateChanged.
+                // A final stream must never be reflowed in this interval.
+                conn->transportEnd = DrainStatus::TransportEof;
+            }
+            else
+            {
+                conn->transportEnd = DrainStatus::Pending;
+                conn->onResize = [&] {
+                    conn->transportEnd = DrainStatus::TransportEof;
+                    conn->Exit();
+                };
+            }
+            VERIFY_ARE_EQUAL(RO_E_CLOSED, core->ResizeGrid(80, 25));
+            winrt::com_ptr<Control::IFinalScreen> screen;
+            if (before)
+            {
+                VERIFY_ARE_EQUAL(1, conn->resizes);
+                VERIFY_ARE_EQUAL(12000ull, budget->cells);
+                conn->Exit();
+                VERIFY_SUCCEEDED(core->GetFinalScreen(screen.put()));
+                Control::FinalScreenInfo info;
+                VERIFY_SUCCEEDED(screen->GetInfo(&info));
+                VERIFY_ARE_EQUAL(120u, info.columns);
+                VERIFY_ARE_EQUAL(40u, info.rows);
+                VERIFY_IS_TRUE(info.drain == DrainStatus::Complete);
+            }
+            else
+            {
+                VERIFY_ARE_EQUAL(2, conn->resizes);
+                VERIFY_ARE_EQUAL(5600ull, budget->cells);
+                VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::DeliveryFailed);
+                VERIFY_FAILED(core->GetFinalScreen(screen.put()));
+            }
+        }
+    }
+
+    void ControlCoreTests::HeadlessAlternateBudget()
+    {
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(20);
+        const auto conn = winrt::make_self<RecordingConnection>();
+        const auto core = createCore(*settings, *conn);
+        const auto budget = winrt::make_self<RecordingBudget>();
+        VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+        conn->transportEnd = TerminalConnection::DrainStatus::Pending;
+        conn->Emit(L"\x1b[39;110H\x1b[?1049h");
+        budget->limit = 17599;
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA), core->ResizeGrid(80, 25));
+        VERIFY_ARE_EQUAL(12000ull, budget->cells);
+        budget->limit = 17600;
+        VERIFY_ARE_EQUAL(S_OK, core->ResizeGrid(80, 25));
+        VERIFY_ARE_EQUAL(17600ull, budget->peak);
+        VERIFY_ARE_EQUAL(12800ull, budget->cells);
+        budget->limit = 14000;
+        VERIFY_ARE_EQUAL(S_OK, core->ResizeGrid(120, 40)); // Back to the resident primary; cancel its replacement.
+        VERIFY_ARE_EQUAL(12000ull, budget->cells);
+        budget->limit = 17600;
+        VERIFY_ARE_EQUAL(S_OK, core->ResizeGrid(80, 25));
+        budget->peak = 0;
+        budget->limit = 14800;
+        conn->Emit(L"\x1b[?1049h\x1b[1;99H\x1b[6n");
+        VERIFY_ARE_EQUAL(14800ull, budget->peak); // Both alternates coexist during replacement.
+        VERIFY_ARE_EQUAL(12800ull, budget->cells);
+        VERIFY_ARE_EQUAL(std::wstring{ L"\x1b[1;80R" }, conn->input);
+        budget->limit = budget->cells;
+        conn->Emit(L"\x1b[?1049l\x1b[?1049h"); // Same parse batch. Do not charge the deferred main twice.
+        VERIFY_ARE_EQUAL(5600ull, budget->cells);
+        budget->limit = budget->cells;
+        conn->Emit(L"\x1b[?1049h"); // No space for an overlapping second alternate.
+        VERIFY_ARE_EQUAL(5600ull, budget->cells);
+        conn->transportEnd = TerminalConnection::DrainStatus::TransportEof;
+        conn->Exit();
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == TerminalConnection::DrainStatus::DeliveryFailed);
     }
 
     void ControlCoreTests::HeadlessFinalScreenLimit()

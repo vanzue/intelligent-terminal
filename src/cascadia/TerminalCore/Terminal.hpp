@@ -201,6 +201,10 @@ public:
     [[nodiscard]] ::Microsoft::Console::VirtualTerminal::TerminalInput::OutputType FocusChanged(const bool focused) override;
 
     [[nodiscard]] HRESULT UserResize(const til::size viewportSize) noexcept override;
+    // Optional logical capacity gate. The callback runs under the terminal
+    // lock and must never perform I/O or call into the presentation layer.
+    void SetBufferBudget(std::function<HRESULT(uint64_t)> exchange) noexcept;
+    HRESULT BufferFailure() const noexcept { return _bufferFailure; }
     void UserScrollViewport(const int viewTop) override;
     int GetScrollOffset() noexcept override;
 
@@ -447,6 +451,10 @@ private:
 
     til::size _altBufferSize;
     std::optional<til::size> _deferredResize;
+    std::function<HRESULT(uint64_t)> _exchangeCells;
+    HRESULT _bufferFailure{ S_OK };
+    uint64_t _reservedCells() const noexcept;
+    HRESULT _reserveResize(til::size target) const noexcept;
 
     // _scrollOffset is the number of lines above the viewport that are currently visible
     // If _scrollOffset is 0, then the visible region of the buffer is the viewport.

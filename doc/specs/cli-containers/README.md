@@ -10,9 +10,12 @@ The [M1.2b owner tests](12-validation-and-proof.md#m12b-handoff) use
 view. They cover [failure after root creation](12-validation-and-proof.md#reader-setup-failure-after-creation),
 [sealed text screens, expiry and full-budget samples](12-validation-and-proof.md#retention-and-resource-samples).
 The [M1.2c portable Debug preview](12-validation-and-proof.md#m12c-portable-preview)
-now exercises the real window manager with a fixed native counter. It is not
-a general launch command, a public protocol or an attached view. Production
-resource limits and recovery under loss of the local route remain open.
+now exercises the real window manager with a fixed native counter. The
+[M1.2d native resize test](12-validation-and-proof.md#m12d-deferred-reflow)
+checks that shrinking an alternate screen does not free the old primary's
+budget. Neither path exposes a general launch command, public protocol or
+attached view. Production resource limits and recovery under loss of the
+local route remain open.
 
 **A terminal is independent of its presentation.** Start a shell, a build or
 an agent once. Show it in a pane now, later, or never. Detach the view and

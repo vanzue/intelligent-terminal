@@ -42,6 +42,97 @@ static bool readReply(HANDLE input, std::string_view expected)
     return true;
 }
 
+static int resizeFixture()
+{
+    wchar_t barrier[37]{};
+    if (GetEnvironmentVariableW(L"GRID_OWNER_BARRIER", barrier, ARRAYSIZE(barrier)) != 36)
+    {
+        return 30;
+    }
+    const auto prefix = std::wstring{ L"Local\\WT.Grid." } + barrier;
+    const auto ack = OpenEventW(EVENT_MODIFY_STATE, FALSE, (prefix + L".ack").c_str());
+    const auto resume = OpenEventW(SYNCHRONIZE, FALSE, (prefix + L".resume").c_str());
+    const auto input = GetStdHandle(STD_INPUT_HANDLE);
+    const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!ack || !resume || !SetConsoleOutputCP(CP_UTF8) || !SetConsoleMode(input, ENABLE_VIRTUAL_TERMINAL_INPUT | ENABLE_WINDOW_INPUT) ||
+        !SetConsoleMode(output, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING | ENABLE_WRAP_AT_EOL_OUTPUT))
+    {
+        return 31;
+    }
+    // A signal write is not evidence that OpenConsole applied the new size.
+    // Wait for console input events, then check the application's actual grid.
+    const auto sizeReached = [&](const int width) {
+        const auto start = GetTickCount64();
+        for (;;)
+        {
+            CONSOLE_SCREEN_BUFFER_INFO info{};
+            if (!GetConsoleScreenBufferInfo(output, &info))
+            {
+                return false;
+            }
+            if (info.srWindow.Right - info.srWindow.Left + 1 == width && info.srWindow.Bottom - info.srWindow.Top + 1 == 40)
+            {
+                return true;
+            }
+            const auto elapsed = GetTickCount64() - start;
+            INPUT_RECORD record{};
+            DWORD read{};
+            if (elapsed >= 5000 || WaitForSingleObject(input, static_cast<DWORD>(5000 - elapsed)) != WAIT_OBJECT_0 ||
+                !ReadConsoleInputW(input, &record, 1, &read) || !read)
+            {
+                return false;
+            }
+        }
+    };
+    const auto park = [&] { return SetEvent(ack) && WaitForSingleObject(resume, 30000) == WAIT_OBJECT_0; };
+    const auto roundTrip = [&] { return writeAll(output, "\x1b[3;9H\x1b[6n") && readReply(input, "\x1b[3;9R"); };
+    if (!sizeReached(1000))
+    {
+        return 32;
+    }
+    // Keep the visible width at 999 cells, but force non-inline UTF-16
+    // storage in every row. Never infer a byte ceiling from the cell count.
+    std::string cluster{ "e" };
+    for (int mark = 0; mark < 32; ++mark)
+    {
+        cluster.append("\xcc\x81");
+    }
+    cluster.append("\xe4\xb8\xad");
+    std::string lines;
+    for (int line = 0; line < 40; ++line)
+    {
+        lines.append(cluster).append(996, 'x').append("\r\n");
+    }
+    for (int batch = 0; batch < 251; ++batch)
+    {
+        if (!writeAll(output, lines))
+        {
+            return 33;
+        }
+    }
+    const auto marker = "ROW-42:" + cluster + "\x1b]8;;https://example.invalid/resize\x1b\\link\x1b]8;;\x1b\\";
+    if (!writeAll(output, marker) || !writeAll(output, "\x1b[?1049h") || !roundTrip() || !park())
+    {
+        return 34;
+    }
+    for (const int width : { 100, 500, 600, 100 })
+    {
+        if (!sizeReached(width) || !roundTrip() || !park())
+        {
+            return 35;
+        }
+    }
+    if (!writeAll(output, "\x1b[?1049l") || !roundTrip() || !park())
+    {
+        return 36;
+    }
+    if (!sizeReached(1000) || !roundTrip() || !writeAll(output, "\x1b[2J\x1b[HRESIZED-42"))
+    {
+        return 37;
+    }
+    return 0;
+}
+
 static int run(const std::filesystem::path& self, std::wstring_view role)
 {
     wchar_t session[37]{};
@@ -164,6 +255,15 @@ int wmain(int argc, wchar_t** argv)
     if (role == L"fast exit")
     {
         return 37;
+    }
+    if (role == L"resize fixture")
+    {
+        const auto result = resizeFixture();
+        if (result)
+        {
+            std::ofstream{ L"client-error.txt" } << "Resize client failed at stage " << result;
+        }
+        return result;
     }
     if (role == L"reader failure")
     {

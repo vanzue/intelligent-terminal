@@ -397,19 +397,31 @@ void Terminal::UseAlternateScreenBuffer(const TextAttribute& attrs)
 {
     _assertLocked();
 
-    // the new alt buffer is exactly the size of the viewport.
-    _altBufferSize = _mutableViewport.Dimensions();
+    // A repeated DECSET can replace an already resized alternate before the
+    // deferred main reflow. Preserve the active dimensions and charge both
+    // alternates during replacement. First entry was prepaid at creation.
+    THROW_IF_FAILED(_bufferFailure);
+    const auto replacing = _exchangeCells && _inAltBuffer();
+    const auto size = replacing ? _altBufferSize : _mutableViewport.Dimensions();
+    if (replacing)
+    {
+        _bufferFailure = _exchangeCells(_reservedCells() + static_cast<uint64_t>(size.width) * size.height);
+        THROW_IF_FAILED(_bufferFailure);
+    }
+    const auto settle = wil::scope_exit([&]() noexcept {
+        if (replacing)
+        {
+            LOG_IF_FAILED(_exchangeCells(_reservedCells()));
+        }
+    });
 
     const auto cursorSize = _mainBuffer->GetCursor().GetSize();
 
     ClearSelection();
 
     // Create a new alt buffer
-    _altBuffer = std::make_unique<TextBuffer>(_altBufferSize,
-                                              attrs,
-                                              cursorSize,
-                                              true,
-                                              _mainBuffer->GetRenderer());
+    _altBuffer = std::make_unique<TextBuffer>(size, attrs, cursorSize, true, _mainBuffer->GetRenderer());
+    _altBufferSize = size;
     _mainBuffer->SetAsActiveBuffer(false);
 
     // Copy our cursor state to the new buffer's cursor
@@ -424,6 +436,10 @@ void Terminal::UseAlternateScreenBuffer(const TextAttribute& attrs)
         // The new position should match the viewport-relative position of the main buffer.
         auto tgtCursorPos = myCursor.GetPosition();
         tgtCursorPos.y -= _mutableViewport.Top();
+        if (replacing)
+        {
+            _GetMutableViewport().Clamp(tgtCursorPos);
+        }
         tgtCursor.SetPosition(tgtCursorPos);
     }
 
@@ -446,6 +462,7 @@ void Terminal::UseAlternateScreenBuffer(const TextAttribute& attrs)
 }
 void Terminal::UseMainScreenBuffer()
 {
+    THROW_IF_FAILED(_bufferFailure);
     // To make UserResize() work as if we're back in the main buffer, we first need to unset
     // _altBuffer, which is used throughout this class as an indicator via _inAltBuffer().
     //
@@ -462,8 +479,17 @@ void Terminal::UseMainScreenBuffer()
 
     if (_deferredResize.has_value())
     {
-        LOG_IF_FAILED(UserResize(_deferredResize.value()));
+        const auto result = UserResize(_deferredResize.value());
         _deferredResize = std::nullopt;
+        if (_exchangeCells)
+        {
+            // UserResize has now destroyed the old primary. The retiring
+            // alternate is still covered by the new alternate reservation.
+            // On failure quarantine the full charge until cleanup instead.
+            _bufferFailure = FAILED(result) ? result : _exchangeCells(_reservedCells());
+            THROW_IF_FAILED(_bufferFailure);
+        }
+        LOG_IF_FAILED(result);
     }
 
     // After exiting the alt buffer, the main buffer should adopt the current cursor position and style.

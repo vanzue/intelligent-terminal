@@ -23,6 +23,7 @@
 #include "../../buffer/out/search.h"
 #include "../../cascadia/TerminalCore/Terminal.hpp"
 #include "HeadlessControl.h"
+#include "HeadlessResize.h"
 #include "../inc/HeadlessLifetime.h"
 #include "../../renderer/inc/FontInfoDesired.hpp"
 
@@ -98,7 +99,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         }
     };
 
-    struct ControlCore : ControlCoreT<ControlCore, IHeadlessControl, ::Microsoft::Terminal::IHeadlessLifetime>
+    struct ControlCore : ControlCoreT<ControlCore, IHeadlessControl, IHeadlessResize, ::Microsoft::Terminal::IHeadlessLifetime>
     {
     private:
         // Declared first: release the cell reservation after the grid and renderer.
@@ -117,6 +118,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         bool InitializeHeadless(til::size cells, ::Microsoft::Console::Render::RenderSettings::Clock now = std::chrono::steady_clock::now, std::optional<int32_t> reservedHistory = std::nullopt);
         HRESULT STDMETHODCALLTYPE RetainReservation(::IUnknown* reservation) noexcept override;
         HRESULT STDMETHODCALLTYPE InitializeGrid(uint32_t columns, uint32_t rows, uint32_t reservedHistory) noexcept override;
+        HRESULT STDMETHODCALLTYPE ResizeGrid(uint32_t columns, uint32_t rows) noexcept override;
         TerminalConnection::DrainStatus STDMETHODCALLTYPE HeadlessDrainStatus() const noexcept override { return _drainStatus.load(); }
         uint64_t STDMETHODCALLTYPE FinalizedAtMs() const noexcept override { return _finalizedAtMs.load(); }
         HRESULT STDMETHODCALLTYPE GetFinalScreen(IFinalScreen** screen) noexcept override;
@@ -453,6 +455,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         winrt::com_ptr<IFinalScreen> _finalScreen;
         HRESULT _screenResult{ E_PENDING };
         bool _writingResponses{ false };
+        bool _resizingGrid{ false };
 
         // Font stuff.
         FontInfoDesired _desiredFont;

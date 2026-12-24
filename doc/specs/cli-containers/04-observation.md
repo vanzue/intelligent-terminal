@@ -46,10 +46,10 @@ rendering. It is neither a public capture operation nor a live subscription.
 
 ### Active grid versus visible rows
 
-Read the active buffer and its [mutable bounds](../../../src/cascadia/TerminalCore/Terminal.cpp#L1040)
+Read the active buffer and its [mutable bounds](../../../src/cascadia/TerminalCore/Terminal.cpp#L1087)
 under the same lock as the cursor and revision. A renderer's
 [`GetViewport()`](../../../src/cascadia/TerminalCore/terminalrenderdata.cpp#L11)
-uses the user's [visible offset](../../../src/cascadia/TerminalCore/Terminal.cpp#L1095).
+uses the user's [visible offset](../../../src/cascadia/TerminalCore/Terminal.cpp#L1142).
 It is not the origin for active-grid capture. For example, after ten lines of
 scrollback, scroll up three rows: the visible origin moves by three but the
 active origin and active-relative cursor do not. The alternate screen uses

@@ -322,24 +322,41 @@ std::wstring_view Terminal::GetShellVersion() const noexcept
 [[nodiscard]] HRESULT Terminal::UserResize(const til::size viewportSize) noexcept
 try
 {
+    if (_exchangeCells)
+    {
+        RETURN_IF_FAILED(_bufferFailure);
+        RETURN_HR_IF(E_INVALIDARG, viewportSize.width <= 0 || viewportSize.width > SHRT_MAX || viewportSize.height <= 0 || viewportSize.height > SHRT_MAX - _scrollbackLines);
+    }
     const auto oldDimensions = _GetMutableViewport().Dimensions();
     if (viewportSize == oldDimensions)
     {
         return S_FALSE;
     }
 
+    // A deferred reflow spends the primary reservation made on the alternate
+    // screen. It must not request that space a second time on return to main.
+    const auto deferred = !_inAltBuffer() && _deferredResize.has_value();
+    if (_exchangeCells && !deferred)
+    {
+        RETURN_IF_FAILED(_reserveResize(viewportSize));
+    }
+    // Declared before newTextBuffer: after the swap, the old allocation must
+    // be destroyed before it can be refunded. If allocation failed, retain
+    // the previous plan. UseMainScreenBuffer settles deferred reflows itself.
+    const auto settle = wil::scope_exit([&]() noexcept {
+        if (_exchangeCells && !deferred)
+        {
+            LOG_IF_FAILED(_exchangeCells(_reservedCells()));
+        }
+    });
+
     if (_inAltBuffer())
     {
-        // _deferredResize will indicate to UseMainScreenBuffer() that it needs to reflow the main buffer.
-        // Deferring the reflow of the main buffer has the benefit that it avoids destroying the state
-        // of the text buffer any more than necessary. For ConPTY in particular a reflow is destructive,
-        // because it "forgets" text that wraps beyond the top of its viewport when shrinking it.
-        _deferredResize = viewportSize;
-
-        // GH#3494: We don't need to reflow the alt buffer. Apps that use the alt buffer will
-        // redraw themselves. This prevents graphical artifacts and is consistent with VTE.
+        // GH#3494: Apps redraw the alternate buffer. Defer destructive main
+        // reflow until returning from alt, but only replace a previous plan
+        // after the alternate allocation and copy have succeeded.
         _altBuffer->ResizeTraditional(viewportSize);
-
+        _deferredResize = viewportSize;
         _altBufferSize = viewportSize;
         _altBuffer->TriggerRedrawAll();
         return S_OK;
@@ -501,6 +518,36 @@ try
     return S_OK;
 }
 CATCH_RETURN()
+
+void Terminal::SetBufferBudget(std::function<HRESULT(uint64_t)> exchange) noexcept
+{
+    _assertLocked();
+    _exchangeCells = std::move(exchange);
+}
+
+// The mutable viewport always describes the resident primary. While the
+// alternate is active, its size can also promise a different future primary.
+uint64_t Terminal::_reservedCells() const noexcept
+{
+    const auto main = _mutableViewport.Dimensions();
+    const auto active = _GetMutableViewport().Dimensions();
+    const auto resident = static_cast<uint64_t>(main.width) * (main.height + _scrollbackLines);
+    const auto future = active == main ? 0 : static_cast<uint64_t>(active.width) * (active.height + _scrollbackLines);
+    return resident + future + static_cast<uint64_t>(active.width) * active.height;
+}
+
+HRESULT Terminal::_reserveResize(const til::size target) const noexcept
+{
+    const auto main = _mutableViewport.Dimensions();
+    const auto resident = static_cast<uint64_t>(main.width) * (main.height + _scrollbackLines);
+    const auto oldAlt = _inAltBuffer() ? static_cast<uint64_t>(_altBufferSize.width) * _altBufferSize.height : 0;
+    const auto nextMain = target == main ? 0 : static_cast<uint64_t>(target.width) * (target.height + _scrollbackLines);
+    const auto nextAlt = static_cast<uint64_t>(target.width) * target.height;
+    // Exchange an unused promise, not the resident primary or active alternate.
+    // Keep enough credit to roll back on allocation failure even if another
+    // terminal concurrently claims the rest of the budget.
+    return _exchangeCells(std::max(_reservedCells(), resident + oldAlt + nextMain + nextAlt));
+}
 
 void Terminal::Write(std::wstring_view stringView)
 {

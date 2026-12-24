@@ -65,7 +65,7 @@ second public execution address.
 
 ### Internal ownership experiment
 
-The M1.2b [owner entry](../../../src/cascadia/TerminalApp/ContentManager.cpp#L170)
+The M1.2b [owner entry](../../../src/cascadia/TerminalApp/ContentManager.cpp#L195)
 is C++ only. It runs on the `ContentManager` dispatcher, not through the shell,
 a protocol verb or the kept-tab UI. Reserve record and grid capacity before
 allocation. Activate `ControlInteractivity` and query the [private grid interface](../../../src/cascadia/TerminalControl/HeadlessControl.h)
@@ -83,7 +83,7 @@ is released. This accounts for the grid, an executing observer, an outstanding
 final-screen reference and deferred connection destruction. It is not a process
 keep-alive or a byte quota.
 
-The [owner sweep](../../../src/cascadia/TerminalApp/ContentManager.cpp#L336)
+The [owner sweep](../../../src/cascadia/TerminalApp/ContentManager.cpp#L358)
 orders finalized, detached records by monotonic seal time, then content ID.
 Lookup enforces the original deadline even if the dispatcher tick is late.
 A timer reclaims expired records; an explicit pressure target can retire older
@@ -154,7 +154,7 @@ entry point.
   host in the routing array. A worker releasing the last charge never posts
   `WM_QUIT`. While waiting for shutdown, the preview arms a one-shot 250 ms
   recheck on the owner dispatcher. Every tick checks the current windows and
-  reservations, not a cached count. The [quit commit](../../../src/cascadia/TerminalApp/ContentManager.cpp#L137)
+  reservations, not a cached count. The [quit commit](../../../src/cascadia/TerminalApp/ContentManager.cpp#L162)
   fences admission before the host leaves its message loop.
 - **Explicit Quit.** [Page confirmation](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L16589)
   used to lead to a direct quit message. [AppHost](../../../src/cascadia/WindowsTerminal/AppHost.cpp#L1162)
@@ -219,7 +219,7 @@ admission. Reclaiming content removes the screen, not the separate, bounded
 operation outcome. Explicit close removes access to the screen without waiting
 for expiry. Removal from lookup is not proof of disposal:
 [`ControlInteractivity::Close`](../../../src/cascadia/TerminalControl/ControlInteractivity.cpp#L131)
-raises `Closed` before closing the core, and the [ordinary close handler](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1323)
+raises `Closed` before closing the core, and the [ordinary close handler](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1345)
 can remove the table entry then. For managed content keep the lifetime reference
 and charges until callbacks, I/O and presentation resources are released.
 
@@ -228,7 +228,7 @@ and charges until callbacks, I/O and presentation resources are released.
 `columns × (history + 2 × rows)` is the **initial** cost only: main capacity
 plus space for one alternate screen. Never recompute the owner's outstanding
 charge from the visible dimensions. [UserResize](../../../src/cascadia/TerminalCore/Terminal.cpp#L322)
-can leave the old main buffer alive until [return to the main screen](../../../src/cascadia/TerminalCore/TerminalApi.cpp#L447).
+can leave the old main buffer alive until [return to the main screen](../../../src/cascadia/TerminalCore/TerminalApi.cpp#L463).
 [TextBuffer](../../../src/buffer/out/textBuffer.cpp#L92) reserves capacity and
 commits memory separately.
 
@@ -242,6 +242,23 @@ commits memory separately.
 3. Refund only discarded plans or genuinely released allocations, including
    temporary buffers. A smaller viewport, `Closed` event or failed resize is
    not a release. Retiring records remain charged until cleanup completes.
+
+The [M1.2d budget callback](../../../src/cascadia/TerminalCore/Terminal.cpp#L539)
+uses the original primary viewport and history, not the scroll position or
+reloaded profile. For each record let `M` be resident primary capacity, `A`
+the current alternate (zero when inactive), `P` the proposed primary if it
+would replace `M` (otherwise zero), and `T` the proposed alternate capacity.
+Before resize, atomically reserve `max(previous charge, M + A + P + T)`.
+This replaces an unused promise rather than adding it twice, but retains
+enough to restore the previous plan if allocation fails. Once the old alternate
+has gone, charge `M + P + T`. A return to main spends `P` without a second
+admission. Only after the old primary is destroyed does its charge disappear.
+A repeated alternate-screen selection temporarily charges both alternates.
+
+The [lifetime pin](../../../src/cascadia/inc/HeadlessLifetime.h) implements the
+capacity exchange. It enters only a dedicated ledger lock, never the owner
+registry, from inside the parser lock. Retirement and a borrowed final screen
+still follow the last-reference rule. This is a cell ledger, not a byte quota.
 
 **DC-03 example.** At 40 rows and 10,000 history lines, shrink from 1,000 to
 100 columns in the alternate screen. The peak is 10,080,000 old cells plus

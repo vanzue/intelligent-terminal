@@ -7,6 +7,7 @@
 #include "TerminalPage.h"
 #include "../inc/AgentRegistry.h"
 #include "../inc/HeadlessLifetime.h"
+#include "../TerminalControl/HeadlessResize.h"
 
 #include <wil/token_helpers.h>
 #include <json/json.h>
@@ -29,13 +30,34 @@ namespace winrt::TerminalApp::implementation
     // One charge follows the actual control, output observers and connection
     // across DLL boundaries. In particular Closed precedes ControlCore::Close,
     // and ConptyConnection::final_release can run on a different thread.
-    struct ContentManager::IndependentReservation : winrt::implements<IndependentReservation, ::IUnknown>
+    struct ContentManager::IndependentReservation : winrt::implements<IndependentReservation, ::Microsoft::Terminal::IHeadlessBudget>
     {
         winrt::weak_ref<ContentManager> owner;
+        std::shared_ptr<IndependentLedger> ledger;
         wil::shared_event released;
         winrt::guid sessionId{};
         uint64_t contentId{};
         uint64_t cells{};
+
+        HRESULT STDMETHODCALLTYPE SetCellCharge(const uint64_t next) noexcept override
+        {
+            RETURN_HR_IF(E_INVALIDARG, !next);
+            const auto guard = ledger->lock.lock_exclusive();
+            auto& usage = ledger->usage;
+            const auto others = usage.cells - cells;
+            if ((!cells && usage.records >= _recordLimit) || next > _cellLimit - others)
+            {
+                return HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA);
+            }
+            if (!cells)
+            {
+                ++usage.records;
+            }
+            usage.cells = others + next;
+            usage.peakCells = std::max(usage.peakCells, usage.cells);
+            cells = next;
+            return S_OK;
+        }
 
         ~IndependentReservation()
         {
@@ -52,8 +74,11 @@ namespace winrt::TerminalApp::implementation
                             manager->_independent.erase(it);
                         }
                     }
-                    --manager->_independentCharges.records;
-                    manager->_independentCharges.cells -= cells;
+                }
+                {
+                    const auto guard = ledger->lock.lock_exclusive();
+                    --ledger->usage.records;
+                    ledger->usage.cells -= cells;
                 }
                 released.SetEvent();
             }
@@ -62,8 +87,8 @@ namespace winrt::TerminalApp::implementation
 
     ContentManager::IndependentUsage ContentManager::IndependentCharges() const
     {
-        std::lock_guard lock{ _mutex };
-        return _independentCharges;
+        const auto guard = _independentLedger->lock.lock_shared();
+        return _independentLedger->usage;
     }
 
     HRESULT STDMETHODCALLTYPE ContentManager::EnablePreview() noexcept
@@ -181,17 +206,11 @@ namespace winrt::TerminalApp::implementation
         THROW_HR_IF(E_INVALIDARG, !columns || columns > SHRT_MAX || !rows || rows > SHRT_MAX || history < 0 || history > SHRT_MAX);
         THROW_HR_IF(E_INVALIDARG, rows + gsl::narrow_cast<uint32_t>(history) > SHRT_MAX);
         const auto cells = columns * (2ull * rows + gsl::narrow_cast<uint32_t>(history));
-        constexpr uint64_t cellLimit = 16ull * 1024 * 1024;
         const auto reservation = winrt::make_self<IndependentReservation>();
         reservation->owner = get_weak();
+        reservation->ledger = _independentLedger;
         reservation->released.create(wil::EventOptions::ManualReset);
-        {
-            std::lock_guard lock{ _mutex };
-            THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA), _independentCharges.records >= _recordLimit || cells > cellLimit - _independentCharges.cells);
-            ++_independentCharges.records;
-            _independentCharges.cells += cells;
-            reservation->cells = cells;
-        }
+        THROW_IF_FAILED(reservation->SetCellCharge(cells));
 
         const auto token = reservation.as<::IUnknown>();
         const ConptyConnection connection;
@@ -206,6 +225,9 @@ namespace winrt::TerminalApp::implementation
         const auto id = content.Id();
         const auto core = content.Core();
         const auto grid = core.as<IHeadlessControl>();
+        // Older controls accept the lifetime token but do not account for
+        // deferred or replacement buffers. Reject them before process creation.
+        THROW_HR_IF(E_NOINTERFACE, !core.try_as<IHeadlessResize>());
         winrt::check_hresult(core.as<::Microsoft::Terminal::IHeadlessLifetime>()->RetainReservation(token.get()));
         winrt::check_hresult(grid->InitializeGrid(columns, rows, gsl::narrow_cast<uint32_t>(history)));
 

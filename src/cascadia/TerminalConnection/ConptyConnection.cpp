@@ -796,6 +796,17 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 
     void ConptyConnection::Resize(uint32_t rows, uint32_t columns)
     {
+        if (_reservation && _nativeStartClaimed.load())
+        {
+            // A disconnected managed session cannot cache a resize for a
+            // restart. Only publish the new dimensions after signal delivery.
+            THROW_HR_IF(RO_E_CLOSED, !_isConnected());
+            THROW_HR_IF(E_INVALIDARG, !columns || columns > SHRT_MAX || !rows || rows > SHRT_MAX);
+            THROW_IF_FAILED(ConptyResizePseudoConsole(_hPC.get(), { gsl::narrow_cast<short>(columns), gsl::narrow_cast<short>(rows) }));
+            _rows = rows;
+            _cols = columns;
+            return;
+        }
         // Always keep these in case we ever want to disconnect/restart
         _rows = rows;
         _cols = columns;

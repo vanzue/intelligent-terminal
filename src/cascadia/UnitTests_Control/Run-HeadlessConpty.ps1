@@ -12,6 +12,7 @@ param(
     [switch] $Owner,
     [switch] $ReaderFailure,
     [switch] $Soak,
+    [switch] $ReflowSoak,
     [switch] $SkipBuild
 )
 
@@ -22,18 +23,20 @@ if ($platform -notin 'arm64', 'x64') {
 }
 $root = (Resolve-Path "$PSScriptRoot\..\..\..").Path
 $build = Join-Path $root "bin\$platform\$Configuration"
-if (($ReaderFailure -and $Soak) -or (($ReaderFailure -or $Soak) -and -not $Owner)) {
-    throw 'Use -Owner with at most one of -ReaderFailure and -Soak.'
+$modes = @($ReaderFailure, $Soak, $ReflowSoak | Where-Object { $_ })
+if ($modes.Count -gt 1 -or ($modes.Count -and -not $Owner)) {
+    throw 'Use -Owner with at most one of -ReaderFailure, -Soak and -ReflowSoak.'
 }
 $connection = 'TerminalConnection'
-$ignored = @('/runIgnoredTests')
+$testOptions = @('/runIgnoredTests')
+$passes = 1
 if ($Owner) {
     $target = 'Terminal\TerminalAppLib'
     $tests = 'HeadlessContentTests'
     $library = 'HeadlessContent.Tests.dll'
     $filter = '*HeadlessContentTests::*'
     $expected = 'OrdinaryContent', 'OwnerRetainsFastExit', 'OwnerRejectsBeforeLaunch', 'OwnerClosesDuringOutput', 'OwnerRecordLimit',
-        'OwnerAutomaticExpiry', 'OwnerPressureOrder', 'OwnerClosesDuringObserver', 'OwnerResourceStress', 'OwnerQuitBarrier'
+        'OwnerAutomaticExpiry', 'OwnerPressureOrder', 'OwnerClosesDuringObserver', 'OwnerResourceStress', 'OwnerQuitBarrier', 'OwnerResizeReservations'
     if ($ReaderFailure) {
         $connection = 'HeadlessReaderFailure'
         $expected = 'OwnerReaderFailure'
@@ -41,8 +44,14 @@ if ($Owner) {
     } elseif ($Soak) {
         $expected = 'OwnerResourceSoak'
         $filter = "*HeadlessContentTests::$expected"
+    } elseif ($ReflowSoak) {
+        # Unlike -Repeat, loop inside one test host so growth remains visible.
+        $expected = 'OwnerResizeReservations'
+        $filter = "*HeadlessContentTests::$expected"
+        $passes = 12
+        $testOptions = @('/testMode:Loop', "/loopTest:$passes")
     } else {
-        $ignored = @()
+        $testOptions = @()
     }
 } else {
     $target = 'Terminal\Tests\Control_UnitTests'
@@ -79,10 +88,10 @@ try {
     & cl.exe /nologo /EHsc /std:c++20 /W4 /WX /MT "$PSScriptRoot\HeadlessConptyClient.cpp" /Fe:HeadlessConptyClient.exe
     if ($LASTEXITCODE) { throw 'Failed to build the native client.' }
     for ($i = 1; $i -le $Repeat; $i++) {
-        $report = & .\te.exe ".\$library" "/name:$filter" @ignored /logOutput:High
+        $report = & .\te.exe ".\$library" "/name:$filter" @testOptions /logOutput:High
         $report
         $exitCode = $LASTEXITCODE
-        $missing = $expected | Where-Object { -not ($report -match "::$_ \[Passed\]") }
+        $missing = $expected | Where-Object { @($report -match "EndGroup: .*::$_ \[Passed\]").Count -ne $passes }
         if ($exitCode -or $missing) {
             if (Test-Path .\client-error.txt) { Write-Warning (Get-Content -Raw .\client-error.txt) }
             throw "Native ConPTY run $i failed or did not execute. Missing passes: $($missing -join ', ')"
