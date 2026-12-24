@@ -11,8 +11,8 @@ records the failed assumptions and negative tests for each invariant. The
 [ten walkthroughs](15-scenario-walkthroughs.md) combine these rules across
 components. None of that is a passing native test, a measured resource limit
 or a provider qualification. See the [M1.1 grid tests](#m11-recording-connection),
-[M1.2a transport tests](#m12a-native-conpty) and [M1.2b owner tests](#m12b-handoff)
-for the actual native runs.
+[M1.2a transport tests](#m12a-native-conpty), [M1.2b owner tests](#m12b-handoff)
+and [M1.2c portable preview](#m12c-portable-preview) for the actual native runs.
 
 ## Safety arguments and their limits
 
@@ -136,11 +136,11 @@ independent user work. The latter is still unavailable.
    not the C++ implementation used by G1. Review a private initialization
    boundary inside TerminalControl before registry integration. Do not cast
    across DLLs, synthesize pixel dimensions or expose a public launch API.
-3. **Zero-window recovery.** A same-instance [handoff](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1447)
-   can [create a window](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L963)
+3. **Zero-window recovery.** A same-instance [handoff](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1493)
+   can [create a window](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L978)
    even with no surviving page. Independent lifetime must affect **both**
-   [quit](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1171) and
-   [last-window persistence](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1270):
+   [quit](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1194) and
+   [last-window persistence](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1315):
    otherwise the window count can reach zero with a closing host still in the
    routing list. Order reservation, last release and quit on the owner queue.
    Test opening the registry-backed list with no tray, verify the original
@@ -258,7 +258,7 @@ drain status through the [private interface](../../../src/cascadia/TerminalContr
 
 The [isolated suite](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp)
 links the production `TerminalAppLib` and activates the control and connection
-DLLs. It constructs the [real owner](../../../src/cascadia/TerminalApp/ContentManager.cpp#L69)
+DLLs. It constructs the [real owner](../../../src/cascadia/TerminalApp/ContentManager.cpp#L170)
 on a dedicated dispatcher. No XAML page or package registration is involved.
 Run from a restored native Visual Studio developer PowerShell:
 
@@ -276,14 +276,7 @@ The Control suite passed 71/71 in three runs. Focused TerminalApp regressions
 passed 31/31 (agent completion, transfer, bounded dispatch and resume reports).
 Rerunning the existing Core, VT adapter and VT parser binaries yielded 200/200,
 422/422 and 764/765 respectively, with the existing GH-4405 skip.
-Source: `531f694c6` plus the following Git blobs:
-
-| Component | Sources |
-| --- | --- |
-| Owner | `ContentManager.cpp` `dcea2b75e`, `ContentManager.h` `ce9d291ad`, `HeadlessLifetime.h` `e5010235d` |
-| Control | `ControlCore.cpp` `5d5a35bc9`, `ControlCore.h` `973a643a1`, `HeadlessControl.h` `261593704`, `HeadlessVtQueue.h` `47731941f`, `FinalScreen.h` `17274b998` |
-| Connection | `ConptyConnection.cpp` `e83a7dca5`, `ConptyConnection.h` `cc82d308f`, `ConptyLaunch.h` `68d96c72d` |
-| Fixtures | `HeadlessContent.Tests.vcxproj` `66aecfd46`, `HeadlessContentTests.cpp` `3a2b8691c`, `ReaderFailure.props` `98c0feceb`, `ControlCoreTests.cpp` `6a2ee4944`, `HeadlessConptyClient.cpp` `ac95d3c50`, `Run-HeadlessConpty.ps1` `ad3cd7c45` |
+Source: `e669ce81e`.
 
 - **Ordinary content:** the legacy projected core remained findable by ID and
   disappeared on close. It did not create a kept group.
@@ -313,7 +306,7 @@ Source: `531f694c6` plus the following Git blobs:
 
 #### Reader setup failure after creation
 
-The [fault fixture](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L620)
+The [fault fixture](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L622)
 loads a [separately built connection DLL](../../../src/cascadia/ut_app/HeadlessContent/ReaderFailure.props).
 Only that build waits for the silent probe to exit, then injects
 `ERROR_NO_SYSTEM_RESOURCES` immediately before output-thread creation. No
@@ -341,19 +334,19 @@ of a live process tree or replay protection for a logical request.
   active origin. A coherent truncated prefix carries the reason. A cancelled,
   expired or unverified stream cannot supply a screen. Exceeding 8 MiB rejects
   the copy without reclassifying the transport. Late output cannot reseal it.
-- **[Expiry](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L416):**
+- **[Expiry](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L418):**
   use a one-second qualification interval instead of the ten-minute default.
   With no manual sweep or explicit close, lookup expired and the owner retired
   the control. A previously obtained snapshot still returned `ABxyE` and held
   all 12,000 charged cells until its final reference was released. Enter, Ctrl+D,
   raw input, clear and reset did not restart or mutate the final managed grid.
-- **[Pressure](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L470):**
+- **[Pressure](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L472):**
   a sweep requesting one retirement chose the older of two finalized records.
-  A live client was not eligible. A separate [observer test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L249)
+  A live client was not eligible. A separate [observer test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L251)
   held a VT observer across finalization and retirement. Drain completed without
   timing out, but refund still waited for the observer to return.
 
-The [stress case](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L499)
+The [stress case](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L501)
 ran eight cycles in each of three fresh TAEF hosts. Every cycle admitted eight
 512 × 256 grids with 3,584 history rows: `8 × 512 × (3584 + 2 × 256)` equals
 the full 16,777,216-cell budget. A ninth request failed without eviction.
@@ -371,7 +364,7 @@ All 24 cycles ended with zero charged records and cells.
 #### Matched idle windows
 
 A cold process lacks the activated DLLs and thread pools of a used one. The
-[soak](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L507)
+[soak](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L509)
 therefore kept one manager, dispatcher and TAEF host through 128 cycles
 (1,024 launches, 126 cycles with filled history). It sampled idle recovery
 **twice**, after cycles 8 and 128, without forcing a trim. All cycles refunded
@@ -400,12 +393,96 @@ variable payloads, concurrent reflow and the complete process set separately.
 
 ### M1.2c entry review
 
-**G2 remains open.** The fixture keeps its own dispatcher and process alive.
-It cannot demonstrate reachability after the last real window closes. The
-[three shutdown paths](08-system-architecture.md#three-shutdown-paths-to-qualify-in-m12c)
-include an explicit Quit that bypasses the automatic last-window check. The
-[additional bounded checks](13-interleavings.md#m12c-handoff-split-the-shutdown-steps)
-cover 270 automatic and 120 explicit shutdown histories, with ten negative
-controls. These are not native executions. Require the same-owner, no-icon
-round trip, stale release recheck, cancel and confirmed Quit on a real host
-before enabling independent user work.
+The M1.2b fixture keeps its own dispatcher and process alive. It cannot
+establish reachability after the last real window closes. Of the [three
+shutdown paths](08-system-architecture.md#three-shutdown-paths-to-qualify-in-m12c),
+explicit Quit bypassed the automatic last-window check. The [additional bounded
+checks](13-interleavings.md#m12c-handoff-split-the-shutdown-steps) cover 270
+automatic and 120 explicit shutdown histories, with ten negative controls.
+These are not native executions.
+
+### M1.2c portable preview
+
+**Real host, fixed workload, not general launch approval.** Build from a
+restored native Visual Studio developer PowerShell. Use a fresh directory for
+UI Automation, not the instance someone is using. No AppX deployment, registry
+changes or public IDL are required.
+
+```powershell
+$tools = '.\src\cascadia\ut_app\HeadlessContent'
+$exe = & "$tools\New-HeadlessPreview.ps1"
+& "$tools\Test-HeadlessPreview.ps1" -Executable $exe -WaitForExpiry
+Start-Process $exe
+```
+
+Omit `-WaitForExpiry` for the shorter recovery and explicit Quit tests.
+The [layout builder](../../../src/cascadia/ut_app/HeadlessContent/New-HeadlessPreview.ps1)
+stages the Debug host, dependencies, XAML runtime and private settings beside a
+[fixed counter](../../../src/cascadia/ut_app/HeadlessContent/HeadlessCounter.cpp).
+The two buttons select 900 or 10 one-second iterations, never an arbitrary
+command. The [management strip](../../../src/cascadia/TerminalApp/IndependentPreview.h)
+reads the parsed first line while running and the immutable screen after clean
+drain. Each page enumerates the original owner's available records. Row actions
+capture the exact GUID, not a focused pane or list index. The preview skips WT
+Protocol registration and page-level WTA discovery. The ordinary shell is not
+one of the counters. Do not use this test build as an installed Terminal.
+
+#### Native observations
+
+Windows 11 build 26300, ARM64 Debug. The [owner barrier test](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L689)
+first failed to query the private host interface. It now checks wrong-thread
+rejection, an obsolete release check after a fresh reservation, admission
+freeze, duplicate Quit, cancel, confirmed retirement with an outstanding loan,
+and rejection after an idle quit commit. A 250 ms dispatcher tick is armed
+only when shutdown is waiting for independent lifetimes. It rechecks the
+current window count and ledger, not a cached release result.
+
+The [UIA test](../../../src/cascadia/ut_app/HeadlessContent/Test-HeadlessPreview.ps1)
+checks the process path, start time and HWND owner before invoking controls.
+An early process lookup could return an empty image path. The test now waits
+for the original process to initialize its input loop before checking identity.
+Three complete two-counter recovery and Quit runs passed with persisted layout,
+`useAnyExisting`, no tray preference and `compatibility.allowHeadless=false`:
+
+- On one run, owner PID 5344 started counters 4976 and 38392. Closing the
+  only window left **zero** `CASCADIA_HOSTING_WINDOW_CLASS` windows, including
+  hidden ones. The normal process-level handoff window is not a terminal view.
+- The brief counter exited while windowless. Starting the same executable again
+  handed off and exited. The original owner showed the first session advancing
+  from 1 to 14, with the original process still alive. The second row retained
+  the original session, PID and `Counter 10` on the final screen. The other
+  two runs advanced from 1 to 13 and also retained 10.
+- Closing the finished row left the other running. Cancelling Quit preserved
+  that counter. Closing its exact row ended the process, then the last window
+  closed normally. In a separate owner, confirming Quit ended both a live
+  counter and its owner without a manual cleanup step.
+- In the separate real-time expiry test, the last window closed before the
+  brief counter finished. With no reopening, explicit close or manual sweep,
+  owner PID 23440 exited normally 600.8 seconds after the test observed root
+  exit. The configured ten-minute interval starts at sealing; the observation
+  also includes timer granularity and cleanup. No shortened test clock was used.
+- An external sample during one windowless interval covered just the staged
+  Terminal, two OpenConsole processes and two native counters. Across 11 samples
+  the sum was 30.77–31.67 MiB private, 192.01–192.24 MiB working set, 1,052
+  handles and 45 threads. Shared pages may be counted more than once. This is
+  not a peak, a per-terminal cost or a whole-system memory budget.
+
+On the final build the owner suite passed 10/10 three times, including the
+new barrier. The native connection suite passed 9/9 three times, the isolated
+reader failure passed, and the paired-idle 128-cycle soak passed. Control
+passed 71/71 and the four focused TerminalApp suites passed 31/31. These are
+not full application or release-build regressions.
+
+Source: `e669ce81e` plus the following Git blobs:
+
+| Component | Sources |
+| --- | --- |
+| Owner | `ContentManager.cpp` `9720bdc94`, `ContentManager.h` `16461810c`, `IndependentHost.h` `8a87d6b62` |
+| Host | `WindowEmperor.cpp` `308d0556e`, `WindowEmperor.h` `4bdb8f70d`, `AppHost.cpp` `b16ad7237` |
+| Local UI | `TerminalPage.cpp` `7af90f605`, `IndependentPreview.h` `0c842c4ef` |
+| Fixtures | `HeadlessContentTests.cpp` `bb1e35196`, `Run-HeadlessConpty.ps1` `b498243b8`, `HeadlessCounter.cpp` `b32dfd7b6`, `New-HeadlessPreview.ps1` `ea4277364`, `Test-HeadlessPreview.ps1` `2536270bb` |
+
+**G2 remains open.** The fixed screen preview is not Attach. It does not
+qualify a lost recovery route, Explorer restart, OS shutdown, hostile or
+unbounded workloads, full variable-data and reflow budgets, or general user
+admission. Do not infer a public CLI or recovery after process death.

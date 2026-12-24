@@ -66,12 +66,116 @@ namespace winrt::TerminalApp::implementation
         return _independentCharges;
     }
 
+    HRESULT STDMETHODCALLTYPE ContentManager::EnablePreview() noexcept
+    try
+    {
+        _CheckThread();
+#ifdef _DEBUG
+        // Only the unpackaged preview host calls this, before creating pages.
+        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, _admission != Admission::Open || _previewEnabled);
+        _previewEnabled = true;
+        return S_OK;
+#else
+        return E_NOTIMPL;
+#endif
+    }
+    CATCH_RETURN()
+
+    HRESULT STDMETHODCALLTYPE ContentManager::HasIndependentLifetime() noexcept
+    try
+    {
+        _CheckThread();
+        return _startingIndependent || _admission == Admission::Confirming || IndependentCharges().records ? S_OK : S_FALSE;
+    }
+    CATCH_RETURN()
+
+    HRESULT STDMETHODCALLTYPE ContentManager::BeginQuit() noexcept
+    try
+    {
+        _CheckThread();
+        // A reentrant Quit cannot consent to work that has not been shown.
+        if (_startingIndependent || _admission != Admission::Open)
+        {
+            return S_FALSE;
+        }
+        _admission = Admission::Confirming;
+        return S_OK;
+    }
+    CATCH_RETURN()
+
+    HRESULT STDMETHODCALLTYPE ContentManager::FinishQuit(const BOOL confirmed) noexcept
+    try
+    {
+        _CheckThread();
+        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, _admission != Admission::Confirming);
+        _admission = confirmed ? Admission::Stopping : Admission::Open;
+        if (confirmed)
+        {
+            // Include expired but not yet swept records. Do not allocate or
+            // close a connection with the registry lock held.
+            std::array<winrt::guid, _recordLimit> ids{};
+            size_t count = 0;
+            {
+                std::lock_guard lock{ _mutex };
+                for (const auto& [id, slot] : _independent)
+                {
+                    if (slot.phase == IndependentPhase::Available)
+                    {
+                        ids.at(count++) = id;
+                    }
+                }
+            }
+            for (const auto& id : std::span{ ids }.first(count))
+            {
+                CloseIndependent(id);
+            }
+        }
+        return S_OK;
+    }
+    CATCH_RETURN()
+
+    HRESULT STDMETHODCALLTYPE ContentManager::TryCommitQuit() noexcept
+    {
+        const auto held = HasIndependentLifetime();
+        if (held != S_FALSE)
+        {
+            return FAILED(held) ? held : S_FALSE;
+        }
+        // No yield or callout between checking the ledger and fencing launch.
+        // Only this dispatcher can add a charge. A worker can only remove one.
+        _admission = Admission::Committed;
+        return S_OK;
+    }
+
+    std::vector<winrt::guid> ContentManager::IndependentSessions() const
+    {
+        _CheckThread();
+        std::vector<winrt::guid> ids;
+        ids.reserve(_recordLimit);
+        const auto now = GetTickCount64();
+        std::lock_guard lock{ _mutex };
+        for (const auto& [id, slot] : _independent)
+        {
+            if (slot.phase == IndependentPhase::Available && !_expired(slot.finalizedAtMs, now))
+            {
+                ids.push_back(id);
+            }
+        }
+        std::sort(ids.begin(), ids.end(), [&](const auto& a, const auto& b) {
+            return _independent.at(a).contentId < _independent.at(b).contentId;
+        });
+        return ids;
+    }
+
     ContentManager::IndependentStart ContentManager::StartIndependent(const IControlSettings& settings,
                                                                       const Windows::Foundation::Collections::ValueSet& recipe,
                                                                       const uint32_t columns,
                                                                       const uint32_t rows)
     {
         _CheckThread();
+        THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _startingIndependent || _admission != Admission::Open);
+        _startingIndependent = true;
+        const auto finish = wil::scope_exit([this]() noexcept { _startingIndependent = false; });
         THROW_HR_IF(E_INVALIDARG, !settings || !recipe || !winrt::unbox_value_or<bool>(recipe.TryLookup(L"applicationOutputOnly"), false));
         const auto history = settings.as<Microsoft::Terminal::Core::ICoreSettings>().HistorySize();
         THROW_HR_IF(E_INVALIDARG, !columns || columns > SHRT_MAX || !rows || rows > SHRT_MAX || history < 0 || history > SHRT_MAX);

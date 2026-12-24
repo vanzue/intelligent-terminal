@@ -75,7 +75,7 @@ the point after which a concurrent operation must see the new state.
 
 **Why not reuse `Prepared` as the boundary?** The current [control factory](../../../src/cascadia/TerminalControl/TermControl.cpp#L523)
 invokes [attach initialization](../../../src/cascadia/TerminalControl/TermControl.cpp#L592),
-which binds a swap chain and registers layout work. [Page setup](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L19146)
+which binds a swap chain and registers layout work. [Page setup](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L19196)
 can set visibility and the owning HWND. A control that is merely *borrowed*
 for cleanup is not inert. Reuse the ownership and undo pattern, not these
 side effects. A placeholder that receives layout may measure itself only.

@@ -33,7 +33,7 @@ if ($Owner) {
     $library = 'HeadlessContent.Tests.dll'
     $filter = '*HeadlessContentTests::*'
     $expected = 'OrdinaryContent', 'OwnerRetainsFastExit', 'OwnerRejectsBeforeLaunch', 'OwnerClosesDuringOutput', 'OwnerRecordLimit',
-        'OwnerAutomaticExpiry', 'OwnerPressureOrder', 'OwnerClosesDuringObserver', 'OwnerResourceStress'
+        'OwnerAutomaticExpiry', 'OwnerPressureOrder', 'OwnerClosesDuringObserver', 'OwnerResourceStress', 'OwnerQuitBarrier'
     if ($ReaderFailure) {
         $connection = 'HeadlessReaderFailure'
         $expected = 'OwnerReaderFailure'

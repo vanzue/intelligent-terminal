@@ -48,6 +48,9 @@
 #include "AgentPaneDragStash.h"
 #include "ContentTransfer.h"
 #include "ContentManager.h"
+#ifdef _DEBUG
+#include "IndependentPreview.h"
+#endif
 #include "AgentPaneLog.h"
 #include "AgentSessionTelemetry.h"
 #include "AgentPolicyTelemetry.h"
@@ -570,6 +573,17 @@ namespace winrt::TerminalApp::implementation
         SessionToggleLabel().Text(sessionsLabel);
         Automation::AutomationProperties::SetName(SessionToggleButton(), sessionsLabel);
 
+#ifdef _DEBUG
+        if (get_self<ContentManager>(_manager)->PreviewEnabled())
+        {
+            IndependentPreview::Install(InfoBarsPanel(), _manager, _settings, [weak = get_weak()] {
+                if (const auto page = weak.get())
+                {
+                    page->RequestQuit();
+                }
+            });
+        }
+#endif
         _tabContent = this->TabContent();
         _tabRow = this->TabRow();
         _tabView = _tabRow.TabView();
@@ -1320,6 +1334,12 @@ namespace winrt::TerminalApp::implementation
     // - The full path to wta.exe, or empty string if not found.
     winrt::hstring TerminalPage::_DetectWtaPath() const
     {
+#ifdef _DEBUG
+        if (_manager && get_self<ContentManager>(_manager)->PreviewEnabled())
+        {
+            return {};
+        }
+#endif
         const auto modulePath = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(nullptr) };
         const auto moduleDir = modulePath.parent_path();
 
@@ -16568,6 +16588,36 @@ namespace winrt::TerminalApp::implementation
     //   signal that we want to close everything.
     safe_void_coroutine TerminalPage::RequestQuit()
     {
+#ifdef _DEBUG
+        if (const auto owner = get_self<ContentManager>(_manager); owner->PreviewEnabled())
+        {
+            if (_displayingCloseDialog || owner->BeginQuit() != S_OK)
+            {
+                co_return;
+            }
+            // Retain the owner, not the page, across the confirmation. Loss
+            // of the presenter or a second Quit is never implicit consent.
+            auto cancel = wil::scope_exit([manager = _manager]() noexcept { LOG_IF_FAILED(get_self<ContentManager>(manager)->FinishQuit(FALSE)); });
+            const auto weak = get_weak();
+            const auto presenter = _dialogPresenter.get();
+            if (!presenter)
+            {
+                co_return;
+            }
+            const ContentDialog dialog;
+            dialog.Title(box_value(L"Quit the preview?"));
+            dialog.Content(box_value(winrt::hstring{ fmt::format(L"Close all preview windows and stop all background terminals ({} outstanding).", owner->IndependentCharges().records) }));
+            dialog.PrimaryButtonText(L"Stop all and quit");
+            dialog.CloseButtonText(L"Cancel");
+            const auto answer = co_await presenter.ShowDialog(dialog);
+            if (const auto page = weak.get(); page && answer == ContentDialogResult::Primary && owner->FinishQuit(TRUE) == S_OK)
+            {
+                cancel.release();
+                page->QuitRequested.raise(nullptr, nullptr);
+            }
+            co_return;
+        }
+#endif
         const auto setting = _settings.GlobalSettings().ConfirmOnClose();
         if (setting != ConfirmOnClose::Never && !_displayingCloseDialog)
         {

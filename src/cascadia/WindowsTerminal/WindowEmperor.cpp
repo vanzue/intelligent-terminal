@@ -647,8 +647,19 @@ void WindowEmperor::HandleCommandlineArgs(int nCmdShow)
     _checkWindowsForNotificationIcon();
     _setupSessionPersistence(_app.Logic().Settings().GlobalSettings().ShouldUsePersistedLayout());
 
-    // Initialize the protocol server for AI CLI integration.
-    _initializeProtocolServer();
+    // The isolated portable preview is local only. Do not register another
+    // protocol server or propagate the launching Terminal's routing identity.
+    if (_independentHost)
+    {
+        if (!SetEnvironmentVariableW(L"WT_COM_CLSID", nullptr))
+        {
+            THROW_LAST_ERROR_IF(GetLastError() != ERROR_ENVVAR_NOT_FOUND);
+        }
+    }
+    else
+    {
+        _initializeProtocolServer();
+    }
 
     // When the settings change, we'll want to update our global hotkeys
     // and our notification icon based on the new settings.
@@ -715,7 +726,7 @@ void WindowEmperor::HandleCommandlineArgs(int nCmdShow)
         {
             TerminalConnection::ConptyConnection::StartInboundListener();
         }
-        else
+        else if (!_independentHost)
         {
             LOG_HR_MSG(E_UNEXPECTED, "Handoff listener disabled: package-local COM proxy initialization failed.");
         }
@@ -1166,25 +1177,59 @@ void WindowEmperor::_createMessageWindow(const wchar_t* className)
     StringCchCopy(_notificationIcon.szTip, ARRAYSIZE(_notificationIcon.szTip), appNameLoc.c_str());
 }
 
-// Posts a WM_QUIT as soon as we have no reason to exist anymore.
-// That basically means no windows and no message boxes.
-void WindowEmperor::_postQuitMessageIfNeeded() const
+void WindowEmperor::RequestQuitAll()
 {
-    if (
-        _messageBoxCount <= 0 &&
-        _windowCount <= 0 &&
-        (!_keptManager || !_keptManager.HasKeptSessions()) &&
-        !_app.Logic().Settings().GlobalSettings().AllowHeadless())
+    _assertIsMainThread();
+    if (!_independentHost)
     {
-        LOG_IF_FAILED(TerminalProtocolComServer::s_StopHookListening());
         PostQuitMessage(0);
+        return;
     }
+    // The preview's page already confirmed and fenced admission. Keep the
+    // message loop alive until the last reservation, including cleanup, drops.
+    _explicitQuit = true;
+    _postQuitMessageIfNeeded();
+}
+
+void WindowEmperor::_postQuitMessageIfNeeded()
+{
+    _assertIsMainThread();
+    if (!_explicitQuit && (_messageBoxCount > 0 || _windowCount > 0 ||
+                           (_keptManager && _keptManager.HasKeptSessions()) ||
+                           _app.Logic().Settings().GlobalSettings().AllowHeadless()))
+    {
+        return;
+    }
+    if (_independentHost && _independentHost->TryCommitQuit() != S_OK)
+    {
+        // A final release may occur on any worker. Recheck on the dispatcher
+        // only while shutdown is waiting; never quit from a stale count.
+        _quitRecheck.Start();
+        return;
+    }
+    LOG_IF_FAILED(TerminalProtocolComServer::s_StopHookListening());
+    PostQuitMessage(0);
 }
 
 void WindowEmperor::_setupKeptSessions()
 {
     _keptManager = _app.Logic().ContentManager();
     _keptDispatcher = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
+#ifdef _DEBUG
+    if (!IsPackaged() && _app.Logic().Settings().IsPortableMode())
+    {
+        const auto directory = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(nullptr) }.parent_path();
+        if (std::filesystem::is_regular_file(directory / L".headless-preview"))
+        {
+            _independentHost = _keptManager.as<::Microsoft::Terminal::IIndependentHost>();
+            _quitRecheck = _keptDispatcher.CreateTimer();
+            _quitRecheck.IsRepeating(false);
+            _quitRecheck.Interval(250ms);
+            _quitRecheck.Tick([this](auto&&, auto&&) { _postQuitMessageIfNeeded(); });
+            winrt::check_hresult(_independentHost->EnablePreview());
+        }
+    }
+#endif
     _keptChanged = _keptManager.KeptSessionsChanged(winrt::auto_revoke, [this](auto&&, auto&&) {
         const auto pages = _keptManager.KeptPages();
         {
@@ -1271,6 +1316,7 @@ LRESULT WindowEmperor::_messageHandler(HWND window, UINT const message, WPARAM c
                 _windows.size() == 1 &&
                 globalSettings.ShouldUsePersistedLayout() &&
                 !_keptManager.HasKeptSessions() &&
+                (!_independentHost || _independentHost->HasIndependentLifetime() == S_FALSE) &&
                 !globalSettings.AllowHeadless();
 
             if (!shouldKeepWindow)

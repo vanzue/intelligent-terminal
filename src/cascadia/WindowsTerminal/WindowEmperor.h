@@ -19,6 +19,7 @@ Abstract:
 
 #include <mutex>
 #include "../inc/WindowPersistence.h"
+#include "../inc/IndependentHost.h"
 
 class AppHost;
 struct TerminalProtocolComServer;
@@ -55,6 +56,7 @@ public:
     // CreateNewWindow is used for creating a new window from existing Content
     void CreateNewWindow(winrt::TerminalApp::WindowRequestedArgs args);
     void HandleCommandlineArgs(int nCmdShow);
+    void RequestQuitAll();
     void FocusTabInAnyWindow(const winrt::TerminalApp::Tab& tab) const;
     // OpenWindow is used for opening a new window or summoning an existing window by name.
     void OpenWindow(const winrt::hstring& name);
@@ -87,7 +89,7 @@ private:
     safe_void_coroutine _dispatchCommandlineCurrentDesktop(winrt::TerminalApp::CommandlineArgs args);
     LRESULT _messageHandler(HWND window, UINT message, WPARAM wParam, LPARAM lParam) noexcept;
     void _createMessageWindow(const wchar_t* className);
-    void _postQuitMessageIfNeeded() const;
+    void _postQuitMessageIfNeeded();
     safe_void_coroutine _showMessageBox(winrt::hstring message, bool error);
     void _notificationAreaMenuRequested(WPARAM wParam);
     void _notificationAreaMenuClicked(WPARAM wParam, LPARAM lParam);
@@ -123,6 +125,9 @@ private:
     static constexpr UINT _closeAllKeptTabsMenuId = 1;
     bool _notificationIconShown = false;
     winrt::TerminalApp::ContentManager _keptManager{ nullptr };
+    winrt::com_ptr<Microsoft::Terminal::IIndependentHost> _independentHost;
+    winrt::Windows::System::DispatcherQueueTimer _quitRecheck{ nullptr };
+    bool _explicitQuit{};
     mutable std::mutex _keptPagesMutex;
     std::vector<winrt::TerminalApp::TerminalPage> _keptPages;
     winrt::Windows::System::DispatcherQueue _keptDispatcher{ nullptr };

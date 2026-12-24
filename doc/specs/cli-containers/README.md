@@ -9,10 +9,10 @@ The [M1.2b owner tests](12-validation-and-proof.md#m12b-handoff) use
 `ContentManager` to retain and retire the same projected content without a
 view. They cover [failure after root creation](12-validation-and-proof.md#reader-setup-failure-after-creation),
 [sealed text screens, expiry and full-budget samples](12-validation-and-proof.md#retention-and-resource-samples).
-This is an isolated integration path, not a user launch feature. Production
-resource limits, zero-window recovery and attach remain unqualified. The
-[next shutdown checks](13-interleavings.md#m12c-handoff-split-the-shutdown-steps)
-are finite models, not a running window-manager test.
+The [M1.2c portable Debug preview](12-validation-and-proof.md#m12c-portable-preview)
+now exercises the real window manager with a fixed native counter. It is not
+a general launch command, a public protocol or an attached view. Production
+resource limits and recovery under loss of the local route remain open.
 
 **A terminal is independent of its presentation.** Start a shell, a build or
 an agent once. Show it in a pane now, later, or never. Detach the view and
@@ -32,6 +32,23 @@ does not survive the exit of the Terminal process.
 Start with [the terminal and its view](attachable-terminals.md) and
 [agent interaction and scheduling](00-agent-interaction.md). A user showing
 or hiding a worker must not change who receives its result or wake the model.
+
+## Try the local preview
+
+Use the [staged executable](12-validation-and-proof.md#m12c-portable-preview),
+not the installed app or a new build directory. In **Background terminals / Preview**:
+
+1. Select **Start counter** and **Run 10s**. Note both session IDs. Neither
+   counter opens a tab. The ordinary shell below the list is separate.
+2. Close the window with **X**, wait about 15 seconds, then reopen **the same
+   executable**. The long counter should have advanced with its original PID
+   and session. The brief one should read **Finished · Counter 10**.
+3. **Close** removes only that row and stops its program if still running.
+   **Quit preview** asks before stopping all work. Try **Cancel** first.
+
+The long counter runs for up to 15 minutes. Finished screens normally expire
+10 minutes after sealing. A different portable directory starts a different
+owner. This experiment does not recover work after the owner process dies.
 
 ## M0: what must be true before implementation?
 

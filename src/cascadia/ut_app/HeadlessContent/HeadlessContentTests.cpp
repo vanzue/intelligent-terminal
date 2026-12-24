@@ -4,6 +4,7 @@
 #include "../../UnitTests_Control/pch.h"
 #include "../../UnitTests_Control/MockControlSettings.h"
 #include "../../TerminalApp/ContentManager.h"
+#include "../../inc/IndependentHost.h"
 #include "../../TerminalControl/HeadlessControl.h"
 #include "../../TerminalConnection/ConptyLaunch.h"
 #include <fstream>
@@ -49,6 +50,7 @@ namespace TerminalAppUnitTests
         TEST_METHOD(OwnerResourceStress);
         TEST_METHOD(OwnerResourceSoak);
         TEST_METHOD(OwnerReaderFailure);
+        TEST_METHOD(OwnerQuitBarrier);
         void _resourceStress(int cycles);
 
         struct Owner
@@ -682,6 +684,76 @@ namespace TerminalAppUnitTests
         VERIFY_ARE_EQUAL(GetProcessId(root.get()), facts.rootPid);
         VERIFY_IS_TRUE(facts.sessionId == connection.SessionId());
         VERIFY_IS_FALSE(output);
+    }
+
+    void HeadlessContentTests::OwnerQuitBarrier()
+    {
+        Owner owner;
+        const auto host = owner.manager.try_as<::Microsoft::Terminal::IIndependentHost>();
+        VERIFY_IS_TRUE(static_cast<bool>(host));
+        VERIFY_ARE_EQUAL(RPC_E_WRONG_THREAD, host->TryCommitQuit());
+        Manager::IndependentStart first;
+        Manager::IndependentStart second;
+        wil::shared_event ready;
+        Control::ControlInteractivity borrowed{ nullptr };
+        const auto start = [&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            return owner.manager->StartIndependent(*settings, recipe(L"fast exit"), 120, 40);
+        };
+        owner.run([&] {
+            VERIFY_ARE_EQUAL(S_FALSE, host->HasIndependentLifetime());
+            first = start();
+            VERIFY_ARE_EQUAL(S_OK, first.launch.result);
+            VERIFY_ARE_EQUAL(S_OK, host->HasIndependentLifetime());
+            VERIFY_ARE_EQUAL(S_FALSE, host->TryCommitQuit());
+            VERIFY_ARE_EQUAL(S_OK, host->BeginQuit());
+            VERIFY_ARE_EQUAL(S_FALSE, host->BeginQuit());
+            VERIFY_THROWS(start(), wil::ResultException);
+            VERIFY_ARE_EQUAL(S_OK, host->FinishQuit(FALSE));
+            VERIFY_ARE_EQUAL(first.contentId, owner.manager->TryLookupIndependent(first.launch.sessionId).Id());
+            VERIFY_IS_TRUE(owner.manager->IndependentSessions() == std::vector{ first.launch.sessionId });
+            ready = finalized(owner.manager->TryLookupIndependent(first.launch.sessionId));
+        });
+        VERIFY_IS_TRUE(ready.wait(8000));
+        owner.run([&] { VERIFY_IS_TRUE(owner.manager->CloseIndependent(first.launch.sessionId)); });
+        VERIFY_IS_TRUE(first.released.wait(5000));
+        owner.run([&] {
+            // A worker has refunded A. Before the dispatcher handles that
+            // notice, B can reserve a new lifetime. Recheck the live ledger.
+            second = start();
+            VERIFY_ARE_EQUAL(S_OK, second.launch.result);
+            VERIFY_ARE_EQUAL(S_FALSE, host->TryCommitQuit());
+            borrowed = owner.manager->TryLookupIndependent(second.launch.sessionId);
+            ready = finalized(borrowed);
+        });
+        VERIFY_IS_TRUE(ready.wait(8000));
+        owner.run([&] {
+            VERIFY_ARE_EQUAL(S_OK, host->BeginQuit());
+            VERIFY_ARE_EQUAL(S_OK, host->FinishQuit(TRUE));
+            VERIFY_FAILED(host->FinishQuit(FALSE));
+            VERIFY_IS_TRUE(owner.manager->IndependentSessions().empty());
+            VERIFY_IS_FALSE(static_cast<bool>(owner.manager->TryLookupIndependent(second.launch.sessionId)));
+            VERIFY_ARE_EQUAL(S_FALSE, host->TryCommitQuit());
+            VERIFY_THROWS(start(), wil::ResultException);
+        });
+        borrowed = nullptr;
+        VERIFY_IS_TRUE(second.released.wait(5000));
+        owner.run([&] {
+            VERIFY_ARE_EQUAL(S_OK, host->TryCommitQuit());
+            VERIFY_THROWS(start(), wil::ResultException);
+            VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
+        });
+
+        Owner idle;
+        idle.run([&] {
+            const auto other = idle.manager.as<::Microsoft::Terminal::IIndependentHost>();
+            VERIFY_ARE_EQUAL(S_OK, other->BeginQuit());
+            VERIFY_ARE_EQUAL(S_FALSE, other->TryCommitQuit());
+            VERIFY_ARE_EQUAL(S_OK, other->FinishQuit(FALSE));
+            VERIFY_ARE_EQUAL(S_OK, other->TryCommitQuit());
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            VERIFY_THROWS(idle.manager->StartIndependent(*settings, recipe(L"fast exit"), 120, 40), wil::ResultException);
+        });
     }
 
     void HeadlessContentTests::OwnerRejectsBeforeLaunch()

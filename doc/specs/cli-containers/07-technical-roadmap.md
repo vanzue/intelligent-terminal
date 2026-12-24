@@ -80,9 +80,10 @@ No new product entry point, UI attachment, CLI or application adapter is needed.
   The [resource runs](12-validation-and-proof.md#retention-and-resource-samples)
   sample the test host, not a safe production budget. Still measure variable
   payloads, reflow and whole-process costs.
-- **M1.2c — zero-window recovery.** Exercise the [owner policy](08-system-architecture.md)
-  after the last window closes, including access to the local list and explicit
-  close without the tray.
+- **M1.2c — zero-window recovery.** The [portable Debug preview](12-validation-and-proof.md#m12c-portable-preview)
+  exercises the [owner policy](08-system-architecture.md) with a real window,
+  a fixed native counter and a local management list. This is not a general
+  launch UI or a substitute for the M3 protocol and authorization gate.
 
 **M1 exit:** both G1 and G2. Any hidden control or required window measurement
 fails the headless test. M2, not M1, is responsible for showing the first frame.

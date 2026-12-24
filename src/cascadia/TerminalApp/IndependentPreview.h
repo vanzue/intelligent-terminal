@@ -1,0 +1,190 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+#pragma once
+
+#include <winstring.h>
+#include "ContentManager.h"
+#include "../TerminalSettingsAppAdapterLib/TerminalSettings.h"
+
+// Opt-in portable Debug preview only. Never accept a command line, an
+// executable, a shell or caller-provided session IDs from this surface.
+namespace winrt::TerminalApp::implementation::IndependentPreview
+{
+    using namespace Windows::UI::Xaml;
+    using namespace Windows::UI::Xaml::Controls;
+    using Windows::UI::Xaml::Automation::AutomationProperties;
+
+    inline ContentManager::IndependentStart StartCounter(ContentManager& owner, const Microsoft::Terminal::Settings::Model::CascadiaSettings& settings, const bool brief)
+    {
+        THROW_HR_IF(E_ACCESSDENIED, !owner.PreviewEnabled());
+        const auto dir = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(nullptr) }.parent_path();
+        const auto counter = dir / L"HeadlessCounter.exe";
+        const auto control = Microsoft::Terminal::Settings::TerminalSettings::CreateWithNewTerminalArgs(settings, nullptr).DefaultSettings();
+        const Windows::Foundation::Collections::ValueSet recipe;
+        recipe.Insert(L"applicationOutputOnly", box_value(true));
+        recipe.Insert(L"nativeExecutable", box_value(hstring{ counter.c_str() }));
+        const hstring args[]{ brief ? L"brief" : L"long" };
+        recipe.Insert(L"nativeArguments", Windows::Foundation::PropertyValue::CreateStringArray(args));
+        recipe.Insert(L"startingDirectory", box_value(hstring{ dir.c_str() }));
+        recipe.Insert(L"initialCols", box_value(120u));
+        recipe.Insert(L"initialRows", box_value(40u));
+        return owner.StartIndependent(*control, recipe, 120, 40);
+    }
+
+    inline std::wstring ReadCounter(const Microsoft::Terminal::Control::ControlCore& core)
+    {
+        const auto grid = core.as<Microsoft::Terminal::Control::IHeadlessControl>();
+        if (!grid->FinalizedAtMs())
+        {
+            return fmt::format(L"Running   ·   {}", core.ReadBufferTail(1, 96).c_str());
+        }
+        // This fixture always writes one line at the active origin. Never
+        // substitute live buffer text when the final screen is unavailable.
+        winrt::com_ptr<Microsoft::Terminal::Control::IFinalScreen> screen;
+        uint32_t offsets[121]{};
+        uint32_t readable{};
+        BOOL wrapped{};
+        wil::unique_any<HSTRING, decltype(&::WindowsDeleteString), ::WindowsDeleteString> row;
+        if (grid->HeadlessDrainStatus() != Microsoft::Terminal::TerminalConnection::DrainStatus::Complete ||
+            FAILED(grid->GetFinalScreen(screen.put())) || FAILED(screen->ReadRow(0, 121, offsets, &readable, &wrapped, row.addressof())))
+        {
+            return L"Stopped   ·   Final screen unavailable";
+        }
+        const std::wstring_view text{ WindowsGetStringRawBuffer(row.get(), nullptr) };
+        return fmt::format(L"Finished   ·   {}", text.substr(0, text.find_last_not_of(L' ') + 1));
+    }
+
+    inline Button Action(const hstring& label, const hstring& id)
+    {
+        const Button button;
+        button.Content(box_value(label));
+        AutomationProperties::SetAutomationId(button, id);
+        return button;
+    }
+
+    inline Grid Line(const UIElement& left, const UIElement& right)
+    {
+        const Grid line;
+        line.ColumnDefinitions().Append(ColumnDefinition{});
+        const ColumnDefinition actions;
+        actions.Width({ 1, GridUnitType::Auto });
+        line.ColumnDefinitions().Append(actions);
+        Grid::SetColumn(right.as<FrameworkElement>(), 1);
+        line.Children().Append(left);
+        line.Children().Append(right);
+        return line;
+    }
+
+    inline void Install(const StackPanel& panel,
+                        const TerminalApp::ContentManager& manager,
+                        const Microsoft::Terminal::Settings::Model::CascadiaSettings& settings,
+                        const winrt::delegate<void()>& quit)
+    {
+        const StackPanel preview;
+        preview.Margin({ 16, 10, 16, 10 });
+        preview.Spacing(6);
+        const TextBlock heading;
+        heading.Text(L"Background terminals  /  Preview");
+        heading.FontSize(17);
+        heading.VerticalAlignment(VerticalAlignment::Center);
+        const StackPanel actions;
+        actions.Orientation(Orientation::Horizontal);
+        actions.Spacing(8);
+        const auto start = Action(L"Start counter", L"HeadlessStart");
+        const auto brief = Action(L"Run 10s", L"HeadlessBrief");
+        const auto exit = Action(L"Quit preview", L"HeadlessQuit");
+        actions.Children().Append(start);
+        actions.Children().Append(brief);
+        actions.Children().Append(exit);
+        preview.Children().Append(Line(heading, actions));
+
+        const TextBlock status;
+        status.FontSize(13);
+        status.Opacity(0.8);
+        status.TextWrapping(TextWrapping::Wrap);
+        status.Text(L"Start a 15-minute counter or run one for 10 seconds. Close the window and reopen this preview to find them again.");
+        AutomationProperties::SetAutomationId(status, L"HeadlessStatus");
+        preview.Children().Append(status);
+        const StackPanel rows;
+        rows.Spacing(6);
+        const ScrollViewer scroll;
+        scroll.MaxHeight(180);
+        scroll.Content(rows);
+        preview.Children().Append(scroll);
+
+        const auto launch = [manager, settings, status](const bool shortRun) {
+            try
+            {
+                const auto receipt = StartCounter(*get_self<ContentManager>(manager), settings, shortRun);
+                if (FAILED(receipt.launch.result))
+                {
+                    const auto message = receipt.launch.rootPid ? L"The counter may have run. No retry was made." : L"No process was created.";
+                    status.Text(fmt::format(L"Startup failed (0x{:08X}). {}", static_cast<uint32_t>(receipt.launch.result), message));
+                    return;
+                }
+                status.Text(L"Started without a tab. Finished screens stay available for 10 minutes unless you close them first.");
+            }
+            catch (...)
+            {
+                status.Text(fmt::format(L"Could not start the counter (0x{:08X}).", static_cast<uint32_t>(wil::ResultFromCaughtException())));
+            }
+        };
+        start.Click([launch](auto&&, auto&&) { launch(false); });
+        brief.Click([launch](auto&&, auto&&) { launch(true); });
+        exit.Click([quit](auto&&, auto&&) { quit(); });
+
+        // Keep no control/connection references in the page. A row's Close
+        // action always targets its original GUID, never the current index.
+        const auto timer = Windows::System::DispatcherQueue::GetForCurrentThread().CreateTimer();
+        timer.Interval(std::chrono::milliseconds{ 400 });
+        timer.Tick([manager, weak = make_weak(rows), previous = std::vector<guid>{}](const auto& sender, auto&&) mutable {
+            try
+            {
+                const auto list = weak.get();
+                if (!list)
+                {
+                    sender.Stop();
+                    return;
+                }
+                const auto owner = get_self<ContentManager>(manager);
+                auto ids = owner->IndependentSessions();
+                if (ids != previous)
+                {
+                    list.Children().Clear();
+                    for (const auto& id : ids)
+                    {
+                        const auto session = to_hstring(id);
+                        const auto close = Action(L"Close", L"HeadlessClose-" + session);
+                        close.Click([manager, id](auto&&, auto&&) { get_self<ContentManager>(manager)->CloseIndependent(id); });
+                        const TextBlock text;
+                        text.IsTextSelectionEnabled(true);
+                        text.TextWrapping(TextWrapping::Wrap);
+                        text.VerticalAlignment(VerticalAlignment::Center);
+                        AutomationProperties::SetAutomationId(text, L"HeadlessSession-" + session);
+                        list.Children().Append(Line(text, close));
+                    }
+                    previous = std::move(ids);
+                }
+                uint32_t index = 0;
+                for (const auto& id : previous)
+                {
+                    const auto line = list.Children().GetAt(index++).as<Grid>();
+                    if (const auto content = owner->TryLookupIndependent(id))
+                    {
+                        const auto text = line.Children().GetAt(0).as<TextBlock>();
+                        const auto value = fmt::format(L"{}\nSession {}", ReadCounter(content.Core()), to_hstring(id).c_str());
+                        if (text.Text() != value)
+                        {
+                            text.Text(value);
+                        }
+                    }
+                }
+            }
+            CATCH_LOG();
+        });
+        preview.Loaded([timer](auto&&, auto&&) { timer.Start(); });
+        preview.Unloaded([timer](auto&&, auto&&) { timer.Stop(); });
+        panel.Children().Append(preview);
+    }
+}

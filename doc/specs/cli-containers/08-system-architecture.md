@@ -65,7 +65,7 @@ second public execution address.
 
 ### Internal ownership experiment
 
-The M1.2b [owner entry](../../../src/cascadia/TerminalApp/ContentManager.cpp#L69)
+The M1.2b [owner entry](../../../src/cascadia/TerminalApp/ContentManager.cpp#L170)
 is C++ only. It runs on the `ContentManager` dispatcher, not through the shell,
 a protocol verb or the kept-tab UI. Reserve record and grid capacity before
 allocation. Activate `ControlInteractivity` and query the [private grid interface](../../../src/cascadia/TerminalControl/HeadlessControl.h)
@@ -83,7 +83,7 @@ is released. This accounts for the grid, an executing observer, an outstanding
 final-screen reference and deferred connection destruction. It is not a process
 keep-alive or a byte quota.
 
-The [owner sweep](../../../src/cascadia/TerminalApp/ContentManager.cpp#L232)
+The [owner sweep](../../../src/cascadia/TerminalApp/ContentManager.cpp#L336)
 orders finalized, detached records by monotonic seal time, then content ID.
 Lookup enforces the original deadline even if the dispatcher tick is late.
 A timer reclaims expired records; an explicit pressure target can retire older
@@ -139,33 +139,42 @@ globally or create an invisible XAML window per terminal.
 
 ### Three shutdown paths to qualify in M1.2c
 
-These are integration requirements, not behavior proved by the owner fixture.
+The [portable Debug preview](12-validation-and-proof.md#m12c-portable-preview)
+connects the projected manager to `WindowEmperor` through a [private lifetime
+interface](../../../src/cascadia/inc/IndependentHost.h). No terminal contents,
+commands or general-purpose launch operations cross that boundary. The preview
+is enabled only for the separately staged unpackaged, portable host with the
+`.headless-preview` marker. These requirements still apply to a future product
+entry point.
 
 - **Ordinary last close.** Use the same independent-lifetime predicate in the
-  [persistence decision](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1270)
-  and [automatic quit](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1171).
+  [persistence decision](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1315)
+  and [automatic quit](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1194).
   When work survives, preserve the ordinary startup snapshot, not the closed
-  host in the routing array. A worker releasing the last charge requests a
-  dispatcher recheck. It does not post `WM_QUIT` itself: another admission or
-  window may already have won. Commit shutdown and close admission together.
-- **Explicit Quit.** [Page confirmation](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L16569)
-  currently leads to [a direct quit message](../../../src/cascadia/WindowsTerminal/AppHost.cpp#L1162),
-  bypassing automatic quit entirely. Freeze new independent admissions while
+  host in the routing array. A worker releasing the last charge never posts
+  `WM_QUIT`. While waiting for shutdown, the preview arms a one-shot 250 ms
+  recheck on the owner dispatcher. Every tick checks the current windows and
+  reservations, not a cached count. The [quit commit](../../../src/cascadia/TerminalApp/ContentManager.cpp#L137)
+  fences admission before the host leaves its message loop.
+- **Explicit Quit.** [Page confirmation](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L16589)
+  used to lead to a direct quit message. [AppHost](../../../src/cascadia/WindowsTerminal/AppHost.cpp#L1162)
+  now routes this to the emperor, preserving immediate quit outside the
+  preview. Freeze new independent admissions while
   confirming the outstanding work. A second request during confirmation is
   not consent. Cancellation or loss of the dialog restores admission unless
   shutdown already won. On confirmation retire the records and resolve cleanup
-  **before** leaving the message loop: the [exit path](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L848)
+  **before** leaving the message loop: the [exit path](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L859)
   terminates the process and cannot rely on ordinary destructors.
-- **OS end session.** Keep [system shutdown](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1481)
+- **OS end session.** Keep [system shutdown](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1527)
   distinct. Do not wait for interactive confirmation or promise recovery across
   process death. Persist ordinary layouts only, never an independent launch
   recipe or a claim of successful worker completion.
 
 ### Recoverability without a tray icon
 
-An owner can be alive but unreachable. The [tray path](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L2026)
+An owner can be alive but unreachable. The [tray path](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L2072)
 records desired visibility, not proof of successful icon registration. The
-[protocol page list](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1201)
+[protocol page list](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1246)
 can be empty even with live independent content.
 
 Make the local management list accessible from a normal window opened through
@@ -210,7 +219,7 @@ admission. Reclaiming content removes the screen, not the separate, bounded
 operation outcome. Explicit close removes access to the screen without waiting
 for expiry. Removal from lookup is not proof of disposal:
 [`ControlInteractivity::Close`](../../../src/cascadia/TerminalControl/ControlInteractivity.cpp#L131)
-raises `Closed` before closing the core, and the [ordinary close handler](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1219)
+raises `Closed` before closing the core, and the [ordinary close handler](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1323)
 can remove the table entry then. For managed content keep the lifetime reference
 and charges until callbacks, I/O and presentation resources are released.
 

@@ -30,6 +30,7 @@ Abstract:
 #include "ContentManager.g.h"
 #include "SharedWta.h"
 #include "../inc/CopilotResumeReport.h"
+#include "../inc/IndependentHost.h"
 #include "../TerminalConnection/ConptyLaunch.h"
 #include "../TerminalControl/HeadlessControl.h"
 
@@ -43,7 +44,7 @@ namespace winrt::TerminalApp::implementation
         uint64_t captureOrdinal{};
     };
 
-    struct ContentManager : ContentManagerT<ContentManager>
+    struct ContentManager : ContentManagerT<ContentManager, ::Microsoft::Terminal::IIndependentHost>
     {
     public:
         ContentManager() = default;
@@ -71,6 +72,13 @@ namespace winrt::TerminalApp::implementation
         uint32_t SweepIndependent(uint32_t pressureCount = 0);
         bool CloseIndependent(const winrt::guid& sessionId);
         IndependentUsage IndependentCharges() const;
+        std::vector<winrt::guid> IndependentSessions() const;
+        bool PreviewEnabled() const noexcept { return _previewEnabled; }
+        HRESULT STDMETHODCALLTYPE EnablePreview() noexcept override;
+        HRESULT STDMETHODCALLTYPE HasIndependentLifetime() noexcept override;
+        HRESULT STDMETHODCALLTYPE BeginQuit() noexcept override;
+        HRESULT STDMETHODCALLTYPE FinishQuit(BOOL confirmed) noexcept override;
+        HRESULT STDMETHODCALLTYPE TryCommitQuit() noexcept override;
 
         Microsoft::Terminal::Control::ControlInteractivity CreateCore(const Microsoft::Terminal::Control::IControlSettings& settings,
                                                                       const Microsoft::Terminal::Control::IControlAppearance& unfocusedAppearance,
@@ -280,6 +288,18 @@ namespace winrt::TerminalApp::implementation
             winrt::guid sessionId{};
             bool independent{ false };
         };
+        // Only the owner dispatcher changes admission. The ledger itself can
+        // be refunded from arbitrary final-release threads under _mutex.
+        enum class Admission
+        {
+            Open,
+            Confirming,
+            Stopping,
+            Committed
+        };
+        Admission _admission{ Admission::Open };
+        bool _startingIndependent{};
+        bool _previewEnabled{};
         struct IndependentReservation;
         enum class IndependentPhase
         {
