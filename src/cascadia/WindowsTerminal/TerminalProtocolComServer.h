@@ -14,6 +14,7 @@
 
 #include "ITerminalProtocol.h"
 #include "../inc/BoundedDispatchQueue.h"
+#include "../TerminalProtocol/PaneStatus.h"
 
 namespace Json
 {
@@ -72,7 +73,7 @@ TerminalProtocolComServer : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::
     STDMETHODIMP CreateNativeProfileResumeTab(unsigned __int64 windowId, BSTR eventJson, BSTR* json) override;
 
     // Static setup — must be called before s_StartListening().
-    static void s_setEmperor(WindowEmperor* emperor) noexcept;
+    static void s_setEmperor(WindowEmperor* emperor, Microsoft::Terminal::Protocol::PaneStatus::Source paneStatus) noexcept;
 
     static HRESULT s_StartListening();
     [[nodiscard]] static HRESULT s_StopHookListening() noexcept;
@@ -163,4 +164,5 @@ private:
     static void _dispatchSessionRegistryChangedToPage(const winrt::hstring& eventJson);
 
     static WindowEmperor* s_emperor;
+    static Microsoft::Terminal::Protocol::PaneStatus::Source s_paneStatus;
 };

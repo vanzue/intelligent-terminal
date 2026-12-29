@@ -60,10 +60,13 @@ second execution engine. The initial scope is one Terminal process and at most
 one attached view per terminal. No new daemon is required. A live terminal
 does not survive the exit of the Terminal process.
 
-The [Terminal Server design](17-terminal-server.md) describes the next
-architectural step: give `wtcli`, GUI clients and WTA a common logical owner,
-then evaluate a separate runtime process. It maps today's COM calls to their
-owners without changing the first profile or advertising new commands.
+The [Terminal Server design](17-terminal-server.md) maps today's COM calls
+to their owners. The first implementation shares read-only process observations
+between the runtime and the legacy pane adapter. [Hide, Keep Running and Detach](17-terminal-server.md#ts21-pane-visibility-and-retention)
+retain different things; none creates a second execution record. There is no
+new public command or separate runtime executable. The [session smoke test](12-validation-and-proof.md#ts3-process-status)
+checks the same counter in a visible split, hidden split, kept group and
+windowless owner, plus a separate unbound terminal that is not a pane.
 
 Start with [the terminal and its view](attachable-terminals.md) and
 [agent interaction and scheduling](00-agent-interaction.md). A user showing

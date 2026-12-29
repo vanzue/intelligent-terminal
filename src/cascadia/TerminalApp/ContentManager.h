@@ -32,6 +32,7 @@ Abstract:
 #include "../inc/CopilotResumeReport.h"
 #include "../inc/IndependentHost.h"
 #include "../TerminalConnection/ConptyLaunch.h"
+#include "../TerminalConnection/SessionProcess.h"
 #include "../TerminalControl/HeadlessControl.h"
 
 #include <inc/cppwinrt_utils.h>
@@ -63,6 +64,31 @@ namespace winrt::TerminalApp::implementation
         {
             THROW_HR_IF_NULL(E_INVALIDARG, clock);
         }
+
+        // Internal, by-value observation of an exact connection. Pane visibility
+        // and kept group membership are GUI facts, not connection states.
+        enum class Presentation
+        {
+            Unbound,
+            Claimed,
+            Bound
+        };
+        struct IndependentStatus
+        {
+            Presentation presentation{};
+            uint64_t generation{};
+            Microsoft::Terminal::TerminalConnection::DrainStatus transport{};
+            Microsoft::Terminal::TerminalConnection::DrainStatus drain{};
+            uint64_t finalizedAtMs{};
+        };
+        struct SessionSnapshot
+        {
+            winrt::guid sessionId{};
+            uint64_t contentId{};
+            Microsoft::Terminal::TerminalConnection::SessionProcess process;
+            std::optional<IndependentStatus> independent;
+        };
+        [[nodiscard]] std::optional<SessionSnapshot> TryGetSessionSnapshot(winrt::guid sessionId) const;
 
         // Internal owner experiment. No IDL or user admission path.
         struct IndependentStart
@@ -378,12 +404,6 @@ namespace winrt::TerminalApp::implementation
             Microsoft::Terminal::Control::ControlInteractivity content{ nullptr };
             wil::unique_threadpool_work_nowait work;
             static void CALLBACK Run(PTP_CALLBACK_INSTANCE, void* context, PTP_WORK) noexcept;
-        };
-        enum class Presentation
-        {
-            Unbound,
-            Claimed,
-            Bound
         };
         struct IndependentView
         {

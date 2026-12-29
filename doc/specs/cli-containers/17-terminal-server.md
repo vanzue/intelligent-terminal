@@ -7,8 +7,9 @@ Terminal Server per instance scope. It owns the WT Protocol endpoint and the
 managed terminal runtime. A GUI client owns windows and renders views. `wtcli`
 and WTA use the same protocol; the runtime must also work without WTA.
 
-**Status:** TS1 is a source inventory; TS2 is the proposed boundary. There is
-no `TerminalServer.exe` today. B9 demonstrates a living `WindowsTerminal.exe`
+**Status:** The first in-process slice shares a [read-only process snapshot](#ts22-read-only-session-lookup)
+between the content owner and the legacy pane adapter. It does not move the
+server to another process. B9 demonstrates a living `WindowsTerminal.exe`
 with zero windows, not a surviving server after that process exits. The
 [existing release gates](12-validation-and-proof.md#evidence-required-to-advance)
 still apply. TS numbers distinguish this work from the S1–S10 scenarios.
@@ -42,7 +43,7 @@ not move activation or instance discovery.
 
 There are two different searches today. `GetWindows()` snapshots live hosts.
 [GetProtocolPages](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1313)
-also includes retained pages. On a page, [_RuntimeTabs](../../../src/cascadia/TerminalApp/TabManagement.cpp#L999)
+also includes retained pages. On a page, [_RuntimeTabs](../../../src/cascadia/TerminalApp/TabManagement.cpp#L1032)
 includes kept tabs. Neither search is the independent session registry.
 Preserve that distinction during extraction, including with zero visible windows.
 
@@ -60,7 +61,7 @@ The last column is a target responsibility, not a change to old verbs.
 | `set-env` | — | Formats the inherited CLSID locally | Client only. No registration, lookup or session variable mutation. |
 | `list-windows` | `ListWindows` | Live hosts and most recent activation | Server aggregates GUI snapshots. No synthetic window for a detached job. |
 | `list-tabs` | `ListTabs` | Protocol pages; client defaults to first window | GUI reports tabs, including existing kept-tab semantics. |
-| `list-panes` | `ListPanes` | Protocol pages and tab filter; client can resolve first tab | GUI reports layout. Window ID `0` and tab ID `UINT32_MAX` are filter sentinels. |
+| `list-panes` | `ListPanes` | Full pane trees, including hidden splits; client can resolve first tab | GUI reports layout. Window ID `0` and tab ID `UINT32_MAX` are filter sentinels. |
 | `active-pane` | `GetActivePane` | Most recent host, focused tab, effective source pane | GUI resolves the source, not necessarily the focused agent control. |
 | `list-profiles` | `ListProfiles` | Capability check, then effective profiles on most recent page | Settings adapter; keep dynamic profile resolution, not a settings-file parse. |
 | `get-settings` | `GetSettings` | Reads settings file without a page; custom ACP projection in client | Settings adapter plus existing client projection. Do not confuse file and effective settings. |
@@ -69,16 +70,16 @@ The last column is a target responsibility, not a change to old verbs.
 | `pane-status` | `GetProcessStatus` | Page resolves pane and projects connection state and optional root evidence | Preserve legacy mapping. Runtime supplies managed process and drain evidence separately. |
 | `wait-for` | `GetProcessStatus` | Client resolves once and polls on one connection | Keep legacy polling. A future managed wait follows the original connection, not its view. |
 | `new-tab` | `CreateTab`, `CreateAgentCliTab` | Explicit or most recent host, profile selection, pane creation and layout | GUI owns placement; server coordinates managed launch. `--background` still creates a tab. |
-| `split-pane` | `SplitPane`, `SplitAgentCliPane` | Live host, anchor pane, directory and split layout | GUI owns split geometry and focus. Existing split may focus the anchor; it is not an inert attach. |
+| `split-pane` | `SplitPane`, `SplitAgentCliPane` | Live host, visible anchor, directory and split layout. A hidden anchor fails. | GUI owns split geometry and focus. Existing split may focus the anchor; it is not an inert attach. |
 | `native-profile-resume` | `CreateNativeProfileResumeTab` | Exact nonzero window; direct creation receipt | Native-agent adapter plus GUI. Never convert a request result to a broadcast. |
 | `kill-pane` | `ClosePane` | Page requests normal pane close | GUI applies close policy. Not detach, and not an arbitrary process kill. |
-| `focus-pane` | `FocusPane` | Live windows, most recent first; may restore a kept group and summon the window | Route to the GUI. Do not invent a view for an unbound session. |
+| `focus-pane` | `FocusPane` | Most recent window first; can restore a kept group and reveal the addressed hidden leaf | Route to the GUI. Do not invent a view for an unbound session. |
 | `send-keys` | `SendInput` | Client translates tokens unless `--raw`; page normalizes LF to CR and calls `TermControl` | Preserve the pane path. Managed input is a separate operation, not a fallback writer. |
 | `publish` | `SendEvent` | Raw JSON, classified at server | Server routes by event kind; receiving GUI performs UI work. |
 | `send-event` | `SendEvent` | Builds the `agent_event` envelope | Keep legacy hook compatibility. Missing source stays unknown, never the active pane. |
 | `agent-hook` | `SendEvent`, sometimes `GetPaneContext` | Hook bridge with explicit origin; best-effort delivery | Client adapts hook data; server routes; WTA owns agent semantics. |
 | `listen` | `Subscribe`, `Unsubscribe`, `OnEvent` | Per-subscriber delivery, reverse callback into client, local filtering | Server owns bounded delivery; client owns filtering, readiness and stdout. |
-| No dedicated CLI verbs | `GetSessionVariable`, `SetSessionVariable` | [Stored on Pane](../../../src/cascadia/TerminalApp/Pane.cpp#L2882) | Keep pane-scoped. Do not silently create runtime metadata with different lifetime. |
+| No dedicated CLI verbs | `GetSessionVariable`, `SetSessionVariable` | [Stored on Pane](../../../src/cascadia/TerminalApp/Pane.cpp#L2808) | Keep pane-scoped. Do not silently create runtime metadata with different lifetime. |
 
 ### Compatibility cases that cross components
 
@@ -89,9 +90,9 @@ The last column is a target responsibility, not a change to old verbs.
   after GUI replacement. A brand CLSID alone does not identify a session.
 - Preserve HRESULTs, JSON shapes, optional fields, CLI exit codes, aliases,
   version/capability checks and interface IDs/order. `--raw` does not remove
-  [page-side normalization](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L924).
+  [page-side normalization](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L902).
   An empty `SendInput` with a valid nonzero target remains a no-op.
-- [SendEvent](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L1540)
+- [SendEvent](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L1530)
   is not just pub/sub. Preserve directed UI notifications, broadcasts and
   request results as distinct paths. Do not block producers on a slow sink.
   Disconnecting a subscriber ends its delivery, not its terminal.
@@ -168,6 +169,46 @@ not automatic focus or a new process. Availability of an external operation
 still depends on the [M3 contract](11-protocol-and-authorization.md). Loss of
 the runtime itself ends the live scope. No recovery from a saved GUID.
 
+### TS2.1: Pane visibility and retention
+
+The fork's [pane visibility](../drafts/pane-visibility.md) and independent
+terminals solve different problems. Use the **same execution record**, not the
+same operation. Visibility belongs to a layout, not to the connection.
+
+| Operation | What remains | What changes |
+| --- | --- | --- |
+| Hide / restore | The full split tree, leaf, control, content and connection | [Tab](../../../src/cascadia/TerminalApp/Tab.Panes.cpp#L253) computes a visibility plan. [Pane](../../../src/cascadia/TerminalApp/Pane.Visibility.cpp#L51) removes or reinstalls borders in the visual tree. No new owner or binding. |
+| Keep Running / restore group | The kept page and tab own the tree, including hidden siblings | [Group restore](../../../src/cascadia/TerminalApp/TabManagement.cpp#L1105) transfers the live content and replays the hidden reasons, not a command line. |
+| Detach / attach independent content | The registry owns the terminal, grid and connection even without a tab | Revoke the old presentation and callbacks. A new binding requires a fresh claim and destination; a hidden leaf is not a free slot. |
+| Close | Existing confirmation and lifetime policy | Explicitly closing a pane is not Hide or Detach. A kept-group member cannot independently opt out of its group. |
+
+Keep `Pane::ContentId()` (layout key) distinct from `TermControl.ContentId()`
+(owner key) and from the current connection GUID. A hidden ordinary pane can
+be in a kept group. A running connection can be idle, blocked or working. Do
+not derive program activity, focus, retention or visibility from a PID. The
+assistant's stash/restore path stays separate.
+
+### TS2.2: Read-only session lookup
+
+[ContentManager::TryGetSessionSnapshot](../../../src/cascadia/TerminalApp/ContentManager.cpp#L270)
+runs on the existing owner dispatcher. It needs no page, pane, `TermControl`
+or visible window. It looks up the requested GUID in the live content table,
+using the existing independent index for managed records. Ordinary GUIDs may
+be supplied by settings: ambiguity, an empty ID, a helper, a replacement in
+progress or a retired record returns no snapshot. Revalidate registration
+after sampling, without holding the registry lock across projected calls.
+The result contains no object or handle that keeps the session alive.
+
+Both paths use [SessionProcess](../../../src/cascadia/TerminalConnection/SessionProcess.h).
+The connection samples root facts under its own lock. A signaled root can
+have an exit code while a second client still keeps ConPTY connected. Only
+independent records also report the transport end, parser drain, finalization
+timestamp, claim/binding phase and generation. These are observations, not
+an input route, a wait result or an atomic snapshot of the OS and parser.
+The [B9 list](../../../src/cascadia/ut_app/HeadlessContent/ColdBindBackground.h)
+uses this snapshot for PID and binding state; its controls still only operate
+on its own fixed pads.
+
 ## Migration and exit tests
 
 | Step | Change | Evidence required to advance |
@@ -182,14 +223,17 @@ the runtime itself ends the live scope. No recovery from a saved GUID.
 
 ### TS3 first change: pane status
 
-Use `pane-status` and `wait-for` as one read-only slice. Both converge on
-[GetProcessStatus](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L1114).
-Introduce a narrow legacy status source. The Windows Terminal implementation
-keeps the existing page search, dispatcher transition and
-[status projection](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L604).
-COM keeps argument checking and [JSON encoding](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L559).
-The adapter returns values, not a page or control. Do not expose B9 through
-this change or add a fallback from pane lookup to independent lookup.
+[Tests and limits](12-validation-and-proof.md#ts3-process-status)
+
+`pane-status` and `wait-for` both use [GetProcessStatus](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L1116).
+[WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L2168)
+installs a [value-only source](../../../src/cascadia/TerminalProtocol/PaneStatus.h)
+before COM activation. The adapter searches live and retained pages. Each
+[page](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L605) still
+resolves the exact leaf on its dispatcher before sampling the leaf's connection.
+COM keeps argument checking and [JSON encoding](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L561).
+A pane miss never calls `TryGetSessionSnapshot`. A detached B9 session is not
+a legacy pane, even if a caller knows its GUID.
 
 Characterize no match (`E_FAIL`), a matching pane without a control (`unknown`),
 connected (`running`), missing or non-connected connection (`exited`), and

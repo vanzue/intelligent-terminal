@@ -13,7 +13,8 @@ $root = (Resolve-Path "$PSScriptRoot\..\..\..\..").Path
 $bin = Join-Path $root "bin\$platform\Debug"
 if (-not $SkipBuild) {
     & MSBuild.exe "$root\OpenConsole.slnx" '/t:Conhost\Host_EXE;Terminal\Window\WindowsTerminal' /m `
-        /p:Configuration=Debug "/p:Platform=$platform" /p:GenerateAppxPackageOnBuild=false /verbosity:minimal /nodeReuse:false | Out-Host
+        /p:Configuration=Debug "/p:Platform=$platform" "/p:PreferredToolArchitecture=$platform" `
+        /p:GenerateAppxPackageOnBuild=false /verbosity:minimal /nodeReuse:false | Out-Host
     if ($LASTEXITCODE) { throw 'Preview build failed.' }
 }
 

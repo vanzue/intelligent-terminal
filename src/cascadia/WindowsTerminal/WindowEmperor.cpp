@@ -2168,7 +2168,22 @@ void WindowEmperor::_checkWindowsForNotificationIcon()
 void WindowEmperor::_initializeProtocolServer()
 {
     // Register COM class factory for cross-process access (runs on MTA thread).
-    TerminalProtocolComServer::s_setEmperor(this);
+    // The status source runs on a COM worker. Snapshot live and kept pages
+    // first, then let each page marshal its own lookup to the UI thread.
+    TerminalProtocolComServer::s_setEmperor(this, [this](const winrt::guid sessionId) {
+        for (const auto& page : GetProtocolPages())
+        {
+            if (page)
+            {
+                auto status = page.GetProtocolProcessStatus(sessionId).get();
+                if (status.SessionId != winrt::guid{})
+                {
+                    return status;
+                }
+            }
+        }
+        return winrt::Microsoft::Terminal::Protocol::ProcessStatus{};
+    });
     if (SUCCEEDED_LOG(TerminalProtocolComServer::s_StartListening()))
     {
         // Stringify the CLSID so child processes can discover us via CoCreateInstance.

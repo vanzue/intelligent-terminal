@@ -1560,10 +1560,11 @@ advancing clocks, and checked the oldest client's identity in the terminal
 text provider both before and after removing the other two rows. Control
 passed 92/92, owner 23/23, native ConPTY 9/9 and isolated reader failure 1/1.
 
-**Not passed:** the full B9 input run still reported `0x087A0001` both on
-first submission and after panel assignment. B8 and the B2 first-frame probe
-also reported occlusion on this remote desktop. The lifetime test is not a
-substitute for rerunning those visible cases. G2 and G3 remain open.
+**Initial run:** the full B9 input run reported `0x087A0001` both on first
+submission and after panel assignment. B8 and the B2 first-frame probe also
+reported occlusion on that remote desktop. The later [TS3 integration run](#ts3-process-status)
+reran the visible cases separately; it did not count lifetime-only results as
+rendering evidence. G2 and G3 remain open.
 
 Source: B8 above with these additional or replacement Git blobs:
 
@@ -1573,3 +1574,82 @@ Source: B8 above with these additional or replacement Git blobs:
 | Lab | `ColdBindHost.h` `a22f5887e`, `ColdBindManual.h` `38e1380e8`, `ColdBindPad.cpp` `77da31ed7` |
 | Presentation | `ColdBindTrace.h` `3c8fb57b6`, `TermControl.cpp` `852fe3989`, `ControlCore.cpp` `47e01e031`, `AtlasEngine.r.cpp` `42ca86d6a` |
 | Driver | `Test-ColdBind.ps1` `7754f1768`, `Test-HeadlessPreview.ps1` `d40f33290` |
+
+### TS3 process status
+
+**Integration, not product admission.** Combined the CLI Containers baseline
+`606c3af66` plus the B3–B9 changes with fork main `0239e6344` (pane visibility).
+Built ARM64 Debug on Windows 11 build 26300 with the native ARM64 compiler.
+Used fresh portable directories only, not an installed Terminal or an active
+COM endpoint. See [why the two lookups differ](17-terminal-server.md#ts3-first-change-pane-status).
+
+From native VS developer PowerShell 7, run serially:
+
+```powershell
+$probe = '.\src\cascadia\ut_app\HeadlessContent\Test-ColdBind.ps1'
+& $probe -SessionSmoke -Repeat 3
+& $probe -SkipBuild -BackgroundSmoke -LifetimeOnly
+& $probe -SkipBuild -BackgroundSmoke -Repeat 3  # requires visible presentation
+& $probe -SkipBuild -ManualSmoke -Repeat 2
+```
+
+[SessionSmoke](../../../src/cascadia/ut_app/HeadlessContent/ColdBindSessions.h)
+uses the real split, visibility, keep and restore paths with fixed counters.
+Compare the owner snapshot with the page result before hiding, while hidden,
+while retained and after restoring both the group and the hidden leaf. Require
+the same session, content, connection and PID, and an advancing counter while
+hidden. A separate unbound counter must write its own PID, resolve at the
+owner and not resolve as a pane. Close it and check **both** reservation
+release and the original root handle before its natural expiry. Mark the
+restored tab for Keep Running and close the last window. Only after the
+driver verifies **zero hosting HWNDs** may the kept page and registry answer
+the last query. Discard the group, require a lookup miss, normal host exit and
+no surviving fixture processes. Three fresh layouts passed; the hidden
+counters advanced from 1 to 2 on PIDs 59080, 54268 and 10972.
+
+**Open case: cancellation during startup.** An earlier version of this test
+closed a 15-minute counter immediately after reader setup without waiting for
+any application output. All three runs reported a successful lookup but left
+an active-layout warning. On inspection, two still had the counter and its
+OpenConsole process after reservation release and owner exit. Those runs do
+not count. The driver now includes `HeadlessCounter` in its per-layout check
+and fails if an automated run leaves processes behind. The successful reruns
+prove close **after** the client is running, not arbitrary early cancellation.
+Qualify that race separately before general launch. Do not infer process exit
+from `Ready`, lookup withdrawal, or a zero resource charge.
+
+| ARM64 Debug suite | Merged baseline | With the read-only slice |
+| --- | ---: | ---: |
+| Control | 92/92 | 92/92 |
+| Headless content owner | 23/23 | 24/24 |
+| Native ConPTY | 9/9 | 9/9 |
+| Isolated reader failure | 1/1 | 1/1 |
+| Program status and pane layout policy | 17/17 | 17/17 |
+| Pane status source and projection | — | 3/3 |
+| Protocol parsing | — | 20/20 |
+
+The [owner tests](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L205)
+cover ambiguous ordinary GUIDs, replacement even with a reused GUID, hiding
+helpers from the registry, claims, binding generations, retention expiry and
+immediate withdrawal. A fast exit returned 37 with a complete drain. Keeping
+the snapshot did not pin the record. In `NativeConptyRootExit` the root had
+already exited with code 0 while a second client kept the connection live
+and the grid unsealed. The [native CLI mocks](../../../src/tools/wtcli/tests/ListenerConnection.Tests.cpp)
+verified `pane-status`, one-connection `wait-for` polling and failure on a
+missing pane. The classic IDL and process-status JSON encoder are unchanged.
+
+**Portable reruns after extraction:** counter Reopen/Quit 2/2, session probe
+3/3, B2–B7 13/13 (including expected mismatch rejection and interrupted resize),
+B8 6/6, B9 lifetime-only 2/2, and B9 full round trip plus empty startup 6/6.
+The three full B9 runs required a successful frame and verified `中文中文`
+after detach and reopening. This is fixed text, not physical keyboard or IME
+candidate-window validation. No packaged COM end-to-end test or separate
+server process was involved.
+
+| Component | Integration source blobs |
+| --- | --- |
+| Owner | `ContentManager.cpp` `84b6e7bd1`, `ContentManager.h` `a9ec109a4`, `SessionProcess.h` `d4ee69730`, `ConptyConnection.cpp` `d12c45ba5`, `ConptyConnection.h` `f08b750ae` |
+| Adapter | `PaneStatus.h` `103ad7386`, `TerminalPage.Protocol.cpp` `c6df4a8b6`, `WindowEmperor.cpp` `a1352e923`, `TerminalProtocolComServer.cpp` `bdf5d4df3`, `TerminalProtocolComServer.h` `b801742eb` |
+| Lab | `TerminalPage.cpp` `8920406bb`, `ColdBindHost.h` `d0f943020`, `ColdBindSessions.h` `41843490e`, `ColdBindBackground.h` `72789b357` |
+| Tests | `HeadlessContentTests.cpp` `d78dadbe4`, `ControlCoreTests.cpp` `9262a40cd`, `PaneStatusTests.cpp` `9bf1c84c2`, `TerminalApp.UnitTests.vcxproj` `0deefac9e`, `ListenerConnection.Tests.cpp` `c8221c2c1` |
+| Drivers | `Test-ColdBind.ps1` `f8ce5a52a`, `Test-HeadlessPreview.ps1` `e1cf2527c`, `New-HeadlessPreview.ps1` `9b6db29d5`, `Run-HeadlessConpty.ps1` `ed555050a` |

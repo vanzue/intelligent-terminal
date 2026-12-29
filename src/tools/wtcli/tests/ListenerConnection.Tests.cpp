@@ -81,6 +81,8 @@ namespace NativeMock
         unsigned nativeResumeCalls = 0;
         const char* settings = "{}";
         unsigned settingsCalls = 0;
+        unsigned statusCalls = 0;
+        GUID expectedSession{};
 
         HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** object) override
         {
@@ -123,7 +125,18 @@ namespace NativeMock
         HRESULT STDMETHODCALLTYPE ListTabs(unsigned __int64, BSTR*) override { return E_NOTIMPL; }
         HRESULT STDMETHODCALLTYPE ListPanes(unsigned __int64, unsigned long, BSTR*) override { return E_NOTIMPL; }
         HRESULT STDMETHODCALLTYPE ReadPaneOutput(GUID, BSTR, long, BSTR*) override { return E_NOTIMPL; }
-        HRESULT STDMETHODCALLTYPE GetProcessStatus(GUID, BSTR*) override { return E_NOTIMPL; }
+        HRESULT STDMETHODCALLTYPE GetProcessStatus(GUID sessionId, BSTR* json) override
+        {
+            ++statusCalls;
+            *json = nullptr;
+            if (sessionId != expectedSession)
+                return E_INVALIDARG;
+            if (FAILED(queryResult))
+                return queryResult;
+            *json = Bstr(statusCalls == 1 ? R"({"state":"running","pid":47,"has_exit_code":false})" :
+                                            R"({"state":"exited","pid":47,"has_exit_code":true,"exit_code":37})");
+            return S_OK;
+        }
         HRESULT STDMETHODCALLTYPE GetSessionVariable(GUID, BSTR, BSTR*) override { return E_NOTIMPL; }
         HRESULT STDMETHODCALLTYPE GetSettings(BSTR* json) override
         {
@@ -378,6 +391,39 @@ namespace NativeMock
         return result;
     }
 
+    void CheckProcessQueries()
+    {
+        ProfileServer server;
+        const auto reset = wil::scope_exit([]() noexcept { queryServer = nullptr; });
+        const auto query = [&](bool wait) {
+            Reset();
+            queryServer = &server;
+            server.statusCalls = 0;
+            wchar_t executable[] = L"wtcli";
+            wchar_t json[] = L"--json";
+            wchar_t status[] = L"pane-status";
+            wchar_t waitFor[] = L"wait-for";
+            wchar_t target[] = L"-t";
+            wchar_t id[] = L"{13F7AA41-8837-473E-92A3-F1E682AB1014}";
+            wchar_t interval[] = L"--interval";
+            wchar_t timeout[] = L"--timeout";
+            wchar_t one[] = L"1";
+            Require(SUCCEEDED(CLSIDFromString(id, &server.expectedSession)));
+            wchar_t* argv[]{ executable, json, wait ? waitFor : status, target, id, interval, one, timeout, one };
+            const auto result = WtcliMain(wait ? 9 : 5, argv);
+            winrt::uninit_apartment();
+            Require(activationCalls == 1 && activeCalls == 0, "status polling must reuse the original connection");
+            return result;
+        };
+
+        Require(query(false) == 0 && server.statusCalls == 1, "pane-status should query the explicit session once");
+        Require(query(true) == 0 && server.statusCalls == 2, "wait-for must keep polling that session until exited");
+        server.queryResult = E_FAIL;
+        Require(query(false) == 1 && server.statusCalls == 1, "a missing pane must not look like an exit");
+        Require(query(true) == 1 && server.statusCalls == 1, "wait-for must not retry a missing pane");
+        puts("Pane status and wait-for compatibility tests passed.");
+    }
+
     void CheckProfileQueries()
     {
         Reset();
@@ -471,6 +517,7 @@ int wmain()
         CheckListenEventFiltering();
         SetEnvironmentVariableW(L"WT_COM_CLSID", L"{11111111-1111-1111-1111-111111111111}");
         CheckProfileQueries();
+        CheckProcessQueries();
         CheckCustomAcpProjection();
         for (const auto failLoad : { false, true })
         {

@@ -36,7 +36,7 @@ if ($Owner) {
     $tests = 'HeadlessContentTests'
     $library = 'HeadlessContent.Tests.dll'
     $filter = '*HeadlessContentTests::*'
-    $expected = 'OrdinaryContent', 'OwnerRetainsFastExit', 'OwnerRejectsBeforeLaunch', 'OwnerClosesDuringOutput', 'OwnerRecordLimit',
+    $expected = 'OrdinaryContent', 'SessionSnapshotIdentity', 'OwnerRetainsFastExit', 'OwnerRejectsBeforeLaunch', 'OwnerClosesDuringOutput', 'OwnerRecordLimit',
         'OwnerAutomaticExpiry', 'OwnerPressureOrder', 'OwnerClosesDuringObserver', 'OwnerResourceStress', 'OwnerQuitBarrier', 'OwnerResizeReservations',
         'OwnerRecoveryAdmission', 'IconRegistrationFailure', 'OwnerSequenceBudget', 'OwnerPageBudget', 'OwnerImageBudget', 'OwnerRowBudget',
         'OwnerClaimCompetition', 'OwnerClaimRetention', 'OwnerClaimInvalidation', 'OwnerClaimLayout', 'OwnerBoundExit', 'OwnerBoundResize'
@@ -65,7 +65,8 @@ if ($Owner) {
         ForEach-Object { "NativeConpty$_" }
 }
 if (-not $SkipBuild) {
-    $options = @("/p:Configuration=$Configuration", "/p:Platform=$platform", '/p:GenerateAppxPackageOnBuild=false', '/verbosity:minimal', '/nodeReuse:false')
+    $options = @("/p:Configuration=$Configuration", "/p:Platform=$platform", "/p:PreferredToolArchitecture=$platform",
+        '/p:GenerateAppxPackageOnBuild=false', '/verbosity:minimal', '/nodeReuse:false')
     & MSBuild.exe "$root\OpenConsole.slnx" "/t:Conhost\Host_EXE;Terminal\Control\TerminalControl;$target" /m @options
     if ($LASTEXITCODE) { throw 'Failed to build the terminal, host or test library.' }
     if ($Owner) {

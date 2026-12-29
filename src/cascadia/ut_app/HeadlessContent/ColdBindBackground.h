@@ -411,16 +411,21 @@ namespace winrt::TerminalApp::implementation
                 for (auto& row : window.rows)
                 {
                     const auto pad = find(row.id);
-                    const auto content = owner->TryLookupIndependent(row.id);
-                    if (pad == pads.end() || !content)
+                    const auto snapshot = owner->TryGetSessionSnapshot(row.id);
+                    if (pad == pads.end() || !snapshot || !snapshot->independent || snapshot->independent->generation != row.generation)
                     {
                         continue;
                     }
-                    const auto mounted = display && display->host.receipt.launch.sessionId == row.id;
-                    const auto local = mounted && display->windows[0].page.get() == page;
+                    const auto content = owner->TryLookupIndependent(row.id);
+                    if (!content || content.Id() != snapshot->contentId)
+                    {
+                        continue;
+                    }
+                    const auto mounted = snapshot->independent->presentation == ContentManager::Presentation::Bound;
+                    const auto local = mounted && display && display->host.receipt.launch.sessionId == row.id && display->windows[0].page.get() == page;
                     const auto ready = local && display->phase == Manual::Phase::Active;
                     const auto state = !mounted ? L"后台运行" : !local ? L"另一窗口已打开" : ready ? L"已连接" : L"正在打开";
-                    const auto text = fmt::format(L"练习 {}   ·   {}   ·   PID {}   {}   / 15 分钟", pad->number, state, pad->receipt.launch.rootPid, content.Core().Title().c_str());
+                    const auto text = fmt::format(L"练习 {}   ·   {}   ·   PID {}   {}   / 15 分钟", pad->number, state, snapshot->process.root.pid, content.Core().Title().c_str());
                     if (row.text.Text() != text)
                     {
                         row.text.Text(text);

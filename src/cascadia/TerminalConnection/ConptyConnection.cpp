@@ -227,6 +227,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
             std::tie(cmdline, directory) = Utils::MangleStartingDirectoryForWSL(cmdline, directory);
         }
 
+        wil::unique_process_information client;
         THROW_IF_WIN32_BOOL_FALSE(CreateProcessW(
             _nativeLaunch ? _nativeLaunch->executable.c_str() : nullptr,
             cmdline.data(),
@@ -237,8 +238,12 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
             lpEnvironment, // lpEnvironment
             directory.empty() ? nullptr : directory.c_str(),
             &siEx.StartupInfo, // lpStartupInfo
-            &_piClient // lpProcessInformation
+            &client // lpProcessInformation
             ));
+        {
+            const auto guard = _evidenceLock.lock_exclusive();
+            _piClient = std::move(client);
+        }
         if (_nativeLaunch)
         {
             // Capture irreversible creation before any further fallible work.
@@ -470,7 +475,10 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         ownedReference.release();
         ownedSignal.release();
 
-        _piClient.hProcess = ownedClient.release();
+        {
+            const auto guard = _evidenceLock.lock_exclusive();
+            _piClient.hProcess = ownedClient.release();
+        }
         _processStarted.store(true, std::memory_order_release);
 
         _startupInfo.title = winrt::hstring{ startupInfo->pszTitle, SysStringLen(startupInfo->pszTitle) };
@@ -725,9 +733,11 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
     try
     {
         DWORD exitCode{ 0 };
-        GetExitCodeProcess(_piClient.hProcess, &exitCode);
-
-        _piClient.reset();
+        {
+            const auto guard = _evidenceLock.lock_exclusive();
+            GetExitCodeProcess(_piClient.hProcess, &exitCode);
+            _piClient.reset();
+        }
 
         // Signal the closing or failure of the process.
         // exitCode might be STILL_ACTIVE if a client has called FreeConsole() and
@@ -882,8 +892,30 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         }
     }
 
+    HRESULT STDMETHODCALLTYPE ConptyConnection::GetRootProcessInfo(RootProcessInfo* info) noexcept
+    {
+        RETURN_HR_IF_NULL(E_POINTER, info);
+        *info = {};
+        const auto guard = _evidenceLock.lock_shared();
+        // Ordinary clients retain their existing evidence lifetime. Only a
+        // managed launch already holds the root beyond stream disconnect.
+        const auto process = _applicationOutputOnly ? _rootEvidence.get() : _piClient.hProcess;
+        if (process)
+        {
+            info->pid = GetProcessId(process);
+            // A process can legitimately return STILL_ACTIVE (259). Test the
+            // signal first and never wait on behalf of a status reader.
+            if (WaitForSingleObject(process, 0) == WAIT_OBJECT_0)
+            {
+                info->hasExitCode = GetExitCodeProcess(process, &info->exitCode);
+            }
+        }
+        return S_OK;
+    }
+
     uint64_t ConptyConnection::RootProcessHandle() noexcept
     {
+        const auto guard = _evidenceLock.lock_shared();
 #pragma warning(disable : 26490) // Don't use reinterpret_cast (type.1).
         return reinterpret_cast<uint64_t>(_piClient.hProcess);
     }
@@ -995,11 +1027,10 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 
         _hOutputThread.reset();
         _readOverlappedEvent.reset();
-        _piClient.reset();
         _pipe.reset();
-        if (_applicationOutputOnly)
         {
             const auto guard = _evidenceLock.lock_exclusive();
+            _piClient.reset();
             _rootEvidence.reset();
             _nativeLaunch.reset();
         }

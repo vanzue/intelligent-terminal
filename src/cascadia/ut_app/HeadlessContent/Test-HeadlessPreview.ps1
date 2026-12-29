@@ -863,6 +863,7 @@ function Test-BackgroundPads([string]$Scenario) {
 }
 
 $scenarios = if ($ColdBind) { 'ColdBind' } elseif ($Capacity) { 'Capacity' } elseif ($RecoverySoak) { 'RecoverySoak' } elseif ($Recovery) { @('RecoveryClose', 'RecoveryRepair') } else { @('Reopen', 'Quit') }
+if ($ColdBind -and (Test-Path "$layout\.cold-bind-session-smoke")) { $scenarios = 'SessionSmoke' }
 if ($ColdBind -and (Test-Path "$layout\.cold-bind-manual")) {
     $scenarios = 'PadRoundTrip', 'PadCloseAttached', 'PadCloseDetached'
 }
@@ -878,7 +879,28 @@ foreach ($scenario in $scenarios) {
         # Wait on our own process handle before checking the PID and path.
         if (!$owner.WaitForInputIdle(20000)) { throw 'Preview did not initialize its message loop.' }
         if ($ColdBind -or $scenario -like 'Recovery*' -or $Capacity) {
-            if ($scenario -like 'Background*') { Test-BackgroundPads $scenario }
+            if ($scenario -eq 'SessionSmoke') {
+                $report = Wait-Preview 'session lookup, hide, keep and restore' {
+                    $text = (Find-Preview 'SessionResult').Current.Name
+                    if ($text -like 'FAIL *') { throw $text }
+                    if ($text -like 'READY *') { $text }
+                }
+                Write-Host $report
+                Assert-Owner
+                $prefix = "Local\WT.SessionSmoke.$($owner.Id)."
+                $zero = [Threading.EventWaitHandle]::OpenExisting($prefix + 'zero')
+                $passed = [Threading.EventWaitHandle]::OpenExisting($prefix + 'passed')
+                try {
+                    if (!$owner.CloseMainWindow()) { throw 'Could not close session test window.' }
+                    Wait-Preview 'kept group with zero hosting HWNDs' { [PreviewWindows]::Hosts($owner.Id).Count -eq 0 } | Out-Null
+                    $null = $zero.Set()
+                    if (!$passed.WaitOne(10000)) { throw 'Kept-only process snapshot or final group cleanup failed.' }
+                } finally {
+                    $zero.Dispose()
+                    $passed.Dispose()
+                }
+            }
+            elseif ($scenario -like 'Background*') { Test-BackgroundPads $scenario }
             elseif ($scenario -like 'Pad*') { Test-ManualPad $scenario }
             elseif ($ColdBind) { Test-ColdFrame }
             elseif ($Capacity) { Test-Capacity }

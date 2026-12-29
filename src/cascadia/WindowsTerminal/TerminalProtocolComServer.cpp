@@ -183,6 +183,7 @@ catch (...)
 
 // Static state — set once before registration, never mutated.
 WindowEmperor* TerminalProtocolComServer::s_emperor = nullptr;
+Microsoft::Terminal::Protocol::PaneStatus::Source TerminalProtocolComServer::s_paneStatus;
 
 static DWORD g_comRegistration = 0;
 static DWORD g_activeRegistration = 0;
@@ -250,9 +251,10 @@ namespace
 std::mutex TerminalProtocolComServer::s_instancesMutex;
 std::vector<TerminalProtocolComServer*> TerminalProtocolComServer::s_instances;
 
-void TerminalProtocolComServer::s_setEmperor(WindowEmperor* emperor) noexcept
+void TerminalProtocolComServer::s_setEmperor(WindowEmperor* emperor, Microsoft::Terminal::Protocol::PaneStatus::Source paneStatus) noexcept
 {
     s_emperor = emperor;
+    s_paneStatus = std::move(paneStatus);
 }
 
 HRESULT TerminalProtocolComServer::s_StartListening()
@@ -1116,22 +1118,10 @@ try
 {
     RETURN_HR_IF_NULL(E_POINTER, json);
     *json = nullptr;
-    RETURN_HR_IF(E_NOT_VALID_STATE, !s_emperor);
-
-    for (const auto& page : s_emperor->GetProtocolPages())
-    {
-        if (!page)
-            continue;
-
-        auto info = page.GetProtocolProcessStatus(winrt::guid{ sessionId }).get();
-        if (info.SessionId != winrt::guid{})
-        {
-            *json = _bstrFromJson(_toJson(info));
-            return S_OK;
-        }
-    }
-
-    return E_FAIL;
+    Protocol::ProcessStatus status{};
+    RETURN_IF_FAILED(Microsoft::Terminal::Protocol::PaneStatus::Query(s_paneStatus, winrt::guid{ sessionId }, status));
+    *json = _bstrFromJson(_toJson(status));
+    return S_OK;
 }
 CATCH_RETURN()
 

@@ -68,7 +68,7 @@ points, not test invocations.
 |---------|-------|--------------|---------|--------------|
 | `list-windows` | `lsw` | List all Terminal windows. | `wtcli --json list-windows` | ✅ `cli_channel.rs` (`list_windows`) |
 | `list-tabs` | `lst` | List tabs in a window. `-w` defaults to the first window. | `wtcli --json list-tabs -w 1` | ✅ `cli_channel.rs` (`list_tabs`) |
-| `list-panes` | `lsp` | List panes in a tab. With no filters, defaults to the first tab of the first window. `-t` alone passes the tab index across windows. | `wtcli --json list-panes -t 2` | ✅ `cli_channel.rs` (`list_panes`) |
+| `list-panes` | `lsp` | List terminal panes, including hidden splits. With no filters, defaults to the first tab of the first window. `-t` alone passes the tab index across windows. | `wtcli --json list-panes -t 2` | ✅ `cli_channel.rs` (`list_panes`) |
 | `list-profiles` | — | List effective active profiles, including dynamically generated agent profiles. Hidden and orphaned profiles are excluded. | `wtcli --json list-profiles` | Agent profile discovery via `terminal-agent.md` |
 | `get-settings` | — | Read settings JSON. `--custom-acp-commands` projects the policy-allowed custom command catalog. | `wtcli --json get-settings` | ✅ `cli_channel.rs` (`get_settings`, `get_custom_acp_commands`) |
 | `active-pane` | — | Return the effective source pane of the most recently active window. Used by commands with an optional pane target. | `wtcli --json active-pane` | ✅ `cli_channel.rs` (`get_active_pane`) |
@@ -77,10 +77,10 @@ points, not test invocations.
 | `pane-status` | — | Report `pid`, `state` (`running`, `exited` or `unknown`) and `has_exit_code`. `exit_code` is omitted when unavailable. | `wtcli --json pane-status -t $sid` | ✅ `cli_channel.rs` (`get_process_status`) |
 | `new-tab` | `neww` | Create a new tab. `-c` command, `-n` title, `-d` cwd. `--background` leaves the new tab unselected; it does not launch a headless terminal. | `wtcli --json new-tab -c "pwsh" -n "build" -d C:\src` | ✅ `cli_channel.rs` (`create_tab`) |
 | `native-profile-resume` | — | Internal: request a native profile resume tab in an exact window and return a creation receipt. | `wtcli native-profile-resume --help` | ✅ `cli_channel.rs` (`create_tab` resume branch) |
-| `split-pane` | `splitw` | Split a pane. `-d right\|left\|up\|down\|auto` (default `automatic`). `-H`/`-v` are legacy aliases for `down`/`right`. `-s` is size fraction; `-c` is the command to run. | `wtcli --json split-pane -t $sid -d right -s 0.4` | ✅ `cli_channel.rs` (`split_pane`) |
+| `split-pane` | `splitw` | Split a visible pane. An explicit hidden anchor fails instead of splitting the active shell. `-d right\|left\|up\|down\|auto` (default `automatic`). `-H`/`-v` are legacy aliases for `down`/`right`. `-s` is size fraction; `-c` is the command to run. | `wtcli --json split-pane -t $sid -d right -s 0.4` | ✅ `cli_channel.rs` (`split_pane`) |
 | `kill-pane` | `killp` | Close a pane. | `wtcli kill-pane -t $sid` | ✅ `cli_channel.rs` (`close_pane`) |
 | `send-keys` | `send` | Send keys to a pane. `--raw` skips key-token translation; the page still converts LF to CR. | `wtcli send-keys -t $sid --raw -- "Enter"` | ✅ `cli_channel.rs` (`send_input`) |
-| `focus-pane` | `focusp` | Move focus to the given pane. Can restore a kept tab. | `wtcli focus-pane -t $sid` | ✅ `cli_channel.rs` (`focus_pane`) |
+| `focus-pane` | `focusp` | Focus the given pane. Can restore a kept tab and reveal a specific hidden split. | `wtcli focus-pane -t $sid` | ✅ `cli_channel.rs` (`focus_pane`) |
 | `wait-for` | — | Poll `GetProcessStatus` on one COM connection until `exited`. `--interval` is in ms; `--timeout` is in seconds (`0` = forever). | `wtcli wait-for -t $sid --timeout 60` | ✅ [WTA CLI](../tools/wta/src/cli/wt.rs#L622) and [shell manager](../tools/wta/src/shell/shell_manager.rs#L376) |
 | `listen` | — | Long-running. Subscribe to `ITerminalProtocol` and stream every event JSON line to stdout until Ctrl-C. `-t` filters by pane id; `--event` filters ordinary protocol events by top-level `method`, and filters `agent_event` by either that envelope name or its string `params.event` subtype. A trailing `*` wildcard is supported. `--existing-only` never activates Terminal. Internal callers use `--parent-pid` to terminate the listener if its owner crashes. | `wtcli --json listen --event "agent.*"` | ✅ `cli_channel.rs` (non-activating background listener task) |
 | `send-event` | `se` | Publish an event using the `agent_event` envelope: sets `type=event`, `method=agent_event`, fills `params.event` from `-e` and `params.pane_id` from `-p`. Omitting `-p` publishes an empty `pane_id` meaning "source pane unknown" — it is **not** attributed to the focused pane, because guessing a pane corrupts session-to-pane binding, while an unattributed event is routed by `cli_source` instead. Extra params come from the trailing JSON object. | `wtcli send-event -p $sid -e agent.task.completed '{"exit_code":0}'` | [Hook debugger](../tools/wta/wt-agent-hooks/hook-debug/state-logger.ps1#L134), legacy PowerShell hook bundles and external agents. |
@@ -131,6 +131,8 @@ failure without activation when the factory is absent or incompatible for
 They also check schema-aware event filtering, JSON-listener timestamp
 normalization, raw-listener pass-through, existing ISO strings, unchanged
 unrelated fields, and invalid timestamp handling.
+Status cases check one `pane-status` read, `wait-for` polling on one connection
+with the original target, and immediate failure of both verbs on a missing pane.
 Profile-query cases cover successful and empty results, query failures,
 malformed responses, and rejecting unsupported servers before invoking the
 appended COM method.

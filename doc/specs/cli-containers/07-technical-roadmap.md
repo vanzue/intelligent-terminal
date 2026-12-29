@@ -29,8 +29,9 @@ needed to advance, not a percentage complete or a schedule.
 ### Terminal Server track
 
 [TS1–TS7](17-terminal-server.md#migration-and-exit-tests) describe how to move
-responsibilities, not when to expose capabilities. Start with the existing
-`wtcli` and COM contracts and extract a [read-only adapter](17-terminal-server.md#ts3-first-change-pane-status)
+responsibilities, not when to expose capabilities. [TS2.1](17-terminal-server.md#ts21-pane-visibility-and-retention)
+keeps Hide distinct from Detach. [TS2.2](17-terminal-server.md#ts22-read-only-session-lookup)
+shares process observations with the [TS3 legacy adapter](17-terminal-server.md#ts3-first-change-pane-status)
 inside `WindowsTerminal.exe`. The process split depends on a rendering
 prototype and compatibility evidence. It is neither required for M1 nor a
 substitute for the M2/M3 gates.
@@ -82,7 +83,10 @@ No new product entry point, UI attachment, CLI or application adapter is needed.
   The [isolated transport tests](12-validation-and-proof.md#m12a-native-conpty)
   cover stalled writes, cancellation, output drain status, bounded VT observer
   delivery, creation-time root evidence and literal CRT argument round trips.
-  The launch evidence is not a registry receipt.
+  The launch evidence is not a registry receipt. Before general launch,
+  qualify [Close during initial client connection](12-validation-and-proof.md#ts3-process-status)
+  separately from Close after the first application output. Check the original
+  root and console host, not just registry withdrawal.
 - **M1.2b — independent ownership.** The [private owner tests](12-validation-and-proof.md#m12b-handoff)
   exercise the real `ContentManager`, exact session lookup, bounded final
   text snapshots, timed retirement, delayed refunds and [reader setup failure](12-validation-and-proof.md#reader-setup-failure-after-creation).

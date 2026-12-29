@@ -9,6 +9,7 @@
 #include "ConptyInput.h"
 #include "ConptyLaunch.h"
 #include "NativeLaunch.h"
+#include "SessionProcess.h"
 #include "../inc/HeadlessLifetime.h"
 #include "ITerminalHandoff.h"
 
@@ -17,7 +18,7 @@
 
 namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 {
-    struct ConptyConnection : ConptyConnectionT<ConptyConnection, IConptyDrain, IConptyLaunch, ::Microsoft::Terminal::IHeadlessLifetime>, BaseTerminalConnection<ConptyConnection>
+    struct ConptyConnection : ConptyConnectionT<ConptyConnection, IConptyDrain, IConptyLaunch, IConptyProcess, ::Microsoft::Terminal::IHeadlessLifetime>, BaseTerminalConnection<ConptyConnection>
     {
     private:
         // final_release runs asynchronously. Release this last, not at Closed.
@@ -42,6 +43,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 
         void ReparentWindow(const uint64_t newParent);
         uint64_t RootProcessHandle() noexcept;
+        HRESULT STDMETHODCALLTYPE GetRootProcessInfo(RootProcessInfo* info) noexcept override;
         bool ProcessStarted() const noexcept;
         DrainStatus STDMETHODCALLTYPE TransportEnd() noexcept override;
         HRESULT STDMETHODCALLTYPE CancelAndWait(DWORD timeout) noexcept override;

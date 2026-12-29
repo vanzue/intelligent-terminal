@@ -5,6 +5,7 @@
 #include "../TerminalConnection/ConptyInput.h"
 #include "../TerminalConnection/ConptyLaunch.h"
 #include "../TerminalConnection/ConptyOutput.h"
+#include "../TerminalConnection/SessionProcess.h"
 #include "../TerminalControl/EventArgs.h"
 #include "../TerminalControl/ControlCore.h"
 #include "../TerminalControl/HeadlessVtQueue.h"
@@ -2420,6 +2421,11 @@ namespace ControlUnitTests
             VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForMultipleObjects(ARRAYSIZE(signals), signals, FALSE, 8000));
             VERIFY_IS_TRUE(connection.State() == ConnectionState::Connected);
             VERIFY_IS_TRUE(core->Connection().SessionId() == session);
+            const auto snapshot = SessionProcess::Read(connection);
+            VERIFY_IS_TRUE(snapshot.state == ConnectionState::Connected);
+            VERIFY_ARE_EQUAL(facts.rootPid, snapshot.root.pid);
+            VERIFY_IS_TRUE(snapshot.root.hasExitCode && snapshot.root.exitCode == exitCode);
+            VERIFY_ARE_EQUAL(0ull, core->FinalizedAtMs());
             resume.SetEvent();
         }
         if (scenario == NativeCase::Deadline)

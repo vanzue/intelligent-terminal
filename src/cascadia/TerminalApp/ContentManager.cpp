@@ -267,6 +267,96 @@ namespace winrt::TerminalApp::implementation
         return S_OK;
     }
 
+    std::optional<ContentManager::SessionSnapshot> ContentManager::TryGetSessionSnapshot(const winrt::guid sessionId) const
+    {
+        _CheckThread();
+        if (sessionId == winrt::guid{})
+        {
+            return std::nullopt;
+        }
+
+        // Under _mutex only. A provisional, expired or retiring address never
+        // falls through to ordinary content. Ordinary session GUIDs can be
+        // supplied by settings, so don't pick a winner by hash iteration order.
+        const auto findRecord = [&](const uint64_t now) {
+            if (const auto slot = _independent.find(sessionId); slot != _independent.end())
+            {
+                return _available(slot->second, now) ? _content.find(slot->second.contentId) : _content.end();
+            }
+            auto found = _content.end();
+            for (auto it = _content.begin(); it != _content.end(); ++it)
+            {
+                if (it->second.sessionId == sessionId)
+                {
+                    if (found != _content.end() || it->second.independent || it->second.agentHelper)
+                    {
+                        return _content.end();
+                    }
+                    found = it;
+                }
+            }
+            return found;
+        };
+
+        SessionSnapshot result{ sessionId };
+        ControlInteractivity content{ nullptr };
+        weak_ref<ITerminalConnection> registered;
+        uint64_t sequence{};
+        {
+            const auto now = _now();
+            std::lock_guard lock{ _mutex };
+            const auto it = findRecord(now);
+            if (it == _content.end())
+            {
+                return std::nullopt;
+            }
+            result.contentId = it->first;
+            content = it->second.core;
+            sequence = it->second.paneCreationSequence;
+            registered = it->second.restoreConnection;
+            if (it->second.independent)
+            {
+                result.independent.emplace();
+            }
+        }
+
+        // Projected calls can reenter. Replacement registers the next identity
+        // before swapping the core connection; neither address resolves mid-swap.
+        const auto core = content.Core();
+        const auto connection = core.Connection();
+        if (!connection || connection.SessionId() != sessionId || (!result.independent && registered.get() != connection))
+        {
+            return std::nullopt;
+        }
+        if (auto& managed = result.independent)
+        {
+            const auto grid = core.as<IHeadlessControl>();
+            managed->finalizedAtMs = grid->FinalizedAtMs();
+            managed->drain = grid->HeadlessDrainStatus();
+            managed->transport = connection.as<IConptyDrain>()->TransportEnd();
+        }
+        result.process = SessionProcess::Read(connection);
+        if (core.Connection() != connection)
+        {
+            return std::nullopt;
+        }
+
+        const auto now = _now();
+        std::lock_guard lock{ _mutex };
+        const auto current = findRecord(now);
+        if (current == _content.end() || current->first != result.contentId || current->second.paneCreationSequence != sequence)
+        {
+            return std::nullopt;
+        }
+        if (auto& managed = result.independent)
+        {
+            const auto& view = _independent.at(sessionId).view;
+            managed->presentation = view.Pinned(now) ? view.phase : Presentation::Unbound;
+            managed->generation = view.generation;
+        }
+        return result;
+    }
+
     std::vector<winrt::guid> ContentManager::IndependentSessions() const
     {
         _CheckThread();

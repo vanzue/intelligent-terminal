@@ -59,9 +59,16 @@ namespace winrt::TerminalApp::implementation
         struct Manual;
         struct Background;
         static bool installManual(TerminalPage& page);
+        static winrt::fire_and_forget testSessions(com_ptr<TerminalPage> page);
 
         static void Install(TerminalPage& page)
         {
+            const auto dir = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(nullptr) }.parent_path();
+            if (std::filesystem::is_regular_file(dir / L".cold-bind-session-smoke") && std::filesystem::is_regular_file(dir / L".cold-bind-test"))
+            {
+                testSessions(page.get_strong());
+                return;
+            }
             if (installManual(page))
             {
                 return;
@@ -1016,3 +1023,4 @@ namespace winrt::TerminalApp::implementation
 
 #include "ColdBindManual.h"
 #include "ColdBindBackground.h"
+#include "ColdBindSessions.h"

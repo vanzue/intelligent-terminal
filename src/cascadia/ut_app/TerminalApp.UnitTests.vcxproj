@@ -35,6 +35,7 @@
     <ClCompile Include="BoundedDispatchQueueTests.cpp" />
     <ClCompile Include="CustomAgentIdTests.cpp" />
     <ClCompile Include="ProtocolParsingTests.cpp" />
+    <ClCompile Include="PaneStatusTests.cpp" />
     <ClCompile Include="ProtocolMarshalingTests.cpp" />
     <ClCompile Include="RichTabProviderTests.cpp" />
     <ClCompile Include="CopilotResumeReportTests.cpp" />

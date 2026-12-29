@@ -23,6 +23,7 @@
 #include <wil/resource.h>
 #include <json/json.h>
 #include "../TerminalProtocol/ProtocolParsing.h"
+#include "../TerminalProtocol/PaneStatus.h"
 
 namespace ProtocolParsing = Microsoft::Terminal::Protocol::Parsing;
 
@@ -607,8 +608,7 @@ namespace winrt::TerminalApp::implementation
 
         co_await wil::resume_foreground(Dispatcher());
 
-        Protocol::ProcessStatus result{};
-
+        namespace PaneStatus = ::Microsoft::Terminal::Protocol::PaneStatus;
         for (const auto& tab : _RuntimeTabs())
         {
             const auto tabImpl = _GetTabImpl(tab);
@@ -623,55 +623,22 @@ namespace winrt::TerminalApp::implementation
             if (!foundPane)
                 continue;
 
-            result.SessionId = sessionId;
-
-            const auto termControl = foundPane->GetTerminalControl();
-            if (!termControl)
+            // Legacy requests address an actual leaf, including a hidden leaf
+            // or a kept group. Sample its connection, never a GUID fallback.
+            const auto control = foundPane->GetTerminalControl();
+            if (!control)
             {
-                result.State = L"unknown";
-                co_return result;
+                co_return PaneStatus::Project(sessionId, std::nullopt);
             }
-
-            const auto conn = termControl.Connection();
-            if (!conn)
+            const auto connection = control.Connection();
+            if (connection && connection.SessionId() != sessionId)
             {
-                result.State = L"exited";
-                co_return result;
+                break;
             }
-
-            const auto connState = termControl.ConnectionState();
-
-            if (connState == ConnectionState::Connected)
-            {
-                result.State = L"running";
-                result.Pid = _getPidFromPane(foundPane);
-            }
-            else
-            {
-                result.State = L"exited";
-                if (const auto conpty = conn.try_as<ConptyConnection>())
-                {
-                    const auto handle = conpty.RootProcessHandle();
-                    if (handle)
-                    {
-                        DWORD exitCode = 0;
-                        if (GetExitCodeProcess(reinterpret_cast<HANDLE>(handle), &exitCode))
-                        {
-                            if (exitCode != STILL_ACTIVE)
-                            {
-                                result.ExitCode = static_cast<int32_t>(exitCode);
-                                result.HasExitCode = true;
-                            }
-                        }
-                        result.Pid = static_cast<uint32_t>(GetProcessId(reinterpret_cast<HANDLE>(handle)));
-                    }
-                }
-            }
-
-            co_return result;
+            co_return PaneStatus::Project(sessionId, SessionProcess::Read(connection));
         }
 
-        co_return result; // empty SessionId = not found
+        co_return Protocol::ProcessStatus{}; // empty SessionId = not found
     }
 
     IAsyncOperation<Protocol::SessionVariable> TerminalPage::GetProtocolSessionVariable(winrt::guid sessionId, hstring name)

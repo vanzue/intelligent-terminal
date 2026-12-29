@@ -42,6 +42,7 @@ namespace TerminalAppUnitTests
         }
 
         TEST_METHOD(OrdinaryContent);
+        TEST_METHOD(SessionSnapshotIdentity);
         TEST_METHOD(OwnerRetainsFastExit);
         TEST_METHOD(OwnerRejectsBeforeLaunch);
         TEST_METHOD(OwnerClosesDuringOutput);
@@ -201,11 +202,64 @@ namespace TerminalAppUnitTests
         });
     }
 
+    void HeadlessContentTests::SessionSnapshotIdentity()
+    {
+        Owner owner;
+        const winrt::guid id{ L"{13f7aa41-8837-473e-92a3-f1e682ab1014}" };
+        const winrt::guid next{ L"{0771c815-f421-42a1-a2c5-a381c07ce842}" };
+        VERIFY_THROWS_SPECIFIC(
+            (void)owner.manager->TryGetSessionSnapshot(id),
+            wil::ResultException,
+            [](const wil::ResultException& e) { return e.GetErrorCode() == RPC_E_WRONG_THREAD; });
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            const auto makeConnection = [](const winrt::guid session) {
+                const winrt::Windows::Foundation::Collections::ValueSet args;
+                args.Insert(L"sessionId", winrt::box_value(session));
+                const TerminalConnection::ConptyConnection connection;
+                connection.Initialize(args);
+                return connection;
+            };
+            const auto content = owner.manager->CreateCore(*settings, *settings, makeConnection(id));
+            const auto snapshot = owner.manager->TryGetSessionSnapshot(id);
+            VERIFY_IS_TRUE(snapshot && !snapshot->independent && snapshot->sessionId == id && snapshot->contentId == content.Id());
+            VERIFY_IS_TRUE(snapshot->process.state == TerminalConnection::ConnectionState::NotConnected);
+            VERIFY_IS_TRUE(!snapshot->process.root.pid && !snapshot->process.root.hasExitCode);
+            VERIFY_IS_FALSE(owner.manager->TryGetSessionSnapshot({}).has_value());
+            VERIFY_IS_FALSE(owner.manager->TryGetSessionSnapshot(next).has_value());
+
+            const auto duplicate = owner.manager->CreateCore(*settings, *settings, makeConnection(id));
+            VERIFY_IS_FALSE(owner.manager->TryGetSessionSnapshot(id).has_value());
+            duplicate.Close();
+            VERIFY_IS_TRUE(owner.manager->TryGetSessionSnapshot(id).has_value());
+
+            // Registration precedes the actual connection swap, even when a
+            // profile supplies the original GUID again. Never sample the old root.
+            for (const auto target : { id, next })
+            {
+                const auto replacement = makeConnection(target);
+                owner.manager->RestartNativeAgentConnectionTracking(content.Id(), replacement);
+                VERIFY_IS_FALSE(owner.manager->TryGetSessionSnapshot(id).has_value());
+                VERIFY_IS_FALSE(owner.manager->TryGetSessionSnapshot(next).has_value());
+                content.Core().Connection(replacement);
+                const auto live = owner.manager->TryGetSessionSnapshot(target);
+                VERIFY_IS_TRUE(live && live->contentId == content.Id() && live->sessionId == target);
+            }
+            VERIFY_IS_FALSE(owner.manager->TryGetSessionSnapshot(id).has_value());
+            owner.manager->MarkAgentHelper(content.Id());
+            VERIFY_IS_FALSE(owner.manager->TryGetSessionSnapshot(next).has_value());
+            content.Close();
+            VERIFY_ARE_EQUAL(id, snapshot->sessionId); // Pure values survive removal.
+        });
+    }
+
     void HeadlessContentTests::OwnerRetainsFastExit()
     {
         Owner owner;
         Manager::IndependentStart receipt;
         Control::ControlInteractivity borrowed{ nullptr };
+        std::optional<Manager::SessionSnapshot> snapshot;
+        wil::unique_handle root;
         wil::shared_event exited;
         wil::shared_event closed;
         closed.create();
@@ -237,9 +291,11 @@ namespace TerminalAppUnitTests
             const auto conn = content.Core().Connection();
             VERIFY_THROWS(content.Core().Connection(other), winrt::hresult_error);
             VERIFY_IS_TRUE(content.Core().Connection() == conn);
+            VERIFY_SUCCEEDED(conn.as<TerminalConnection::IConptyLaunch>()->DuplicateRootProcess(root.addressof()));
             exited = finalized(content);
         });
         VERIFY_IS_TRUE(exited.wait(8000));
+        VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 5000));
         VERIFY_THROWS_SPECIFIC(
             owner.manager->CloseIndependent(receipt.launch.sessionId),
             wil::ResultException,
@@ -250,7 +306,11 @@ namespace TerminalAppUnitTests
             VERIFY_ARE_EQUAL(receipt.contentId, borrowed.Id());
             borrowed.Closed([closed](auto&&, auto&&) { closed.SetEvent(); });
             VERIFY_IS_TRUE(borrowed.Core().as<Control::IHeadlessControl>()->HeadlessDrainStatus() == TerminalConnection::DrainStatus::Complete);
+            snapshot = owner.manager->TryGetSessionSnapshot(receipt.launch.sessionId);
+            VERIFY_IS_TRUE(snapshot && snapshot->independent && snapshot->independent->drain == TerminalConnection::DrainStatus::Complete);
+            VERIFY_IS_TRUE(snapshot->process.root.hasExitCode && snapshot->process.root.exitCode == 37);
             VERIFY_IS_TRUE(owner.manager->CloseIndependent(receipt.launch.sessionId));
+            VERIFY_IS_FALSE(owner.manager->TryGetSessionSnapshot(receipt.launch.sessionId).has_value());
             VERIFY_IS_FALSE(owner.manager->CloseIndependent(receipt.launch.sessionId));
             VERIFY_IS_FALSE(static_cast<bool>(owner.manager->TryLookupIndependent(receipt.launch.sessionId)));
         });
@@ -260,6 +320,7 @@ namespace TerminalAppUnitTests
         VERIFY_ARE_EQUAL(12000ull, owner.manager->IndependentCharges().cells);
         borrowed = nullptr;
         VERIFY_IS_TRUE(receipt.released.wait(5000));
+        VERIFY_ARE_EQUAL(receipt.launch.rootPid, snapshot->process.root.pid); // A snapshot is not a lifetime pin.
         VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
         VERIFY_ARE_EQUAL(0ull, owner.manager->IndependentCharges().cells);
     }
@@ -1406,6 +1467,17 @@ namespace TerminalAppUnitTests
             const auto connection = core.Connection();
             VERIFY_IS_TRUE(std::wstring_view{ core.ReadEntireBuffer() }.find(L"ABxyE") != std::wstring_view::npos);
             const auto generation = owner.manager->IndependentViewGeneration(id);
+            const auto verifySnapshot = [&](Manager::Presentation phase, uint64_t expectedGeneration) {
+                const auto status = owner.manager->TryGetSessionSnapshot(id);
+                VERIFY_IS_TRUE(status && status->independent && status->contentId == receipt.contentId);
+                VERIFY_IS_TRUE(status->independent->presentation == phase);
+                VERIFY_ARE_EQUAL(expectedGeneration, status->independent->generation);
+                VERIFY_IS_TRUE(status->process.state == TerminalConnection::ConnectionState::Connected);
+                VERIFY_ARE_EQUAL(receipt.launch.rootPid, status->process.root.pid);
+                VERIFY_IS_FALSE(status->process.root.hasExitCode);
+                VERIFY_ARE_EQUAL(0ull, status->independent->finalizedAtMs);
+            };
+            verifySnapshot(Manager::Presentation::Claimed, generation);
             Claim loser;
             VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_BUSY), owner.manager->ClaimIndependent(id, newTab(second), loser));
             VERIFY_ARE_EQUAL(S_FALSE, owner.manager->AbortIndependent(loser));
@@ -1420,6 +1492,7 @@ namespace TerminalAppUnitTests
             Binding binding;
             VERIFY_ARE_EQUAL(S_OK, owner.manager->CommitIndependent(pending, selected, binding));
             VERIFY_ARE_EQUAL(generation + 1, binding.generation);
+            verifySnapshot(Manager::Presentation::Bound, binding.generation);
             VERIFY_ARE_EQUAL(S_FALSE, owner.manager->AbortIndependent(pending));
             VERIFY_FAILED(owner.manager->CommitIndependent(pending, selected, stale));
             VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_ALREADY_ASSIGNED), owner.manager->ClaimIndependent(id, newTab(first), loser));
@@ -1428,6 +1501,7 @@ namespace TerminalAppUnitTests
             VERIFY_IS_FALSE(readOnly);
             VERIFY_ARE_EQUAL(S_OK, owner.manager->DetachIndependent(binding));
             VERIFY_ARE_EQUAL(generation + 2, owner.manager->IndependentViewGeneration(id));
+            verifySnapshot(Manager::Presentation::Unbound, generation + 2);
             VERIFY_IS_FALSE(static_cast<bool>(owner.manager->ResolveIndependentView(binding, readOnly)));
             selected = newTab(first);
             VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, selected, pending));
@@ -1474,7 +1548,14 @@ namespace TerminalAppUnitTests
             VERIFY_IS_TRUE(readOnly);
             VERIFY_IS_TRUE(std::wstring_view{ core.ReadEntireBuffer() }.find(L"END-42") != std::wstring_view::npos);
             VERIFY_THROWS(core.SendInput(L"late"), winrt::hresult_error);
+            const auto final = owner.manager->TryGetSessionSnapshot(id);
+            VERIFY_IS_TRUE(final && final->independent && final->independent->finalizedAtMs != 0);
+            VERIFY_IS_TRUE(final->independent->transport == TerminalConnection::DrainStatus::TransportEof);
+            VERIFY_IS_TRUE(final->independent->drain == TerminalConnection::DrainStatus::Complete);
+            VERIFY_IS_TRUE(final->process.root.hasExitCode && final->process.root.exitCode == code);
+            VERIFY_ARE_EQUAL(receipt.launch.rootPid, final->process.root.pid);
             VERIFY_IS_TRUE(owner.manager->CloseIndependent(id));
+            VERIFY_IS_FALSE(owner.manager->TryGetSessionSnapshot(id).has_value());
             VERIFY_ARE_EQUAL(S_FALSE, owner.manager->DetachIndependent(ending));
             VERIFY_IS_FALSE(static_cast<bool>(owner.manager->ResolveIndependentView(ending, readOnly)));
         });
@@ -1516,6 +1597,8 @@ namespace TerminalAppUnitTests
             testTime = at + 29999;
             VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_BUSY), owner.manager->ClaimIndependent(id, target, next));
             testTime = at + 30000; // No dispatcher tick between expiry and the new claim.
+            const auto expired = owner.manager->TryGetSessionSnapshot(id);
+            VERIFY_IS_TRUE(expired && expired->independent && expired->independent->presentation == Manager::Presentation::Unbound);
             VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, target, next));
             Binding binding;
             VERIFY_FAILED(owner.manager->CommitIndependent(abandoned, target, binding));
@@ -1534,7 +1617,9 @@ namespace TerminalAppUnitTests
             VERIFY_IS_TRUE(readOnly);
             winrt::com_ptr<Control::IFinalScreen> screen;
             VERIFY_SUCCEEDED(owner.manager->GetIndependentFinalScreen(id, screen.put()));
+            VERIFY_IS_TRUE(owner.manager->TryGetSessionSnapshot(id).has_value());
             VERIFY_ARE_EQUAL(S_OK, owner.manager->DetachIndependent(binding));
+            VERIFY_IS_FALSE(owner.manager->TryGetSessionSnapshot(id).has_value());
             VERIFY_IS_FALSE(static_cast<bool>(owner.manager->TryLookupIndependent(id)));
             VERIFY_IS_TRUE(owner.manager->IndependentSessions().empty());
             VERIFY_ARE_EQUAL(1u, owner.manager->SweepIndependent());

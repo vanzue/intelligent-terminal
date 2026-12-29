@@ -12,6 +12,8 @@
 # fresh copy using fixed test input, then removes it like the automated probes.
 # -Background and -BackgroundSmoke are the B9 equivalents. Reopen the same
 # printed executable to find the original owner, not a second staged layout.
+# -SessionSmoke checks process snapshots across hide, keep and restore using
+# only fixed counters. It does not start a COM client or require a visible frame.
 # -BackgroundSmoke -LifetimeOnly checks process/view identity without requiring
 # a visible swap chain or submitting input, for occluded desktops.
 [CmdletBinding()]
@@ -26,6 +28,7 @@ param(
     [switch] $ManualSmoke,
     [switch] $Background,
     [switch] $BackgroundSmoke,
+    [switch] $SessionSmoke,
     [switch] $LifetimeOnly,
     [ValidateSet('CloseWindow', 'Exit', 'Retry')][string] $Lifecycle,
     [ValidateRange(1, 24)][int] $Repeat = 1
@@ -36,6 +39,9 @@ if ($LifetimeOnly -and !$BackgroundSmoke) { throw 'Use -LifetimeOnly only with -
 $shelf = $Background -or $BackgroundSmoke
 $pad = $Manual -or $ManualSmoke -or $shelf
 $handsOn = $Manual -or $Background
+if ($SessionSmoke -and ($pad -or $Focus -or $Interaction -or $Lifecycle -or $Reflow -or $Rebind -or $Mismatch)) {
+    throw 'Run -SessionSmoke on its own portable layout.'
+}
 if ($pad -and ((@($Manual, $ManualSmoke, $Background, $BackgroundSmoke | Where-Object { $_ }).Count -ne 1) -or
     $Focus -or $Interaction -or $Lifecycle -or $Reflow -or $Rebind -or $Mismatch -or ($handsOn -and $Repeat -ne 1))) {
     throw 'Choose one pad mode: -Manual, -Background, -ManualSmoke or -BackgroundSmoke. Only smoke modes support -Repeat.'
@@ -75,7 +81,9 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
     Write-Host "Cold bind $($i + 1): $layout"
     New-Item -ItemType File "$layout\.cold-bind-test" | Out-Null
     $keep = $false
+    $verified = $false
     try {
+        if ($SessionSmoke) { New-Item -ItemType File "$layout\.cold-bind-session-smoke" | Out-Null }
         if ($shelf) { New-Item -ItemType File "$layout\.cold-bind-background" | Out-Null }
         if ($BackgroundSmoke) { New-Item -ItemType File "$layout\.cold-bind-background-smoke" | Out-Null }
         if ($Manual -or $ManualSmoke) { New-Item -ItemType File "$layout\.cold-bind-manual" | Out-Null }
@@ -98,7 +106,7 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
                 & cl.exe /nologo /utf-8 /EHsc /std:c++20 /W4 /WX /MT "$PSScriptRoot\ColdBindPad.cpp" /Fe:ColdBindPad.exe | Out-Host
                 if ($LASTEXITCODE) { throw 'Failed to build the manual input pad.' }
                 Remove-Item .\ColdBindPad.obj
-            } else {
+            } elseif (!$SessionSmoke) {
                 & cl.exe /nologo /EHsc /std:c++20 /W4 /WX /MT "$root\src\cascadia\UnitTests_Control\HeadlessConptyClient.cpp" /Fe:HeadlessConptyClient.exe
                 if ($LASTEXITCODE) { throw 'Failed to build the fixed client.' }
             }
@@ -111,7 +119,15 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
         $config.profiles.list[0].scrollbarState = 'hidden'
         $config.profiles.list[0].font = @{ face = 'Consolas'; size = 10 }
         if ($Interaction) { $config.profiles.list[0]['compatibility.input.forceVT'] = $true }
-        if ($Focus -or $pad) { $config.copyOnSelect = $false }
+        if ($Focus -or $pad -or $SessionSmoke) { $config.copyOnSelect = $false }
+        if ($SessionSmoke) {
+            $null = $config.Remove('firstWindowPreference')
+            $config.profiles.list[0].commandline = '"{0}\HeadlessCounter.exe" long' -f $layout
+            $config.profiles.list[0].startingDirectory = $layout
+            $config.profiles.list[0].shellIntegrationEnabled = $false
+            $config.agentPanePrewarmEnabled = $false
+            $config.sidebarSessionAutoDiscoveryEnabled = $false
+        }
         if ($pad) {
             # The ordinary first tab in each window is a static guide, not cmd.
             $null = $config.Remove('firstWindowPreference')
@@ -137,6 +153,7 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
             return $exe
         }
         & "$PSScriptRoot\Test-HeadlessPreview.ps1" -Executable $exe -ColdBind -LifetimeOnly:$LifetimeOnly
+        $verified = $true
     } catch {
         if (Test-Path "$layout\client-error.txt") { Write-Warning (Get-Content -Raw "$layout\client-error.txt") }
         throw
@@ -144,11 +161,17 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
         if (!$keep -and (Test-Path "$layout\.cold-bind-test")) {
             # OpenConsole can finish just after the UI host. Wait only on
             # children of this disposable layout; never terminate them by name.
-            $inUse = { Get-Process -Name WindowsTerminal, HeadlessConptyClient, ColdBindPad, OpenConsole -ErrorAction SilentlyContinue |
-                Where-Object { $_.Path -like "$layout\*" } }
-            foreach ($process in (& $inUse)) { $null = $process.WaitForExit(2000) }
-            if (& $inUse) {
-                Write-Warning "Leaving active test layout: $layout"
+            $inUse = { Get-Process -Name WindowsTerminal, HeadlessConptyClient, HeadlessCounter, ColdBindPad, OpenConsole -ErrorAction SilentlyContinue |
+                Where-Object { $_.Path -and (Split-Path -LiteralPath $_.Path) -eq $layout } }
+            $cleanup = [Diagnostics.Stopwatch]::StartNew()
+            foreach ($process in (& $inUse)) {
+                $null = $process.WaitForExit([Math]::Max(0, 8000 - [int]$cleanup.ElapsedMilliseconds))
+            }
+            $remaining = @(& $inUse)
+            if ($remaining.Count) {
+                $message = "Leaving active test layout: $layout (PIDs: $($remaining.Id -join ', '))"
+                if ($verified) { throw $message }
+                Write-Warning $message
             } else {
                 Remove-Item -LiteralPath $layout -Recurse -Force
             }
