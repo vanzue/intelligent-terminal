@@ -345,6 +345,29 @@ The client acknowledgement is a test oracle, not a requirement that arbitrary
 applications implement a handshake. The probe does not enable live resizing
 or input in the normal application.
 
+### Retiring a borrowed engine
+
+The UI automation engine belongs to [ControlInteractivity](../../../src/cascadia/TerminalControl/ControlInteractivity.cpp),
+not to the last reference to `ControlCore`. An output callback or a retained
+page may keep the core alive after its control is gone. Member destruction
+order cannot prove that the renderer has stopped calling UIA.
+
+- The [renderer](../../../src/renderer/base/renderer.cpp) publishes membership
+  changes under the console lock. The paint thread uses the same frame list
+  for drawing, unlocked presentation and the next frame wait. A late UIA
+  registration joins at the next frame boundary. No engine lock spans a
+  device wait or automation callback.
+- Join the paint worker **outside** the terminal lock before unlinking a
+  borrowed engine. Disable and release the engine before releasing its peer.
+  Detach, Close, replacement and final interactivity release use the same
+  retirement rule. A hot replacement resumes painting only if it was enabled.
+- Close ends painting even when another reference pins the core. Device
+  recovery on the paint thread resumes the existing worker without acquiring
+  the thread-start lock that shutdown may hold while joining it.
+
+[Lifetime tests](12-validation-and-proof.md#ts4c-pane-commands) check a
+retained core after close and registration during an in-flight presentation.
+
 ### U3: live viewport sizing
 
 The opt-in shell uses the same [owner lease](08-system-architecture.md#resize-lifetime)

@@ -3,7 +3,7 @@
 
 #pragma once
 
-#include "../TerminalProtocol/PaneDirectory.h"
+#include "../TerminalProtocol/PaneCommands.h"
 #include <winrt/TerminalApp.h>
 
 namespace Microsoft::Terminal::Protocol
@@ -11,7 +11,7 @@ namespace Microsoft::Terminal::Protocol
     // COM worker side of the GUI adapter. Snapshot the live and kept pages
     // before making any projected call. Each page marshals to its dispatcher;
     // never run the synchronous visitor on that dispatcher.
-    class ProtocolPageSource final : public PaneDirectory::Reader
+    class ProtocolPageSource final : public PaneDirectory::Reader, private PaneCommandTarget
     {
     public:
         template<typename Snapshot>
@@ -82,7 +82,64 @@ namespace Microsoft::Terminal::Protocol
             return _page.GetProtocolPaneIsBackground(id).get();
         }
 
+        const PaneCommandTarget* Writer() const noexcept override { return this; }
+
     private:
+        using Args = winrt::Microsoft::Terminal::Settings::Model::NewTerminalArgs;
+
+        static Args _arguments(const Launch& launch)
+        {
+            const Args args;
+            args.NativeAgentProviderId(launch.nativeAgentProviderId);
+            if (!launch.profile.empty())
+            {
+                args.Profile(launch.profile);
+            }
+            if (!launch.commandline.empty())
+            {
+                args.Commandline(launch.commandline);
+            }
+            return args;
+        }
+
+        Creation CreateTab(const TabRequest& request) const override
+        {
+            const auto args = _arguments(request.launch);
+            if (!request.startingDirectory.empty())
+            {
+                args.StartingDirectory(request.startingDirectory);
+            }
+            if (!request.title.empty())
+            {
+                args.TabTitle(request.title);
+                if (request.suppressAppTitle)
+                {
+                    args.SuppressApplicationTitle(true);
+                }
+            }
+            return _page.CreateProtocolTab(args, request.launch.background).get();
+        }
+
+        Creation SplitPane(const SplitRequest& request) const override
+        {
+            using Direction = winrt::Microsoft::Terminal::Settings::Model::SplitDirection;
+            const auto direction = static_cast<Direction>(request.direction);
+            return _page.SplitProtocolPane(request.sessionId, direction, request.size, _arguments(request.launch), request.launch.background).get();
+        }
+
+        winrt::hstring ResumeTab(const winrt::hstring& eventJson) const override
+        {
+            return _page.CreateNativeProfileResumeTab(eventJson).get();
+        }
+
+        bool ClosePane(const winrt::guid id) const override { return _page.CloseProtocolPane(id).get(); }
+        bool SendInput(const winrt::guid id, const winrt::hstring& text) const override { return _page.SendProtocolInput(id, text).get(); }
+        bool FocusPane(const winrt::guid id) const override { return _page.FocusProtocolPane(id).get(); }
+        bool SetVariable(const winrt::guid id, const winrt::hstring& name, const winrt::hstring& value) const override
+        {
+            return _page.SetProtocolSessionVariable(id, name, value).get();
+        }
+
         explicit ProtocolPageSource(const winrt::TerminalApp::TerminalPage& page) noexcept :
             _page{ page } {}
         const winrt::TerminalApp::TerminalPage& _page;

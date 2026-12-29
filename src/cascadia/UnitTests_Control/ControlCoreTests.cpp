@@ -155,7 +155,7 @@ namespace ControlUnitTests
         };
 
         // Record the engine handoff, not the parser's working font buffer.
-        class RecordingFontEngine final : public RenderEngineBase
+        class RecordingFontEngine : public RenderEngineBase
         {
         public:
             HRESULT UpdateSoftFont(std::span<const uint16_t> bits, til::size size, size_t hint) noexcept override
@@ -213,6 +213,7 @@ namespace ControlUnitTests
         TEST_METHOD(TestInitialize);
         TEST_METHOD(VisibleGridBeforePaint);
         TEST_METHOD(HeadlessGridBeforePaint);
+        TEST_METHOD(LateEngineJoinsAtFrameBoundary);
         TEST_METHOD(HeadlessColdPresentation);
         TEST_METHOD(HeadlessReflowPresentation);
         TEST_METHOD(HeadlessMeasuredViewport);
@@ -709,6 +710,75 @@ namespace ControlUnitTests
         }
         VERIFY_IS_TRUE((conn->size == til::size{ 50, 20 }));
         VERIFY_ARE_EQUAL(1, conn->starts);
+    }
+
+    void ControlCoreTests::LateEngineJoinsAtFrameBoundary()
+    {
+        // Park one engine outside the grid lock, precisely where UIA can be
+        // registered concurrently. No device, GUI thread or time-based race.
+        struct FrameEngine final : RecordingFontEngine
+        {
+            wil::unique_event arrived{ wil::EventOptions::ManualReset };
+            wil::unique_event release;
+            std::atomic<bool> started{}, premature{}, timedOut{};
+            HRESULT UpdateViewport(const til::inclusive_rect&) noexcept override { return S_OK; }
+            HRESULT StartPaint() noexcept override
+            {
+                started = true;
+                return S_FALSE;
+            }
+            void WaitUntilCanRender() noexcept override
+            {
+                if (!started)
+                {
+                    premature = true;
+                }
+            }
+            HRESULT Present() noexcept override
+            {
+                if (!started)
+                {
+                    premature = true;
+                }
+                arrived.SetEvent();
+                if (release && !release.wait(3000))
+                {
+                    timedOut = true;
+                }
+                return S_OK;
+            }
+        } first, late;
+        first.release.create(wil::EventOptions::ManualReset);
+        const auto settings = winrt::make_self<MockControlSettings>();
+        const auto conn = winrt::make_self<RecordingConnection>();
+        const auto core = createCore(*settings, *conn);
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 80, 24 }));
+        const auto stop = wil::scope_exit([&]() noexcept {
+            first.release.SetEvent();
+            core->_renderer->TriggerTeardown();
+        });
+        {
+            const auto lock = core->_terminal->LockForWriting();
+            core->_renderer->AddRenderEngine(&first);
+            core->_renderer->TriggerRedrawAll();
+            core->_renderer->EnablePainting();
+        }
+        VERIFY_IS_TRUE(first.arrived.wait(3000));
+        {
+            const auto lock = core->_terminal->LockForWriting();
+            core->_renderer->AddRenderEngine(&late);
+            core->_renderer->TriggerRedrawAll();
+        }
+        first.release.SetEvent();
+        VERIFY_IS_TRUE(late.arrived.wait(3000));
+        core->Close();
+        VERIFY_IS_FALSE(core->_renderer->IsPaintingEnabled());
+        VERIFY_IS_FALSE(first.timedOut.load());
+        VERIFY_IS_TRUE(late.started.load());
+        VERIFY_IS_FALSE(late.premature.load());
+        const auto lock = core->_terminal->LockForWriting();
+        core->_renderer->RemoveRenderEngine(&late);
+        core->_renderer->RemoveRenderEngine(&first);
     }
 
     void ControlCoreTests::HeadlessGridBeforePaint()

@@ -67,6 +67,8 @@ namespace Microsoft::Console::Render
         bool IsGlyphWideByFont(const std::wstring_view glyph);
 
         void EnablePainting();
+        void ResumePainting();
+        bool IsPaintingEnabled() const noexcept { return _enable.is_signaled(); }
 
         void AddRenderEngine(_In_ IRenderEngine* const pEngine);
         void RemoveRenderEngine(_In_ IRenderEngine* const pEngine);
@@ -153,7 +155,12 @@ namespace Microsoft::Console::Render
         wil::slim_event_manual_reset _enable;
         std::atomic<bool> _redraw;
         std::atomic<bool> _threadKeepRunning{ false };
+        // The console lock protects registration, but Present and the next
+        // frame wait deliberately run outside it. Only the paint thread reads
+        // the frame snapshot while running. Join it before removing an engine.
         til::small_vector<IRenderEngine*, 2> _engines;
+        til::small_vector<IRenderEngine*, 2> _frameEngines;
+        bool _enginesChanged{};
         til::small_vector<TimerRoutine, 4> _timers;
         size_t _nextTimerId = 0;
 

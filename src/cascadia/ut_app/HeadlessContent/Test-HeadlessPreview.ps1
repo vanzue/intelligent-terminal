@@ -1065,7 +1065,7 @@ foreach ($scenario in $scenarios) {
                     if ($text -like 'READY *') { $text }
                 }
                 Write-Host $report
-                if ($report -notmatch '\bdirectory=9\b') { throw 'Expected the nine-query fixture. Rebuild the instrumented DLLs.' }
+                if ($report -notmatch '\bdirectory=9 commands=6\b') { throw 'Expected the query and command fixture. Rebuild the instrumented DLLs.' }
                 if ((Test-Path "$layout\.cold-bind-startup-close") -and $report -notmatch 'early=true exit=C000013A') {
                     throw 'Expected a normal CTRL_CLOSE termination, not an aborted client initialization.'
                 }
@@ -1077,7 +1077,8 @@ foreach ($scenario in $scenarios) {
                     if (!$owner.CloseMainWindow()) { throw 'Could not close session test window.' }
                     Wait-Preview 'kept group with zero hosting HWNDs' { [PreviewWindows]::Hosts($owner.Id).Count -eq 0 } | Out-Null
                     $null = $zero.Set()
-                    if (!$passed.WaitOne(10000)) { throw 'Kept-only process snapshot or final group cleanup failed.' }
+                    if (!$passed.WaitOne(10000)) { throw 'Kept-only queries, input receipt or final group cleanup failed.' }
+                    Write-Host 'Kept-only ACK-Z and group release verified.'
                 } finally {
                     $zero.Dispose()
                     $passed.Dispose()
@@ -1095,7 +1096,8 @@ foreach ($scenario in $scenarios) {
             elseif ($Capacity) { Test-Capacity }
             elseif ($RecoverySoak) { Test-RecoverySoak }
             else { Test-Recovery ($scenario -eq 'RecoveryRepair') }
-            if (!$owner.WaitForExit(15000) -or $owner.ExitCode) { throw "$scenario owner did not exit normally." }
+            if (!$owner.WaitForExit(15000)) { throw "$scenario owner $($owner.Id) did not exit in 15 seconds." }
+            if ($owner.ExitCode) { throw ('{0} owner {1} exited with 0x{2:X8}.' -f $scenario, $owner.Id, $owner.ExitCode) }
             if ($shellLab -and (Test-Path -LiteralPath "$layout\Workspace\.u2-history") -and (Get-Item -LiteralPath "$layout\Workspace\.u2-history").Length) {
                 throw 'The PowerShell smoke session unexpectedly saved history.'
             }

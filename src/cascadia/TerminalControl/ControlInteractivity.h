@@ -37,6 +37,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         ControlInteractivity(IControlSettings settings,
                              Control::IControlAppearance unfocusedAppearance,
                              TerminalConnection::ITerminalConnection connection);
+        ~ControlInteractivity();
 
         void GotFocus();
         void LostFocus();
@@ -111,13 +112,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         til::typed_event<IInspectable, IInspectable> Closed;
 
     private:
-        // NOTE: _uiaEngine must be ordered before _core.
-        //
-        // ControlCore::AttachUiaEngine receives a IRenderEngine as a raw pointer, which we own.
-        // We must ensure that we first destroy the ControlCore before the UiaEngine instance
-        // in order to safely resolve this unsafe pointer dependency. Otherwise, a deallocated
-        // IRenderEngine is accessed when ControlCore calls Renderer::TriggerTeardown.
-        // (C++ class members are destroyed in reverse order.)
+        // The renderer borrows the engine, which borrows the dispatcher.
+        // Member order alone cannot retire either: other owners pin _core.
+        bool _retireAutomationPeer() noexcept;
+        Control::InteractivityAutomationPeer _uiaPeer{ nullptr };
         std::unique_ptr<::Microsoft::Console::Render::UiaEngine> _uiaEngine;
 
         winrt::com_ptr<ControlCore> _core{ nullptr };

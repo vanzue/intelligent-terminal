@@ -3,7 +3,7 @@
 
 #include "precomp.h"
 #include "../TerminalProtocol/PaneStatus.h"
-#include "../TerminalProtocol/PaneDirectory.h"
+#include "../TerminalProtocol/PaneCommands.h"
 
 using namespace WEX::TestExecution;
 namespace PaneStatus = Microsoft::Terminal::Protocol::PaneStatus;
@@ -13,6 +13,7 @@ using winrt::Microsoft::Terminal::TerminalConnection::SessionProcess;
 namespace TerminalAppUnitTests
 {
     using Directory = Microsoft::Terminal::Protocol::PaneDirectory;
+    using Commands = Microsoft::Terminal::Protocol::PaneCommands;
 
     namespace
     {
@@ -28,6 +29,8 @@ namespace TerminalAppUnitTests
             Directory::Profiles profiles;
             Directory::Context context{};
             bool kept{};
+            const Commands::Target* writer{};
+            const Commands::Target* Writer() const noexcept override { return writer; }
             mutable Directory::ContextRequest contextRequest{};
             mutable winrt::guid membershipId{};
             mutable uint32_t profilesRead{}, activeRead{}, contextsRead{}, membershipRead{};
@@ -119,12 +122,14 @@ namespace TerminalAppUnitTests
                 int64_t activated;
                 const TestPage* page;
                 bool hasLogic{ true };
+                std::optional<uint64_t> changedId;
             };
             std::vector<Host> hosts;
             mutable size_t descriptions{}, visits{};
 
             size_t Count() const noexcept override { return hosts.size(); }
             int64_t Activated(size_t index) const noexcept override { return hosts[index].activated; }
+            uint64_t WindowId(size_t index) const override { return hosts.at(index).hasLogic ? hosts.at(index).id : 0; }
             bool Describe(size_t index, Directory::Window& info) const override
             {
                 ++descriptions;
@@ -138,7 +143,76 @@ namespace TerminalAppUnitTests
             {
                 ++visits;
                 const auto& host = hosts.at(index);
-                visit(host.id, host.page);
+                visit(host.changedId.value_or(host.id), host.page);
+            }
+        };
+
+        struct TestCommands final : Commands::Target
+        {
+            TestCommands(TestPage& page, std::string& log, char marker) :
+                order{ log }, tag{ marker }
+            {
+                page.writer = this;
+            }
+
+            std::string& order;
+            char tag;
+            HRESULT error{ S_OK };
+            winrt::guid accepts{};
+            Creation creation{};
+            winrt::hstring receipt;
+            mutable TabRequest tab{};
+            mutable SplitRequest split{};
+            mutable winrt::guid requested{};
+            mutable winrt::hstring name, value;
+
+            void record(const char verb, const winrt::guid id = {}) const
+            {
+                order += tag;
+                order += verb;
+                requested = id;
+                THROW_IF_FAILED(error);
+            }
+            Creation CreateTab(const TabRequest& request) const override
+            {
+                record('T');
+                tab = request;
+                return creation;
+            }
+            Creation SplitPane(const SplitRequest& request) const override
+            {
+                record('S', request.sessionId);
+                split = request;
+                return accepts == request.sessionId ? creation : Creation{};
+            }
+            winrt::hstring ResumeTab(const winrt::hstring& eventJson) const override
+            {
+                record('R');
+                value = eventJson;
+                return receipt;
+            }
+            bool ClosePane(const winrt::guid id) const override
+            {
+                record('C', id);
+                return accepts == id;
+            }
+            bool SendInput(const winrt::guid id, const winrt::hstring& text) const override
+            {
+                record('I', id);
+                value = text;
+                return accepts == id;
+            }
+            bool FocusPane(const winrt::guid id) const override
+            {
+                record('F', id);
+                return accepts == id;
+            }
+            bool SetVariable(const winrt::guid id, const winrt::hstring& key, const winrt::hstring& data) const override
+            {
+                record('V', id);
+                name = key;
+                value = data;
+                return accepts == id;
             }
         };
     }
@@ -155,6 +229,12 @@ namespace TerminalAppUnitTests
         TEST_METHOD(ExplicitContextUsesProtocolPages);
         TEST_METHOD(ImplicitContextUsesOnlyRecent);
         TEST_METHOD(ContextLimitsAndFailures);
+        TEST_METHOD(CommandValidationBeforeDispatch);
+        TEST_METHOD(TabCreationUsesOneWindow);
+        TEST_METHOD(NativeResumeRequiresAnExactHost);
+        TEST_METHOD(SplitAndFocusUseDistinctLiveOrders);
+        TEST_METHOD(KeptCommandsUsePaneIdentity);
+        TEST_METHOD(CommandFailureNeverRetries);
         TEST_METHOD(ConnectionStateIsNotRootOrStreamCompletion);
         TEST_METHOD(AbsentExitCodeIsNotSuccess);
     };
@@ -469,6 +549,192 @@ namespace TerminalAppUnitTests
             VERIFY_ARE_EQUAL(explicitSource ? 0ull : 9ull, failure.windowId);
             VERIFY_ARE_EQUAL(0u, page.membershipRead);
         }
+    }
+
+    void PaneStatusTests::CommandValidationBeforeDispatch()
+    {
+        const winrt::guid id{ L"{13f7aa41-8837-473e-92a3-f1e682ab1014}" };
+        const Directory uninstalled;
+        const Commands absent{ uninstalled };
+        Commands::Target::Creation created{};
+        winrt::hstring receipt{ L"old" };
+        VERIFY_ARE_EQUAL(E_NOT_VALID_STATE, absent.CreateTab({}, created));
+        VERIFY_ARE_EQUAL(E_NOT_VALID_STATE, absent.SplitPane({}, created));
+        VERIFY_ARE_EQUAL(E_NOT_VALID_STATE, absent.ResumeTab(0, {}, receipt));
+        VERIFY_IS_TRUE(receipt.empty());
+        VERIFY_ARE_EQUAL(E_NOT_VALID_STATE, absent.ClosePane({}));
+        VERIFY_ARE_EQUAL(E_NOT_VALID_STATE, absent.SendInput({}, {}));
+        VERIFY_ARE_EQUAL(E_NOT_VALID_STATE, absent.FocusPane({}));
+        VERIFY_ARE_EQUAL(E_NOT_VALID_STATE, absent.SetSessionVariable({}, {}, {}));
+        unsigned visits{};
+        const Directory directory{ [&](const auto&) { ++visits; }, [&](const auto&) { ++visits; } };
+        const Commands commands{ directory };
+        VERIFY_ARE_EQUAL(E_INVALIDARG, commands.ResumeTab(0, {}, receipt));
+        VERIFY_ARE_EQUAL(E_INVALIDARG, commands.SplitPane({}, created));
+        VERIFY_ARE_EQUAL(E_INVALIDARG, commands.ClosePane({}));
+        VERIFY_ARE_EQUAL(E_INVALIDARG, commands.SendInput({}, {}));
+        VERIFY_ARE_EQUAL(E_INVALIDARG, commands.FocusPane({}));
+        VERIFY_ARE_EQUAL(E_INVALIDARG, commands.SetSessionVariable(id, {}, L"x"));
+        VERIFY_ARE_EQUAL(E_INVALIDARG, commands.SetSessionVariable({}, L"x", {}));
+        VERIFY_ARE_EQUAL(S_OK, commands.SendInput(id, {}));
+        VERIFY_ARE_EQUAL(0u, visits);
+    }
+
+    void PaneStatusTests::TabCreationUsesOneWindow()
+    {
+        TestPage a, b;
+        std::string log;
+        TestCommands first{ a, log, 'A' }, second{ b, log, 'B' };
+        TestWindows windows;
+        constexpr uint64_t high = (1ull << 33) + 9;
+        windows.hosts = { { 9, 20, &a }, { high, 8, &b } };
+        const Directory directory{ {}, [&](const auto& visit) { visit(windows); } };
+        const Commands commands{ directory };
+        Commands::Target::Creation result{};
+        Commands::Target::TabRequest request{ high, { L"profile", L"fixture", L"provider", true }, L"title", L"folder", true };
+        second.creation.SessionId = winrt::guid{ L"{13f7aa41-8837-473e-92a3-f1e682ab1014}" };
+        second.creation.TabId = 3;
+        second.creation.Pid = 74;
+        VERIFY_ARE_EQUAL(S_OK, commands.CreateTab(request, result));
+        VERIFY_ARE_EQUAL(high, result.WindowId);
+        VERIFY_ARE_EQUAL(3u, result.TabId);
+        VERIFY_ARE_EQUAL(74u, result.Pid);
+        VERIFY_ARE_EQUAL(second.creation.SessionId, result.SessionId);
+        VERIFY_ARE_EQUAL(request.launch.profile, second.tab.launch.profile);
+        VERIFY_ARE_EQUAL(request.launch.commandline, second.tab.launch.commandline);
+        VERIFY_ARE_EQUAL(request.launch.nativeAgentProviderId, second.tab.launch.nativeAgentProviderId);
+        VERIFY_IS_TRUE(second.tab.launch.background && second.tab.suppressAppTitle);
+        VERIFY_ARE_EQUAL(request.title, second.tab.title);
+        VERIFY_ARE_EQUAL(request.startingDirectory, second.tab.startingDirectory);
+        // The recent host returned no receipt. Do not try the other host.
+        VERIFY_ARE_EQUAL(E_FAIL, commands.CreateTab({}, result));
+        VERIFY_ARE_EQUAL(winrt::guid{}, result.SessionId);
+        VERIFY_IS_TRUE(log == "BTAT");
+        windows.hosts[1].changedId = 10;
+        VERIFY_ARE_EQUAL(E_FAIL, commands.CreateTab(request, result));
+        request.windowId = 44;
+        VERIFY_ARE_EQUAL(E_FAIL, commands.CreateTab(request, result));
+        VERIFY_IS_TRUE(log == "BTAT");
+        VERIFY_ARE_EQUAL(0u, windows.descriptions);
+    }
+
+    void PaneStatusTests::NativeResumeRequiresAnExactHost()
+    {
+        TestPage page;
+        std::string log;
+        TestCommands endpoint{ page, log, 'A' };
+        TestWindows windows;
+        windows.hosts = { { 31, 10, nullptr }, { 32, 20, &page } };
+        const Directory directory{ {}, [&](const auto& visit) { visit(windows); } };
+        const Commands commands{ directory };
+        const winrt::hstring event{ L"{\"test\":1}" };
+        endpoint.receipt = L"{\"result\":\"fixture\"}";
+        winrt::hstring receipt;
+        VERIFY_ARE_EQUAL(E_FAIL, commands.ResumeTab(31, event, receipt));
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NOT_FOUND), commands.ResumeTab(33, event, receipt));
+        VERIFY_IS_TRUE(log.empty());
+        VERIFY_ARE_EQUAL(S_OK, commands.ResumeTab(32, event, receipt));
+        VERIFY_ARE_EQUAL(event, endpoint.value);
+        VERIFY_ARE_EQUAL(endpoint.receipt, receipt);
+        VERIFY_IS_TRUE(log == "AR");
+    }
+
+    void PaneStatusTests::SplitAndFocusUseDistinctLiveOrders()
+    {
+        const winrt::guid id{ L"{13f7aa41-8837-473e-92a3-f1e682ab1014}" };
+        TestPage a, b, c;
+        std::string log;
+        TestCommands first{ a, log, 'A' }, second{ b, log, 'B' }, recent{ c, log, 'C' };
+        TestWindows windows;
+        windows.hosts = { { 1, 5, &a }, { 2, 9, nullptr }, { 3, 7, &b }, { 4, 12, &c } };
+        const Directory directory{ {}, [&](const auto& visit) { visit(windows); } };
+        const Commands commands{ directory };
+        second.accepts = id;
+        second.creation.SessionId = winrt::guid{ L"{0771c815-f421-42a1-a2c5-a381c07ce842}" };
+        const Commands::Target::SplitRequest request{ id, Microsoft::Terminal::Protocol::Parsing::SplitDirection::Down, .375f, { L"profile", L"fixture", L"provider", true } };
+        Commands::Target::Creation result{};
+        VERIFY_ARE_EQUAL(S_OK, commands.SplitPane(request, result));
+        VERIFY_IS_TRUE(log == "ASBS");
+        VERIFY_ARE_EQUAL(3ull, result.WindowId);
+        VERIFY_ARE_EQUAL(second.creation.SessionId, result.SessionId);
+        VERIFY_ARE_EQUAL(id, second.split.sessionId);
+        VERIFY_IS_TRUE(second.split.direction == request.direction);
+        VERIFY_ARE_EQUAL(request.size, second.split.size);
+        VERIFY_ARE_EQUAL(request.launch.nativeAgentProviderId, second.split.launch.nativeAgentProviderId);
+        VERIFY_IS_TRUE(second.split.launch.background);
+        log.clear();
+        VERIFY_ARE_EQUAL(S_OK, commands.FocusPane(id));
+        VERIFY_IS_TRUE(log == "CFAFBF");
+        log.clear();
+        windows.hosts[0].activated = 15;
+        first.accepts = id;
+        VERIFY_ARE_EQUAL(S_OK, commands.FocusPane(id));
+        VERIFY_IS_TRUE(log == "AF");
+        VERIFY_ARE_EQUAL(0u, windows.descriptions);
+        VERIFY_ARE_EQUAL(0u, a.activeRead + b.activeRead + c.activeRead);
+    }
+
+    void PaneStatusTests::KeptCommandsUsePaneIdentity()
+    {
+        const winrt::guid id{ L"{13f7aa41-8837-473e-92a3-f1e682ab1014}" };
+        TestPage a, b, c;
+        std::string log;
+        TestCommands first{ a, log, 'A' }, kept{ b, log, 'B' }, last{ c, log, 'C' };
+        kept.accepts = last.accepts = id;
+        TestWindows noWindows;
+        const auto pages = [&](const auto& visit) {
+            if (!visit(a) && !visit(b))
+            {
+                visit(c);
+            }
+        };
+        const Directory directory{ pages, [&](const auto& visit) { visit(noWindows); } };
+        const Commands commands{ directory };
+        VERIFY_ARE_EQUAL(E_FAIL, commands.FocusPane(id));
+        Commands::Target::Creation result{};
+        VERIFY_ARE_EQUAL(E_FAIL, commands.SplitPane({ id }, result));
+        VERIFY_IS_TRUE(log.empty());
+        VERIFY_ARE_EQUAL(S_OK, commands.SendInput(id, L"\u4e2d\u6587\n"));
+        VERIFY_ARE_EQUAL(winrt::hstring{ L"\u4e2d\u6587\n" }, kept.value);
+        VERIFY_ARE_EQUAL(S_OK, commands.SetSessionVariable(id, L"test", L"value"));
+        VERIFY_ARE_EQUAL(winrt::hstring{ L"value" }, kept.value);
+        VERIFY_ARE_EQUAL(S_OK, commands.SetSessionVariable(id, L"test", {}));
+        VERIFY_IS_TRUE(kept.value.empty());
+        VERIFY_ARE_EQUAL(winrt::hstring{ L"test" }, kept.name);
+        VERIFY_ARE_EQUAL(S_OK, commands.ClosePane(id));
+        VERIFY_ARE_EQUAL(id, kept.requested);
+        VERIFY_IS_TRUE(log == "AIBIAVBVAVBVACBC");
+    }
+
+    void PaneStatusTests::CommandFailureNeverRetries()
+    {
+        const winrt::guid id{ L"{13f7aa41-8837-473e-92a3-f1e682ab1014}" };
+        TestPage a, b;
+        std::string log;
+        TestCommands first{ a, log, 'A' }, last{ b, log, 'B' };
+        first.error = E_ABORT;
+        last.accepts = id;
+        TestWindows hosts;
+        hosts.hosts = { { 1, 9, &a }, { 2, 3, &b } };
+        const auto pages = [&](const auto& visit) {
+            if (!visit(a))
+            {
+                visit(b);
+            }
+        };
+        const Directory directory{ pages, [&](const auto& visit) { visit(hosts); } };
+        const Commands commands{ directory };
+        Commands::Target::Creation result{};
+        VERIFY_ARE_EQUAL(E_ABORT, commands.CreateTab({}, result));
+        VERIFY_ARE_EQUAL(E_ABORT, commands.SplitPane({ id }, result));
+        VERIFY_ARE_EQUAL(E_ABORT, commands.SendInput(id, L"test"));
+        VERIFY_ARE_EQUAL(E_ABORT, commands.ClosePane(id));
+        VERIFY_ARE_EQUAL(E_ABORT, commands.FocusPane(id));
+        VERIFY_ARE_EQUAL(E_ABORT, commands.SetSessionVariable(id, L"name", L"test"));
+        VERIFY_IS_TRUE(log == "ATASAIACAFAV");
+        a.writer = nullptr;
+        VERIFY_ARE_EQUAL(E_NOTIMPL, commands.ClosePane(id));
+        VERIFY_ARE_EQUAL(winrt::guid{}, last.requested);
     }
 
     void PaneStatusTests::ConnectionStateIsNotRootOrStreamCompletion()

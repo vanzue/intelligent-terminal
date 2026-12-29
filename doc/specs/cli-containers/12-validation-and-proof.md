@@ -2086,3 +2086,58 @@ helpers or CLI implementation.
 | Directory and adapters | `PaneDirectory.h` `c2c80907e`, `ProtocolPageSource.h` `9266fccbc`, `ProtocolWindowSource.h` `65078e232` |
 | Integration | `TerminalProtocolComServer.cpp` `226c21e20`, `WindowEmperor.cpp` `1f276875a` |
 | Tests | `ColdBindSessions.h` `dc230a340`, `PaneStatusTests.cpp` `20c43b097`, `Test-HeadlessPreview.ps1` `291cc92f3` |
+
+### TS4c pane commands
+
+The [command service](17-terminal-server.md#ts4c-pane-commands) uses typed
+requests with separate live-host and protocol-page selection. Six additional
+[TAEF cases](../../../src/cascadia/ut_app/PaneStatusTests.cpp) exercise
+validation and empty input, exact and recent window selection, 64-bit IDs,
+changed destinations, native resume receipts, split and focus ordering,
+kept-only writes, deletion, and failures without retry. The native variants
+use recording targets, not real agent providers.
+
+In `Test-ColdBind.ps1 -SessionSmoke`, the [worker](../../../src/cascadia/ut_app/HeadlessContent/ColdBindSessions.h)
+uses the real projected methods through the same adapter as COM. It creates
+a split and another tab in the disposable window, rejects an invalid window
+and a hidden split, restores the hidden leaf by focus and closes just the
+other tab. The original connection and pane content survive. A separate
+unbound counter must not accept any nonempty pane mutation.
+
+Only the `session` mode of [HeadlessCounter](../../../src/cascadia/ut_app/HeadlessContent/HeadlessCounter.cpp)
+consumes fixed input. Echo is disabled. Require the application's `ACK-H`
+while hidden, `ACK-K` while kept and `ACK-Z` after the driver counts zero
+hosting HWNDs. Each receipt requires the corresponding letter followed by
+a carriage return, despite supplying a line feed at the directory boundary.
+The sibling must not report a receipt. Set, read, remove and recheck a
+pane variable in each interval. These are controlled counter processes,
+not a shell, global input or a public control test.
+
+The initial ARM64 Debug run passed all 17 directory and command cases and
+20 parser cases. PID 48892 supplied the three receipts; PID 70808 remained
+independently addressable only by the runtime. No installed package or
+external COM registration was used.
+
+**Shutdown finding:** a later startup-close repeat reached `ACK-Z` and then
+the owner crashed. The matching Debug PDB placed the fault at the engine
+call in `Renderer::_waitUntilCanRender`. A controlled UIA-only test kept
+the core alive across close and reproduced a separate frame delivered to
+the closed peer. That is direct evidence of late delivery; the fault address
+alone does not identify which engine the worker was using. The driver now
+reports timeout and process exit status separately, and an acknowledgement
+still cannot substitute for a normal owner exit.
+
+After [explicit engine retirement](10-headless-rendering.md#retiring-a-borrowed-engine),
+all 97 control tests passed. `AutomationEngineRetiresWithItsView` requires a
+real UIA presentation before detach and again after reattachment, verifies
+painting stops and the engine and peer are released, and checks for late
+callbacks. `LateEngineJoinsAtFrameBoundary` parks one engine in `Present`,
+adds another under the console lock and requires the new engine's first
+paint to precede both its presentation and its frame wait.
+
+| TS4c component | Source blobs over TS4b |
+| --- | --- |
+| Commands | `PaneCommands.h` `d51a117a1`, `PaneDirectory.h` `d754e0ea5`, `ProtocolPageSource.h` `80609635f`, `ProtocolWindowSource.h` `490672622`, `TerminalProtocolComServer.cpp` `8f0fd0cb2` |
+| Tests | `PaneStatusTests.cpp` `db7076c8f`, `ColdBindSessions.h` `bb745907d`, `HeadlessCounter.cpp` `a36b349bb`, `Test-ColdBind.ps1` `5d3cdc5bf`, `Test-HeadlessPreview.ps1` `97a5b5067` |
+| Engine lifetime | `renderer.cpp` `7db2da4a4`, `renderer.hpp` `6ed124465`, `ControlCore.cpp` `9d1cb3ded`, `ControlCore.h` `8be0415c9`, `ControlInteractivity.cpp` `c1e657753`, `ControlInteractivity.h` `50d874e54`, `TermControl.h` `d164685e7` |
+| Engine tests | `ControlCoreTests.cpp` `eb2047fb7`, `ControlInteractivityTests.cpp` `fc10279db` |

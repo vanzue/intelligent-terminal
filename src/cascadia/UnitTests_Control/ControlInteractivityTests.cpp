@@ -36,6 +36,7 @@ namespace ControlUnitTests
         TEST_METHOD(ScrollWithSelection);
         TEST_METHOD(TestScrollWithTrackpad);
         TEST_METHOD(DetachEndsPointerGesture);
+        TEST_METHOD(AutomationEngineRetiresWithItsView);
         TEST_METHOD(TestQuickDragOnSelect);
 
         TEST_METHOD(TestDragSelectOutsideBounds);
@@ -128,6 +129,55 @@ namespace ControlUnitTests
             }));
         }
     };
+
+    void ControlInteractivityTests::AutomationEngineRetiresWithItsView()
+    {
+        auto [settings, conn] = _createSettingsAndConnection();
+        auto [core, interactivity] = _createCoreAndInteractivity(*settings, *conn);
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 80, 24 }));
+        // Keep a separate core reference through both paths. The renderer
+        // must stop using a borrowed UIA engine before the control goes away,
+        // not only when the *last* reference to the core disappears.
+        for (const bool close : { false, true })
+        {
+            if (close)
+            {
+                interactivity->AttachToNewControl();
+            }
+            const auto peer = interactivity->OnCreateAutomationPeer();
+            VERIFY_IS_NOT_NULL(peer);
+            VERIFY_IS_NOT_NULL(interactivity->_uiaEngine.get());
+            wil::shared_event presented;
+            presented.create(wil::EventOptions::ManualReset);
+            peer.TextChanged([presented](auto&&, auto&&) { presented.SetEvent(); });
+            const auto stop = wil::scope_exit([&]() noexcept { core->_renderer->TriggerTeardown(); });
+            {
+                const auto lock = core->_terminal->LockForWriting();
+                core->_renderer->TriggerRedrawAll();
+                core->_renderer->EnablePainting();
+            }
+            VERIFY_IS_TRUE(presented.wait(3000));
+            if (close)
+            {
+                interactivity->Close();
+            }
+            else
+            {
+                interactivity->Detach();
+            }
+            VERIFY_IS_FALSE(core->_renderer->IsPaintingEnabled());
+            VERIFY_IS_NULL(interactivity->_uiaEngine.get());
+            VERIFY_IS_NULL(interactivity->_uiaPeer);
+            presented.ResetEvent();
+            {
+                const auto lock = core->_terminal->LockForWriting();
+                core->_renderer->TriggerRedrawAll();
+            }
+            VERIFY_IS_FALSE(presented.wait(100), L"Retired UIA peer received another frame");
+        }
+        interactivity = nullptr;
+        VERIFY_IS_TRUE(core->_closing.load());
+    }
 
     void ControlInteractivityTests::PasteCompletionBelongsToRequestingView()
     {

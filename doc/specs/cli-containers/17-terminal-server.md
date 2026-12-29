@@ -315,5 +315,26 @@ persistent registry of GUI objects.
   the result.
 
 The query service is still in-process. [TS4b tests](12-validation-and-proof.md#ts4b-window-and-context-reads)
-cover selection and the page bridge, not a second executable. Mutations,
-event delivery and client compatibility checks remain on the TS4 track.
+cover selection and the page bridge, not a second executable.
+
+### TS4c: pane commands
+
+[PaneCommands](../../../src/cascadia/TerminalProtocol/PaneCommands.h) borrows
+the same directory as the nine reads. It never resolves an address on one
+snapshot and dispatches the mutation through another. Each call keeps its
+snapshot alive through the synchronous visit. Only the [GUI adapter](../../../src/cascadia/TerminalApp/ProtocolPageSource.h)
+constructs `NewTerminalArgs` and calls a projected page method. The COM
+boundary retains BSTR conversion, direction parsing, native provider checks
+and result encoding. There is no new control surface for independent records.
+
+| Command | Selection and failure rules |
+| --- | --- |
+| Create tab, including native agent | Select one live host by full 64-bit ID, or the most recent host for ID zero. A missing page or empty receipt fails without a second launch. Only a supplied title can enable title suppression. |
+| Native profile resume | Require a nonzero exact window. Distinguish `ERROR_NOT_FOUND` for a missing host from `E_FAIL` for a missing page. Return its original receipt directly. |
+| Split, including native agent | Visit live pages in snapshot order. Ask each to resolve the supplied leaf on its own dispatcher. No split at a hidden anchor or fallback to an active pane. Stamp the answering window on the creation result. |
+| Focus | Most recent live host first, then the others in their original order. The page can restore the addressed kept group or hidden leaf. No live hosts means no focus target. |
+| Close, input, set variable | Search live and retained pages. Close is the normal pane-close request, not detach or a process wait. The page normalizes input LF to CR. Empty input to a nonzero ID is a no-op. An empty variable value removes the key. |
+
+A negative lookup may advance the search. A thrown error does not. No action
+can turn an unbound runtime GUID into an implicit legacy pane. See the
+[command tests](12-validation-and-proof.md#ts4c-pane-commands).

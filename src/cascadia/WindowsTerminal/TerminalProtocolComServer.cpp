@@ -14,6 +14,7 @@
 #include "../inc/TerminalProtocolProxyRegistration.h"
 #include "../inc/PendingAgentEvents.h"
 #include "../TerminalProtocol/ProtocolParsing.h"
+#include "../TerminalProtocol/PaneCommands.h"
 #include "../inc/AgentRegistry.h"
 
 #include <algorithm>
@@ -38,6 +39,7 @@ using namespace Microsoft::WRL;
 namespace ProtocolParsing = Microsoft::Terminal::Protocol::Parsing;
 
 namespace Protocol = winrt::Microsoft::Terminal::Protocol;
+using PaneCommands = Microsoft::Terminal::Protocol::PaneCommands;
 
 namespace
 {
@@ -427,17 +429,10 @@ void TerminalProtocolComServer::_removeInstance()
 // Helpers
 // ============================================================================
 
-// Remaining event and mutation routes share the read adapter's selection
-// rules until they move behind their own service boundaries.
+// Event registration and UI notifications still use the GUI adapter.
 static winrt::TerminalApp::TerminalPage _getPage(AppHost* host)
 {
     return Microsoft::Terminal::Protocol::ProtocolWindowSource::PageOf(host);
-}
-
-static std::shared_ptr<AppHost> _getMostRecentHost(const std::vector<std::shared_ptr<AppHost>>& windows) noexcept
-{
-    const auto selected = Microsoft::Terminal::Protocol::ProtocolWindowSource{ windows }.MostRecent();
-    return selected ? windows[*selected] : nullptr;
 }
 
 // Parse a JSON string into Json::Value
@@ -1050,22 +1045,11 @@ try
 {
     RETURN_HR_IF_NULL(E_POINTER, json);
     *json = nullptr;
-    RETURN_HR_IF(E_NOT_VALID_STATE, !s_emperor);
-    RETURN_HR_IF(E_INVALIDARG, windowId == 0);
-    for (const auto& host : s_emperor->GetWindows())
-    {
-        const auto logic = host->Logic();
-        if (logic && logic.WindowProperties().WindowId() == windowId)
-        {
-            const auto page = _getPage(host.get());
-            RETURN_HR_IF(E_FAIL, !page);
-            const auto receipt = page.CreateNativeProfileResumeTab(_hstr(eventJson)).get();
-            *json = SysAllocStringLen(receipt.c_str(), receipt.size());
-            RETURN_HR_IF_NULL(E_OUTOFMEMORY, *json);
-            return S_OK;
-        }
-    }
-    return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    winrt::hstring receipt;
+    RETURN_IF_FAILED(PaneCommands{ s_panes }.ResumeTab(windowId, _hstr(eventJson), receipt));
+    *json = SysAllocStringLen(receipt.c_str(), receipt.size());
+    RETURN_HR_IF_NULL(E_OUTOFMEMORY, *json);
+    return S_OK;
 }
 CATCH_RETURN()
 
@@ -1074,59 +1058,15 @@ try
 {
     RETURN_HR_IF_NULL(E_POINTER, json);
     *json = nullptr;
-    RETURN_HR_IF(E_NOT_VALID_STATE, !s_emperor);
-
-    // Hold a strong snapshot while resolving and dispatching to the target.
-    // A drag can add or remove WindowEmperor entries concurrently with this
-    // COM MTA call.
-    const auto windows = s_emperor->GetWindows();
-    std::shared_ptr<AppHost> targetHost;
-    if (windowId != 0)
-    {
-        for (const auto& host : windows)
-        {
-            const auto logic = host->Logic();
-            if (logic && logic.WindowProperties().WindowId() == windowId)
-            {
-                targetHost = host;
-                break;
-            }
-        }
-    }
-    else
-    {
-        targetHost = _getMostRecentHost(windows);
-    }
-    RETURN_HR_IF(E_FAIL, !targetHost);
-
-    const auto page = _getPage(targetHost.get());
-    RETURN_HR_IF(E_FAIL, !page);
-
-    // Build NewTerminalArgs.
-    winrt::Microsoft::Terminal::Settings::Model::NewTerminalArgs newTermArgs;
-    newTermArgs.NativeAgentProviderId(nativeAgentProviderId);
-    const auto profileH = _hstr(profile);
-    const auto commandlineH = _hstr(commandline);
-    const auto titleH = _hstr(title);
-    const auto startingDirectoryH = _hstr(startingDirectory);
-    if (!profileH.empty())
-        newTermArgs.Profile(profileH);
-    if (!commandlineH.empty())
-        newTermArgs.Commandline(commandlineH);
-    if (!startingDirectoryH.empty())
-        newTermArgs.StartingDirectory(startingDirectoryH);
-    if (!titleH.empty())
-    {
-        newTermArgs.TabTitle(titleH);
-        if (suppressAppTitle)
-            newTermArgs.SuppressApplicationTitle(true);
-    }
-
-    auto cr = page.CreateProtocolTab(newTermArgs, background != 0).get();
-    RETURN_HR_IF(E_FAIL, cr.SessionId == winrt::guid{});
-
-    const auto& props = targetHost->Logic().WindowProperties();
-    cr.WindowId = props.WindowId();
+    const PaneCommands::Target::TabRequest request{
+        windowId,
+        { _hstr(profile), _hstr(commandline), nativeAgentProviderId, background != 0 },
+        _hstr(title),
+        _hstr(startingDirectory),
+        suppressAppTitle != 0
+    };
+    Protocol::TabCreationResult cr{};
+    RETURN_IF_FAILED(PaneCommands{ s_panes }.CreateTab(request, cr));
     *json = _bstrFromJson(_toJson(cr));
     return S_OK;
 }
@@ -1155,136 +1095,44 @@ try
 {
     RETURN_HR_IF_NULL(E_POINTER, json);
     *json = nullptr;
-    RETURN_HR_IF(E_NOT_VALID_STATE, !s_emperor);
-    RETURN_HR_IF(E_INVALIDARG, winrt::guid{ sessionId } == winrt::guid{});
-
-    // Map direction string to SplitDirection enum via shared parsing logic.
-    const auto parsedDir = ProtocolParsing::ParseSplitDirection(winrt::to_string(_hstr(direction)));
-    auto splitDir = static_cast<winrt::Microsoft::Terminal::Settings::Model::SplitDirection>(
-        static_cast<int>(parsedDir));
-
-    // Build NewTerminalArgs.
-    winrt::Microsoft::Terminal::Settings::Model::NewTerminalArgs newTermArgs;
-    newTermArgs.NativeAgentProviderId(nativeAgentProviderId);
-    const auto profileH = _hstr(profile);
-    const auto commandlineH = _hstr(commandline);
-    if (!profileH.empty())
-        newTermArgs.Profile(profileH);
-    if (!commandlineH.empty())
-        newTermArgs.Commandline(commandlineH);
-
-    for (const auto& host : s_emperor->GetWindows())
-    {
-        const auto page = _getPage(host.get());
-        if (!page)
-            continue;
-
-        auto cr = page.SplitProtocolPane(winrt::guid{ sessionId }, splitDir, size, newTermArgs, background != 0).get();
-        if (cr.SessionId == winrt::guid{})
-            continue; // pane not in this window
-
-        const auto& props = host->Logic().WindowProperties();
-        cr.WindowId = props.WindowId();
-        *json = _bstrFromJson(_toJson(cr));
-        return S_OK;
-    }
-
-    return E_FAIL;
+    const PaneCommands::Target::SplitRequest request{
+        winrt::guid{ sessionId },
+        ProtocolParsing::ParseSplitDirection(winrt::to_string(_hstr(direction))),
+        size,
+        { _hstr(profile), _hstr(commandline), nativeAgentProviderId, background != 0 }
+    };
+    Protocol::TabCreationResult cr{};
+    RETURN_IF_FAILED(PaneCommands{ s_panes }.SplitPane(request, cr));
+    *json = _bstrFromJson(_toJson(cr));
+    return S_OK;
 }
 CATCH_RETURN()
 
 STDMETHODIMP TerminalProtocolComServer::ClosePane(GUID sessionId)
 try
 {
-    RETURN_HR_IF(E_NOT_VALID_STATE, !s_emperor);
-    RETURN_HR_IF(E_INVALIDARG, winrt::guid{ sessionId } == winrt::guid{});
-
-    for (const auto& page : s_emperor->GetProtocolPages())
-    {
-        if (!page)
-            continue;
-
-        if (page.CloseProtocolPane(winrt::guid{ sessionId }).get())
-            return S_OK;
-    }
-
-    return E_FAIL;
+    return PaneCommands{ s_panes }.ClosePane(winrt::guid{ sessionId });
 }
 CATCH_RETURN()
 
 STDMETHODIMP TerminalProtocolComServer::SendInput(GUID sessionId, BSTR text)
 try
 {
-    RETURN_HR_IF(E_NOT_VALID_STATE, !s_emperor);
-    RETURN_HR_IF(E_INVALIDARG, winrt::guid{ sessionId } == winrt::guid{});
-
-    const auto textH = _hstr(text);
-
-    // Empty input is a no-op, matching ControlCore::SendInput semantics so
-    // COM clients that send "" don't see surprising E_INVALIDARG failures.
-    if (textH.empty())
-    {
-        return S_OK;
-    }
-
-    for (const auto& page : s_emperor->GetProtocolPages())
-    {
-        if (!page)
-            continue;
-
-        if (page.SendProtocolInput(winrt::guid{ sessionId }, textH).get())
-            return S_OK;
-    }
-
-    return E_FAIL;
+    return PaneCommands{ s_panes }.SendInput(winrt::guid{ sessionId }, _hstr(text));
 }
 CATCH_RETURN()
 
 STDMETHODIMP TerminalProtocolComServer::FocusPane(GUID sessionId)
 try
 {
-    RETURN_HR_IF(E_NOT_VALID_STATE, !s_emperor);
-    RETURN_HR_IF(E_INVALIDARG, winrt::guid{ sessionId } == winrt::guid{});
-
-    auto windows = s_emperor->GetWindows();
-    if (const auto recent = _getMostRecentHost(windows))
-    {
-        const auto position = std::ranges::find(windows, recent);
-        std::rotate(windows.begin(), position, std::next(position));
-    }
-    for (const auto& host : windows)
-    {
-        const auto page = _getPage(host.get());
-        if (!page)
-            continue;
-
-        if (page.FocusProtocolPane(winrt::guid{ sessionId }).get())
-            return S_OK;
-    }
-
-    return E_FAIL;
+    return PaneCommands{ s_panes }.FocusPane(winrt::guid{ sessionId });
 }
 CATCH_RETURN()
 
 STDMETHODIMP TerminalProtocolComServer::SetSessionVariable(GUID sessionId, BSTR name, BSTR value)
 try
 {
-    RETURN_HR_IF(E_NOT_VALID_STATE, !s_emperor);
-    RETURN_HR_IF(E_INVALIDARG, winrt::guid{ sessionId } == winrt::guid{});
-
-    const auto nameH = _hstr(name);
-    RETURN_HR_IF(E_INVALIDARG, nameH.empty());
-
-    for (const auto& page : s_emperor->GetProtocolPages())
-    {
-        if (!page)
-            continue;
-
-        if (page.SetProtocolSessionVariable(winrt::guid{ sessionId }, nameH, _hstr(value)).get())
-            return S_OK;
-    }
-
-    return E_FAIL;
+    return PaneCommands{ s_panes }.SetSessionVariable(winrt::guid{ sessionId }, _hstr(name), _hstr(value));
 }
 CATCH_RETURN()
 

@@ -266,14 +266,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         friend struct TermControlT<TermControl>; // friend our parent so it can bind private event handlers
         friend struct TsfDataProvider;
 
-        // NOTE: _uiaEngine must be ordered before _core.
-        //
-        // ControlCore::AttachUiaEngine receives a IRenderEngine as a raw pointer, which we own.
-        // We must ensure that we first destroy the ControlCore before the UiaEngine instance
-        // in order to safely resolve this unsafe pointer dependency. Otherwise, a deallocated
-        // IRenderEngine is accessed when ControlCore calls Renderer::TriggerTeardown.
-        // (C++ class members are destroyed in reverse order.)
-        // Further, the TermControlAutomationPeer must be destructed after _uiaEngine!
+        // Keep the XAML peer alive through interactivity teardown. The UIA
+        // engine is unregistered explicitly: the core can outlive this view.
         Control::TermControlAutomationPeer _automationPeer{ nullptr };
         Control::ControlInteractivity _interactivity{ nullptr };
         Control::ControlCore _core{ nullptr };

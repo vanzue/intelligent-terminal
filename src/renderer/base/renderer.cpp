@@ -52,7 +52,7 @@ IRenderData* Renderer::GetRenderData() const noexcept
 // - <none>
 // Return Value:
 // - <none>
-void Renderer::EnablePainting()
+void Renderer::ResumePainting()
 {
     // When the renderer is constructed, the initial viewport won't be available yet,
     // but once EnablePainting is called it should be safe to retrieve.
@@ -70,13 +70,25 @@ void Renderer::EnablePainting()
     _forceUpdateViewport = true;
 
     _enable.SetEvent();
+}
 
+void Renderer::EnablePainting()
+{
+    ResumePainting();
     if (const auto guard = _threadMutex.lock_exclusive(); !_thread)
     {
+        auto rollback = wil::scope_exit([&]() noexcept {
+            _threadKeepRunning.store(false, std::memory_order_relaxed);
+            _frameEngines.clear();
+            _disablePainting();
+        });
+        _frameEngines = _engines;
+        _enginesChanged = false;
         _threadKeepRunning.store(true, std::memory_order_relaxed);
 
         _thread.reset(CreateThread(nullptr, 0, s_renderThread, this, 0, nullptr));
         THROW_LAST_ERROR_IF(!_thread);
+        rollback.release();
 
         // SetThreadDescription only works on 1607 and higher. If we cannot find it,
         // then it's no big deal. Just skip setting the description.
@@ -112,6 +124,7 @@ void Renderer::TriggerTeardown() noexcept
 
         WaitForSingleObject(_thread.get(), INFINITE);
         _thread.reset();
+        _frameEngines.clear();
     }
 
     _disablePainting();
@@ -133,6 +146,10 @@ DWORD Renderer::_renderThread() noexcept
     while (_threadKeepRunning.load(std::memory_order_relaxed))
     {
         _enable.wait();
+        if (!_threadKeepRunning.load(std::memory_order_relaxed))
+        {
+            break;
+        }
         _waitUntilCanRender();
         _waitUntilTimerOrRedraw();
 
@@ -152,7 +169,7 @@ DWORD Renderer::_renderThread() noexcept
 
 void Renderer::_waitUntilCanRender() noexcept
 {
-    for (const auto pEngine : _engines)
+    for (const auto pEngine : _frameEngines)
     {
         pEngine->WaitUntilCanRender();
     }
@@ -347,6 +364,10 @@ DWORD Renderer::_timerToMillis(TimerRepr t) noexcept
     {
         if (attempt > 0) [[unlikely]]
         {
+            if (!_threadKeepRunning.load(std::memory_order_relaxed))
+            {
+                return S_FALSE;
+            }
             // Add a bit of backoff.
             // Sleep 100, 200, 400, 600, 800ms, 1600ms before failing out and disabling the renderer.
             Sleep(renderBackoffBaseTimeMilliseconds * (1 << (attempt - 1)));
@@ -419,13 +440,25 @@ DWORD Renderer::_timerToMillis(TimerRepr t) noexcept
         _invalidateCurrentCursor(); // NOTE: This now refers to the updated cursor position.
         _prepareNewComposition();
 
-        for (const auto pEngine : _engines)
+        // A screen reader can add an engine while another engine is in
+        // Present or WaitUntilCanRender. Publish additions under the console
+        // lock only, and present exactly the engines that received this frame.
+        if (_enginesChanged)
+        {
+            try
+            {
+                _frameEngines = _engines;
+            }
+            CATCH_RETURN()
+            _enginesChanged = false;
+        }
+        for (const auto pEngine : _frameEngines)
         {
             RETURN_IF_FAILED(_PaintFrameForEngine(pEngine));
         }
     }
 
-    for (const auto pEngine : _engines)
+    for (const auto pEngine : _frameEngines)
     {
         RETURN_IF_FAILED(pEngine->Present());
     }
@@ -1944,6 +1977,7 @@ void Renderer::AddRenderEngine(_In_ IRenderEngine* const pEngine)
         THROW_IF_FAILED(pEngine->UpdateSoftFont(_retainedState->softFont, _retainedState->cellSize, _retainedState->centeringHint));
     }
     _engines.push_back(pEngine);
+    _enginesChanged = true;
     _forceUpdateViewport = true;
 }
 
@@ -1951,9 +1985,13 @@ void Renderer::RemoveRenderEngine(_In_ IRenderEngine* const pEngine)
 {
     THROW_HR_IF_NULL(E_INVALIDARG, pEngine);
 
+    // All engines are borrowed. The owner must have joined the worker
+    // outside the console lock before invalidating a frame's pointers.
+    THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _threadKeepRunning.load(std::memory_order_relaxed));
     std::erase_if(_engines, [=](IRenderEngine* e) {
         return pEngine == e;
     });
+    _enginesChanged = true;
 }
 
 // Method Description:

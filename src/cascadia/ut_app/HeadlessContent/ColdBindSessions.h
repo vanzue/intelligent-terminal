@@ -29,6 +29,15 @@ namespace winrt::TerminalApp::implementation
             page{ source }, live{ visible } {}
         size_t Count() const noexcept override { return live ? 1 : 0; }
         int64_t Activated(size_t) const noexcept override { return 1; }
+        uint64_t WindowId(const size_t index) const override
+        {
+            THROW_HR_IF(E_BOUNDS, index >= Count());
+            return page.WindowProperties().WindowId();
+        }
+        Directory Bind() const
+        {
+            return ::Microsoft::Terminal::Protocol::ProtocolPageSource::Bind([this] { return std::array{ page }; }, [this](const auto& visit) { visit(*this); });
+        }
         bool Describe(const size_t index, Directory::Window& info) const override
         {
             THROW_HR_IF(E_BOUNDS, index >= Count());
@@ -44,6 +53,57 @@ namespace winrt::TerminalApp::implementation
         }
     };
 
+    // All work passed here contains only test values and result storage, not
+    // controls. Returning to the caller restores the UI apartment on failure too.
+    template<typename Work>
+    Windows::Foundation::IAsyncAction withPaneCommands(winrt::TerminalApp::TerminalPage page, Work work)
+    {
+        co_await winrt::resume_background();
+        const SessionHosts hosts{ page, true };
+        const auto directory = hosts.Bind();
+        work(::Microsoft::Terminal::Protocol::PaneCommands{ directory }, directory);
+    }
+
+    inline Windows::Foundation::IAsyncAction checkSessionInput(winrt::TerminalApp::TerminalPage page, guid id, guid sibling, wchar_t phase)
+    {
+        using Commands = ::Microsoft::Terminal::Protocol::PaneCommands;
+        co_await winrt::resume_background();
+        const SessionHosts hosts{ page, phase != L'Z' };
+        const auto directory = hosts.Bind();
+        const Commands commands{ directory };
+        if (!hosts.live)
+        {
+            THROW_HR_IF(E_FAIL, commands.FocusPane(id) != E_FAIL);
+            Commands::Target::Creation ignored{};
+            THROW_HR_IF(E_FAIL, commands.SplitPane({ id }, ignored) != E_FAIL);
+        }
+        const hstring marker{ &phase, 1 };
+        THROW_IF_FAILED(commands.SetSessionVariable(id, L"phase", marker));
+        SessionHosts::Directory::Variable variable;
+        THROW_IF_FAILED(directory.GetSessionVariable(id, L"phase", variable));
+        THROW_HR_IF(E_FAIL, !variable.Exists || variable.Value != marker);
+        THROW_IF_FAILED(commands.SetSessionVariable(id, L"phase", {}));
+        THROW_IF_FAILED(directory.GetSessionVariable(id, L"phase", variable));
+        THROW_HR_IF(E_FAIL, variable.Exists);
+
+        const auto ack = fmt::format(L"ACK-{}", phase);
+        THROW_IF_FAILED(commands.SendInput(id, hstring{ fmt::format(L"{}\n", phase) }));
+        SessionHosts::Directory::Output output;
+        const auto deadline = GetTickCount64() + 5000;
+        for (;;)
+        {
+            THROW_IF_FAILED(directory.ReadPaneOutput(id, L"screen", 1, output));
+            if (std::wstring_view{ output.Content }.find(ack) != std::wstring_view::npos)
+            {
+                break;
+            }
+            THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_TIMEOUT), GetTickCount64() >= deadline);
+            co_await winrt::resume_after(std::chrono::milliseconds{ 50 });
+        }
+        THROW_IF_FAILED(directory.ReadPaneOutput(sibling, L"screen", 1, output));
+        THROW_HR_IF(E_FAIL, std::wstring_view{ output.Content }.find(L"ACK-") != std::wstring_view::npos);
+    }
+
     // Use the actual MTA adapter and projected page methods. The synchronous
     // reader must never wait on the same dispatcher that supplies its answers.
     inline Windows::Foundation::IAsyncAction checkPaneDirectory(winrt::TerminalApp::TerminalPage page, guid id, uint32_t pid, SessionSurface surface = SessionSurface::Live, guid absent = {})
@@ -52,7 +112,7 @@ namespace winrt::TerminalApp::implementation
         const auto windowId = page.WindowProperties().WindowId();
         co_await winrt::resume_background();
         const SessionHosts hosts{ page, surface != SessionSurface::Windowless };
-        const auto directory = ::Microsoft::Terminal::Protocol::ProtocolPageSource::Bind([&] { return std::array{ page }; }, [&](const auto& visit) { visit(hosts); });
+        const auto directory = hosts.Bind();
         Directory::Tabs tabs;
         Directory::Panes panes;
         THROW_IF_FAILED(directory.ListTabs(windowId, tabs));
@@ -110,6 +170,12 @@ namespace winrt::TerminalApp::implementation
             THROW_HR_IF(E_FAIL, directory.GetProcessStatus(absent, status) != E_FAIL);
             THROW_HR_IF(E_FAIL, directory.GetSessionVariable(absent, L"fixture", variable) != E_FAIL);
             THROW_HR_IF(E_FAIL, directory.ReadPaneOutput(absent, L"screen", 1, output) != E_FAIL);
+            const ::Microsoft::Terminal::Protocol::PaneCommands commands{ directory };
+            THROW_HR_IF(E_FAIL, commands.SendInput(absent, {}) != S_OK || commands.SendInput(absent, L"unmapped") != E_FAIL);
+            THROW_HR_IF(E_FAIL, commands.FocusPane(absent) != E_FAIL || commands.ClosePane(absent) != E_FAIL);
+            THROW_HR_IF(E_FAIL, commands.SetSessionVariable(absent, L"fixture", L"wrong") != E_FAIL);
+            ::Microsoft::Terminal::Protocol::PaneCommandTarget::Creation ignored{};
+            THROW_HR_IF(E_FAIL, commands.SplitPane({ absent }, ignored) != E_FAIL);
         }
     }
 
@@ -138,8 +204,14 @@ namespace winrt::TerminalApp::implementation
             THROW_HR_IF(E_UNEXPECTED, page->_tabs.Size() != 1 || owner->HasKeptSessions());
             const auto tab = page->_GetFocusedTabImpl();
             const auto first = tab->GetActiveTerminalControl().Connection().SessionId();
+            const auto source = page.as<winrt::TerminalApp::TerminalPage>();
+            const auto windowId = source.WindowProperties().WindowId();
             stage(L"Splitting");
-            const auto split = co_await page->SplitProtocolPane(first, SplitDirection::Right, .5f, NewTerminalArgs{}, false);
+            Microsoft::Terminal::Protocol::TabCreationResult split{};
+            co_await withPaneCommands(source, [first, &split](const auto& commands, const auto&) {
+                THROW_IF_FAILED(commands.SplitPane({ first }, split));
+            });
+            THROW_HR_IF(E_FAIL, split.WindowId != windowId || split.TabId != 0);
             const auto id = split.SessionId;
             const auto leaf = tab->GetRootPane()->FindPaneBySessionId(id);
             THROW_HR_IF(E_UNEXPECTED, !leaf || first == id || !leaf->ContentId());
@@ -166,8 +238,10 @@ namespace winrt::TerminalApp::implementation
                 THROW_HR_IF(E_FAIL, legacy.SessionId != id || legacy.State != L"running" || legacy.HasExitCode);
             };
             verify(visible);
-            const auto source = page.as<winrt::TerminalApp::TerminalPage>();
-            THROW_HR_IF(E_FAIL, !co_await page->SetProtocolSessionVariable(id, L"fixture", L"kept"));
+            const auto seed = [id](const auto& commands, const auto&) {
+                THROW_IF_FAILED(commands.SetSessionVariable(id, L"fixture", L"kept"));
+            };
+            co_await withPaneCommands(source, seed);
             stage(L"Visible directory");
             co_await checkPaneDirectory(source, id, visible.Pid);
             stage(L"Hidden");
@@ -185,9 +259,21 @@ namespace winrt::TerminalApp::implementation
             co_await checkPaneDirectory(source, id, visible.Pid, SessionSurface::Hidden);
             THROW_HR_IF(E_FAIL, !leaf->IsHidden() || tab->GetActiveTerminalControl().Connection().SessionId() != first);
 
+            stage(L"Hidden commands");
+            co_await withPaneCommands(source, [id](const auto& commands, const auto&) {
+                Microsoft::Terminal::Protocol::TabCreationResult ignored{};
+                THROW_HR_IF(E_FAIL, commands.SplitPane({ id }, ignored) != E_FAIL);
+            });
+            THROW_HR_IF(E_FAIL, !leaf->IsHidden() || tab->GetLeafPaneCount() != 2);
+            co_await checkSessionInput(source, id, first, L'H');
+            THROW_HR_IF(E_FAIL, !leaf->IsHidden() || tab->GetActiveTerminalControl().Connection().SessionId() != first);
             stage(L"Kept");
-            const auto peer = co_await page->CreateProtocolTab(NewTerminalArgs{}, false);
-            THROW_HR_IF(E_UNEXPECTED, peer.SessionId == guid{} || page->_tabs.Size() != 2);
+            Microsoft::Terminal::Protocol::TabCreationResult peer{};
+            co_await withPaneCommands(source, [windowId, &peer](const auto& commands, const auto&) {
+                THROW_HR_IF(E_FAIL, commands.CreateTab({ UINT64_MAX }, peer) != E_FAIL);
+                THROW_IF_FAILED(commands.CreateTab({ windowId }, peer));
+            });
+            THROW_HR_IF(E_UNEXPECTED, peer.SessionId == guid{} || peer.WindowId != windowId || page->_tabs.Size() != 2);
             const guid group{ tab->StableId() };
             tab->KeepRunning(true);
             THROW_HR_IF(E_FAIL, !page->_KeepTabRunning(tab));
@@ -202,6 +288,9 @@ namespace winrt::TerminalApp::implementation
             const auto kept = co_await page->GetProtocolProcessStatus(id);
             verify(kept);
             co_await checkPaneDirectory(source, id, visible.Pid, SessionSurface::Kept);
+            stage(L"Kept commands");
+            co_await checkSessionInput(source, id, first, L'K');
+            THROW_HR_IF(E_FAIL, owner->KeptGroupForPane(id) != group || page->_tabs.Size() != 1);
 
             stage(L"Restoring");
             THROW_HR_IF(E_FAIL, !page->RestoreKeptGroup(group));
@@ -211,13 +300,28 @@ namespace winrt::TerminalApp::implementation
             const auto restored = restoredTab->GetRootPane()->FindPaneBySessionId(id);
             THROW_HR_IF(E_UNEXPECTED, owner->HasKeptSessions() || !restored || !restored->IsHidden() || !restored->ContentId());
             THROW_HR_IF(E_NOT_VALID_STATE, restored->GetTerminalControl().Connection() != connection || restored->GetTerminalControl().ContentId() != contentId);
-            THROW_HR_IF(E_FAIL, !restoredTab->ApplyPaneVisibility(Tab::PaneAction::Restore, *restored->ContentId()) || restored->IsHidden());
+            stage(L"Focus hidden leaf");
+            co_await withPaneCommands(source, [id](const auto& commands, const auto&) {
+                THROW_IF_FAILED(commands.FocusPane(id));
+            });
+            THROW_HR_IF(E_FAIL, restored->IsHidden() || restoredTab->GetActivePane() != restored);
             const auto shown = co_await page->GetProtocolProcessStatus(id);
             verify(shown);
             // Variables belong to the pane, not the connection. Seed the
             // restored leaf independently instead of asserting migration.
-            THROW_HR_IF(E_FAIL, !co_await page->SetProtocolSessionVariable(id, L"fixture", L"kept"));
+            co_await withPaneCommands(source, seed);
             co_await checkPaneDirectory(source, id, visible.Pid);
+            stage(L"Close other tab");
+            co_await withPaneCommands(source, [other = peer.SessionId](const auto& commands, const auto&) {
+                THROW_IF_FAILED(commands.ClosePane(other));
+            });
+            while (page->_tabs.Size() != 1)
+            {
+                THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_TIMEOUT), GetTickCount64() >= deadline);
+                co_await winrt::resume_after(std::chrono::milliseconds{ 50 });
+                co_await ui;
+            }
+            THROW_HR_IF(E_FAIL, page->_GetFocusedTabImpl() != restoredTab || restoredTab->GetActiveTerminalControl().Connection() != connection);
 
             stage(L"Independent");
             const auto directory = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(nullptr) }.parent_path();
@@ -280,7 +384,7 @@ namespace winrt::TerminalApp::implementation
             passed.create(wil::EventOptions::None, (prefix + L"passed").c_str());
             const guid retained{ restoredTab->StableId() };
             restoredTab->KeepRunning(true);
-            report.Text(fmt::format(L"READY visible/hidden/kept/restored pid={} session={} count={}->{} independent={} not a pane early={} exit={:08X} directory=9",
+            report.Text(fmt::format(L"READY visible/hidden/kept/restored pid={} session={} count={}->{} independent={} not a pane early={} exit={:08X} directory=9 commands=6 ACK-H ACK-K",
                                     visible.Pid,
                                     to_hstring(id).c_str(),
                                     before,
@@ -301,6 +405,7 @@ namespace winrt::TerminalApp::implementation
             const auto windowless = co_await pages.GetAt(0).GetProtocolProcessStatus(id);
             verify(windowless);
             co_await checkPaneDirectory(pages.GetAt(0), id, visible.Pid, SessionSurface::Windowless);
+            co_await checkSessionInput(pages.GetAt(0), id, first, L'Z');
             owner->DiscardKeptGroup(retained);
             THROW_HR_IF(E_FAIL, owner->HasKeptSessions() || owner->TryGetSessionSnapshot(id));
             passed.SetEvent();

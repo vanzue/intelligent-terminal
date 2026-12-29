@@ -70,6 +70,23 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         });
     }
 
+    ControlInteractivity::~ControlInteractivity()
+    {
+        _retireAutomationPeer();
+    }
+
+    bool ControlInteractivity::_retireAutomationPeer() noexcept
+    {
+        if (!_uiaEngine)
+        {
+            return false;
+        }
+        const auto painting = _core->DetachUiaEngine(_uiaEngine.get());
+        _uiaEngine.reset();
+        _uiaPeer = nullptr;
+        return painting;
+    }
+
     uint64_t ControlInteractivity::Id()
     {
         return _id;
@@ -89,24 +106,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         _multiClickCounter = 0;
         _internalScrollbarPosition = 0; // The next wheel event samples the core's current row.
 
-        if (_uiaEngine)
-        {
-            // There's a potential race here where we've removed the TermControl
-            // from the UI tree, but the UIA engine is in the middle of a paint,
-            // and the UIA engine will try to dispatch to the
-            // TermControlAutomationPeer, which (is now)/(will very soon be) gone.
-            //
-            // To alleviate, make sure to disable the UIA engine and remove it,
-            // and ALSO disable the renderer. Core.Detach will take care of the
-            // TriggerTeardown (which will stop the renderer
-            // after all current engines are done painting).
-            //
-            // Simply disabling the UIA engine is not enough, because it's
-            // possible that it had already started presenting here.
-            LOG_IF_FAILED(_uiaEngine->Disable());
-            _core->DetachUiaEngine(_uiaEngine.get());
-        }
         _core->Detach();
+        _retireAutomationPeer();
     }
 
     void ControlInteractivity::AttachToNewControl()
@@ -146,6 +147,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         if (_core)
         {
             _core->Close();
+            _retireAutomationPeer();
         }
     }
 
@@ -893,12 +895,21 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
     void ControlInteractivity::AttachAutomationPeer(const Control::InteractivityAutomationPeer& peer)
     {
-        if (_uiaEngine)
-        {
-            _core->DetachUiaEngine(_uiaEngine.get());
-        }
-        _uiaEngine = std::make_unique<::Microsoft::Console::Render::UiaEngine>(winrt::get_self<implementation::InteractivityAutomationPeer>(peer));
-        _core->AttachUiaEngine(_uiaEngine.get());
+        auto engine = std::make_unique<::Microsoft::Console::Render::UiaEngine>(winrt::get_self<implementation::InteractivityAutomationPeer>(peer));
+        const auto resume = _retireAutomationPeer();
+        const auto restore = wil::scope_exit([&]() noexcept {
+            if (resume)
+            {
+                try
+                {
+                    _core->EnablePainting();
+                }
+                CATCH_LOG()
+            }
+        });
+        _core->AttachUiaEngine(engine.get());
+        _uiaPeer = peer;
+        _uiaEngine = std::move(engine);
     }
 
     ::Microsoft::Console::Render::IRenderData* ControlInteractivity::GetRenderData() const

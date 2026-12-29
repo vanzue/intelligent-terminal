@@ -12,8 +12,11 @@
 
 namespace Microsoft::Terminal::Protocol
 {
-    // The legacy read side of the presentation directory. Each query visits
-    // one fresh snapshot in GUI order. No host, page or control is returned,
+    struct PaneCommandTarget;
+    class PaneCommands;
+
+    // The legacy presentation directory. Each operation visits one fresh
+    // snapshot in GUI order. No host, page or control is returned,
     // and a miss is never retried against the independent session registry.
     class PaneDirectory final
     {
@@ -59,6 +62,9 @@ namespace Microsoft::Terminal::Protocol
             virtual Pane ActivePane() const = 0;
             virtual Context ReadContext(const ContextRequest& request) const = 0;
             virtual bool IsBackground(winrt::guid sessionId) const = 0;
+            // A command must target this exact page within the same visit.
+            // Read-only sources cannot accidentally accept mutations.
+            virtual const PaneCommandTarget* Writer() const noexcept { return nullptr; }
 
         protected:
             ~Reader() = default;
@@ -76,8 +82,21 @@ namespace Microsoft::Terminal::Protocol
         {
             virtual size_t Count() const noexcept = 0;
             virtual int64_t Activated(size_t index) const noexcept = 0;
+            virtual uint64_t WindowId(size_t index) const = 0; // No title or tab-count query.
             virtual bool Describe(size_t index, Window& info) const = 0;
             virtual void VisitPage(size_t index, const Current& visit) const = 0;
+
+            std::optional<size_t> FindWindow(const uint64_t id) const
+            {
+                for (size_t i = 0; id && i < Count(); ++i)
+                {
+                    if (WindowId(i) == id)
+                    {
+                        return i;
+                    }
+                }
+                return std::nullopt;
+            }
 
             std::optional<size_t> MostRecent() const noexcept
             {
@@ -235,6 +254,7 @@ namespace Microsoft::Terminal::Protocol
         }
 
     private:
+        friend class PaneCommands;
         Source _source;
         LiveSource _live;
 

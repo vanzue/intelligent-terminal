@@ -36,6 +36,12 @@ namespace Microsoft::Terminal::Protocol
         size_t Count() const noexcept override { return _hosts.size(); }
         int64_t Activated(const size_t index) const noexcept override { return _hosts[index]->GetLastActivatedTime(); }
 
+        uint64_t WindowId(const size_t index) const override
+        {
+            const auto logic = _hosts.at(index)->Logic();
+            return logic ? logic.WindowProperties().WindowId() : 0;
+        }
+
         bool Describe(const size_t index, PaneDirectory::Window& info) const override
         {
             const auto logic = _hosts.at(index)->Logic();

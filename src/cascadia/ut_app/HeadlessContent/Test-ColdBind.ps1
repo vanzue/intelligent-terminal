@@ -152,7 +152,7 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
         if ($Focus -or $pad -or $SessionSmoke) { $config.copyOnSelect = $false }
         if ($SessionSmoke) {
             $null = $config.Remove('firstWindowPreference')
-            $config.profiles.list[0].commandline = '"{0}\HeadlessCounter.exe" long' -f $layout
+            $config.profiles.list[0].commandline = '"{0}\HeadlessCounter.exe" session' -f $layout
             $config.profiles.list[0].startingDirectory = $layout
             $config.profiles.list[0].shellIntegrationEnabled = $false
             $config.agentPanePrewarmEnabled = $false

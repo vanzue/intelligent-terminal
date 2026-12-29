@@ -308,6 +308,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
     void ControlCore::_rendererEnteredErrorState()
     {
+        if (_closing.load() || !_renderEngine)
+        {
+            return;
+        }
         // The first time the renderer fails out (after all of its own retries), switch it to D2D and WARP
         // and force it to try again. If it _still_ fails, we can let it halt.
         if (_renderFailures++ == 0)
@@ -315,7 +319,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             const auto lock = _terminal->LockForWriting();
             _renderEngine->SetGraphicsAPI(parseGraphicsAPI(GraphicsAPI::Direct2D));
             _renderEngine->SetSoftwareRendering(true);
-            _renderer->EnablePainting();
+            // This callback runs on the existing paint thread. Do not take
+            // the thread-start mutex while teardown may be joining us.
+            _renderer->ResumePainting();
             return;
         }
         RendererEnteredErrorState.raise(nullptr, nullptr);
@@ -474,9 +480,6 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     ControlCore::~ControlCore()
     {
         Close();
-
-        // See notes about the _renderer member in the header file.
-        _renderer->TriggerTeardown();
     }
 
     void ControlCore::Detach()
@@ -1345,7 +1348,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         {
             // The lock must be held, because it calls into IRenderData which is shared state.
             const auto lock = _terminal->LockForWriting();
-            _renderer->EnablePainting();
+            if (!_closing.load())
+            {
+                _renderer->EnablePainting();
+            }
         }
     }
 
@@ -2865,6 +2871,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             _midiAudio.BeginSkip();
         }
 
+        // Close, not the final Core release, ends painting. A reader or a
+        // queued callback may outlive the view that owns the UIA engine.
+        // The painter can itself need the terminal lock during shutdown.
+        _renderer->TriggerTeardown();
         _programStatusNotification.store(nullptr);
         _closeConnection();
         const auto lock = _terminal->LockForWriting();
@@ -3045,7 +3055,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     {
         // The lock must be held, because it calls into IRenderData which is shared state.
         const auto lock = _terminal->LockForWriting();
-        if (_renderEngine)
+        if (_renderEngine && !_closing.load())
         {
             _renderFailures = 0;
             _renderer->EnablePainting();
@@ -3263,14 +3273,21 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
     void ControlCore::AttachUiaEngine(::Microsoft::Console::Render::UiaEngine* const pEngine)
     {
-        // _renderer will always exist since it's introduced in the ctor
         const auto lock = _terminal->LockForWriting();
+        THROW_HR_IF(RO_E_CLOSED, _closing.load());
         _renderer->AddRenderEngine(pEngine);
     }
-    void ControlCore::DetachUiaEngine(::Microsoft::Console::Render::UiaEngine* const pEngine)
+
+    bool ControlCore::DetachUiaEngine(::Microsoft::Console::Render::UiaEngine* const pEngine) noexcept
     {
+        // Also covers replacing a peer while a control is still active. Join
+        // before unlinking, never while holding the lock needed by PaintFrame.
+        const auto wasPainting = _renderer->IsPaintingEnabled();
+        _renderer->TriggerTeardown();
         const auto lock = _terminal->LockForWriting();
         _renderer->RemoveRenderEngine(pEngine);
+        LOG_IF_FAILED(pEngine->Disable());
+        return wasPainting;
     }
 
     bool ControlCore::IsInReadOnlyMode() const

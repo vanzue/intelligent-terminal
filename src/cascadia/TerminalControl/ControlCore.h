@@ -294,7 +294,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                                  bool& selectionNeedsToBeCopied);
 
         void AttachUiaEngine(::Microsoft::Console::Render::UiaEngine* const pEngine);
-        void DetachUiaEngine(::Microsoft::Console::Render::UiaEngine* const pEngine);
+        bool DetachUiaEngine(::Microsoft::Console::Render::UiaEngine* const pEngine) noexcept;
 
         bool IsInReadOnlyMode() const;
         void ToggleReadOnlyMode();
