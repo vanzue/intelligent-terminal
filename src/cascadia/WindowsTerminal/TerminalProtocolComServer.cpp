@@ -6,6 +6,7 @@
 #include "TerminalProtocolComServer.h"
 #include "WindowEmperor.h"
 #include "AppHost.h"
+#include "ProtocolWindowSource.h"
 #include "../TerminalApp/AgentPaneLog.h"
 
 #include <json/json.h>
@@ -426,32 +427,17 @@ void TerminalProtocolComServer::_removeInstance()
 // Helpers
 // ============================================================================
 
+// Remaining event and mutation routes share the read adapter's selection
+// rules until they move behind their own service boundaries.
 static winrt::TerminalApp::TerminalPage _getPage(AppHost* host)
 {
-    if (!host)
-        return nullptr;
-    const auto logic = host->Logic();
-    if (!logic)
-        return nullptr;
-    const auto root = logic.GetRoot();
-    if (!root)
-        return nullptr;
-    return root.try_as<winrt::TerminalApp::TerminalPage>();
+    return Microsoft::Terminal::Protocol::ProtocolWindowSource::PageOf(host);
 }
 
 static std::shared_ptr<AppHost> _getMostRecentHost(const std::vector<std::shared_ptr<AppHost>>& windows) noexcept
 {
-    int64_t latest = INT64_MIN;
-    std::shared_ptr<AppHost> result;
-    for (const auto& host : windows)
-    {
-        if (const auto activated = host->GetLastActivatedTime(); activated > latest)
-        {
-            latest = activated;
-            result = host;
-        }
-    }
-    return result;
+    const auto selected = Microsoft::Terminal::Protocol::ProtocolWindowSource{ windows }.MostRecent();
+    return selected ? windows[*selected] : nullptr;
 }
 
 // Parse a JSON string into Json::Value
@@ -845,15 +831,10 @@ try
 {
     RETURN_HR_IF_NULL(E_POINTER, json);
     *json = nullptr;
-    RETURN_HR_IF(E_NOT_VALID_STATE, !s_emperor);
-
-    const auto host = _getMostRecentHost(s_emperor->GetWindows());
-    RETURN_HR_IF(E_FAIL, !host);
-    const auto page = _getPage(host.get());
-    RETURN_HR_IF(E_FAIL, !page);
-
+    Microsoft::Terminal::Protocol::PaneDirectory::Profiles entries;
+    RETURN_IF_FAILED(s_panes.ListProfiles(entries));
     Json::Value profiles(Json::arrayValue);
-    for (const auto& profile : page.GetProtocolProfiles().get())
+    for (const auto& profile : entries)
     {
         Json::Value entry(Json::objectValue);
         // Profile lookup requires braces; pane session IDs omit them.
@@ -876,21 +857,8 @@ try
 {
     RETURN_HR_IF_NULL(E_POINTER, json);
     *json = nullptr;
-    RETURN_HR_IF(E_NOT_VALID_STATE, !s_emperor);
-
-    const auto windows = s_emperor->GetWindows();
-    const auto host = _getMostRecentHost(windows);
-    RETURN_HR_IF(E_FAIL, !host);
-
-    const auto page = _getPage(host.get());
-    RETURN_HR_IF(E_FAIL, !page);
-
-    auto info = page.GetProtocolActivePane().get();
-    RETURN_HR_IF(E_FAIL, info.SessionId == winrt::guid{});
-
-    // TerminalPage doesn't know the window ID — fill it in here.
-    const auto& props = host->Logic().WindowProperties();
-    info.WindowId = props.WindowId();
+    Protocol::PaneInfo info{};
+    RETURN_IF_FAILED(s_panes.GetActivePane(info));
 
     *json = _bstrFromJson(_toJson(info));
     return S_OK;
@@ -902,25 +870,11 @@ try
 {
     RETURN_HR_IF_NULL(E_POINTER, json);
     *json = nullptr;
-    RETURN_HR_IF(E_NOT_VALID_STATE, !s_emperor);
-
-    const auto windows = s_emperor->GetWindows();
-    const auto mostRecent = _getMostRecentHost(windows);
+    Microsoft::Terminal::Protocol::PaneDirectory::Windows windows;
+    RETURN_IF_FAILED(s_panes.ListWindows(windows));
     Json::Value arr(Json::arrayValue);
-
-    for (const auto& host : windows)
+    for (const auto& info : windows)
     {
-        const auto logic = host->Logic();
-        if (!logic)
-            continue;
-
-        const auto& props = logic.WindowProperties();
-
-        Protocol::WindowInfo info{};
-        info.WindowId = props.WindowId();
-        info.Title = props.WindowNameForDisplay();
-        info.IsFocused = (host == mostRecent);
-        info.TabCount = logic.TabCount();
         arr.append(_toJson(info));
     }
 
@@ -986,89 +940,34 @@ try
 {
     RETURN_HR_IF_NULL(E_POINTER, json);
     *json = nullptr;
-    const auto fail = [&](const char* reason, HRESULT hr = E_FAIL, AppHost* host = nullptr) noexcept {
-        try
+    using Directory = Microsoft::Terminal::Protocol::PaneDirectory;
+    Directory::ContextResult context;
+    Directory::ContextFailure failure;
+    const auto hr = s_panes.GetPaneContext({ winrt::guid{ sourceSessionId }, hasExplicitSource != 0, maxLines, maxCharacters }, context, failure);
+    if (FAILED(hr))
+    {
+        if (failure.reason)
         {
-            const auto logic = host ? host->Logic() : nullptr;
-            winrt::TerminalApp::implementation::_agentPaneLog(fmt::format(
-                "pane_context_com_failed reason={} server_pid={} window_id={} explicit_source={} source_session={} hr=0x{:08X}",
-                reason,
-                GetCurrentProcessId(),
-                logic ? logic.WindowProperties().WindowId() : 0,
-                hasExplicitSource != 0,
-                winrt::to_string(winrt::to_hstring(winrt::guid{ sourceSessionId })),
-                static_cast<uint32_t>(hr)));
-        }
-        catch (...)
-        {
+            try
+            {
+                winrt::TerminalApp::implementation::_agentPaneLog(fmt::format(
+                    "pane_context_com_failed reason={} server_pid={} window_id={} explicit_source={} source_session={} hr=0x{:08X}",
+                    failure.reason,
+                    GetCurrentProcessId(),
+                    failure.windowId,
+                    hasExplicitSource != 0,
+                    winrt::to_string(winrt::to_hstring(winrt::guid{ sourceSessionId })),
+                    static_cast<uint32_t>(hr)));
+            }
+            catch (...)
+            {
+            }
         }
         return hr;
-    };
-    if (!s_emperor)
-        return fail("server_not_initialized", E_NOT_VALID_STATE);
-    const auto getContext = [&](const auto& page, AppHost* host) {
-        try
-        {
-            return page.GetProtocolPaneContext(
-                           hasExplicitSource ? winrt::guid{ sourceSessionId } : winrt::guid{},
-                           hasExplicitSource != 0,
-                           maxLines,
-                           maxCharacters)
-                .get();
-        }
-        catch (...)
-        {
-            fail("page_context_exception", wil::ResultFromCaughtException(), host);
-            throw;
-        }
-    };
-
-    constexpr long MaxContextLines = 1000;
-    constexpr long MaxContextCharacters = 100000;
-    RETURN_HR_IF(E_INVALIDARG, maxLines < 0 || maxLines > MaxContextLines);
-    RETURN_HR_IF(E_INVALIDARG, maxCharacters < 0 || maxCharacters > MaxContextCharacters);
-
-    const auto windows = s_emperor->GetWindows();
-    if (hasExplicitSource)
-    {
-        RETURN_HR_IF(E_INVALIDARG, InlineIsEqualGUID(sourceSessionId, GUID{}));
-
-        for (const auto& page : s_emperor->GetProtocolPages())
-        {
-            if (!page)
-            {
-                continue;
-            }
-
-            auto context = getContext(page, nullptr);
-            if (context.Pane.SessionId != winrt::guid{})
-            {
-                context.Pane.WindowId = page.WindowProperties().WindowId();
-                auto value = _toJson(context);
-                // Response-only membership avoids changing the protocol PaneContext ABI.
-                value["pane"]["is_background_tab"] = page.GetProtocolPaneIsBackground(context.Pane.SessionId).get();
-                *json = _bstrFromJson(value);
-                return S_OK;
-            }
-        }
-        return fail("explicit_source_unresolved", HRESULT_FROM_WIN32(ERROR_NOT_FOUND));
     }
-
-    const auto host = _getMostRecentHost(windows);
-    if (!host)
-        return fail("no_recent_host");
-
-    const auto page = _getPage(host.get());
-    if (!page)
-        return fail("page_unavailable", E_FAIL, host.get());
-
-    auto context = getContext(page, host.get());
-    if (context.Pane.SessionId == winrt::guid{})
-        return fail("page_returned_no_pane", E_FAIL, host.get());
-
-    context.Pane.WindowId = host->Logic().WindowProperties().WindowId();
-    auto value = _toJson(context);
-    value["pane"]["is_background_tab"] = page.GetProtocolPaneIsBackground(context.Pane.SessionId).get();
+    auto value = _toJson(context.info);
+    // Response-only membership avoids changing the protocol PaneContext ABI.
+    value["pane"]["is_background_tab"] = context.background;
     *json = _bstrFromJson(value);
     return S_OK;
 }

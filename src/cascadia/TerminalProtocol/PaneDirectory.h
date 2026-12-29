@@ -4,6 +4,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <utility>
 #include <vector>
 #include <wil/result.h>
@@ -22,6 +23,29 @@ namespace Microsoft::Terminal::Protocol
         using Output = winrt::Microsoft::Terminal::Protocol::PaneOutput;
         using Status = winrt::Microsoft::Terminal::Protocol::ProcessStatus;
         using Variable = winrt::Microsoft::Terminal::Protocol::SessionVariable;
+        using Window = winrt::Microsoft::Terminal::Protocol::WindowInfo;
+        using Windows = std::vector<Window>;
+        using Pane = winrt::Microsoft::Terminal::Protocol::PaneInfo;
+        using Profiles = std::vector<winrt::Microsoft::Terminal::Protocol::ProfileInfo>;
+        using Context = winrt::Microsoft::Terminal::Protocol::PaneContext;
+
+        struct ContextRequest
+        {
+            winrt::guid source{};
+            bool explicitSource{};
+            int32_t maxLines{};
+            int32_t maxCharacters{};
+        };
+        struct ContextResult
+        {
+            Context info{};
+            bool background{}; // Response-only; not part of the PaneContext ABI.
+        };
+        struct ContextFailure
+        {
+            const char* reason{};
+            uint64_t windowId{};
+        };
 
         struct Reader
         {
@@ -31,6 +55,10 @@ namespace Microsoft::Terminal::Protocol
             virtual Output ReadOutput(winrt::guid sessionId, const winrt::hstring& source, int32_t maxLines) const = 0;
             virtual Status ProcessStatus(winrt::guid sessionId) const = 0;
             virtual Variable SessionVariable(winrt::guid sessionId, const winrt::hstring& name) const = 0;
+            virtual Profiles ListProfiles() const = 0;
+            virtual Pane ActivePane() const = 0;
+            virtual Context ReadContext(const ContextRequest& request) const = 0;
+            virtual bool IsBackground(winrt::guid sessionId) const = 0;
 
         protected:
             ~Reader() = default;
@@ -41,9 +69,142 @@ namespace Microsoft::Terminal::Protocol
         using Visitor = std::function<bool(const Reader&)>;
         using Source = std::function<void(const Visitor&)>;
 
+        // Live hosts and protocol pages are intentionally different sets. A
+        // kept page may answer an explicit read, but it is not a live window.
+        using Current = std::function<void(uint64_t, const Reader*)>;
+        struct LiveSnapshot
+        {
+            virtual size_t Count() const noexcept = 0;
+            virtual int64_t Activated(size_t index) const noexcept = 0;
+            virtual bool Describe(size_t index, Window& info) const = 0;
+            virtual void VisitPage(size_t index, const Current& visit) const = 0;
+
+            std::optional<size_t> MostRecent() const noexcept
+            {
+                // Preserve the first host on a tie, including the historical
+                // no-selection case when every timestamp is INT64_MIN.
+                std::optional<size_t> selected;
+                auto latest = INT64_MIN;
+                for (size_t i = 0; i < Count(); ++i)
+                {
+                    if (const auto stamp = Activated(i); stamp > latest)
+                    {
+                        selected = i;
+                        latest = stamp;
+                    }
+                }
+                return selected;
+            }
+
+        protected:
+            ~LiveSnapshot() = default;
+        };
+        using VisitWindows = std::function<void(const LiveSnapshot&)>;
+        using LiveSource = std::function<void(const VisitWindows&)>;
+
         PaneDirectory() = default;
-        explicit PaneDirectory(Source source) :
-            _source{ std::move(source) } {}
+        explicit PaneDirectory(Source source, LiveSource live = {}) :
+            _source{ std::move(source) }, _live{ std::move(live) } {}
+
+        [[nodiscard]] HRESULT ListWindows(Windows& result) const noexcept
+        try
+        {
+            result.clear();
+            RETURN_HR_IF(E_NOT_VALID_STATE, !_live);
+            Windows rows;
+            _live([&](const LiveSnapshot& hosts) {
+                const auto recent = hosts.MostRecent();
+                rows.reserve(hosts.Count());
+                for (size_t i = 0; i < hosts.Count(); ++i)
+                {
+                    Window info{};
+                    if (hosts.Describe(i, info))
+                    {
+                        info.IsFocused = recent == i;
+                        rows.emplace_back(std::move(info));
+                    }
+                }
+            });
+            result = std::move(rows);
+            return S_OK;
+        }
+        CATCH_RETURN()
+
+        [[nodiscard]] HRESULT ListProfiles(Profiles& result) const noexcept
+        {
+            result.clear();
+            return _current([&](uint64_t, const Reader& page) {
+                result = page.ListProfiles();
+                return S_OK;
+            });
+        }
+
+        [[nodiscard]] HRESULT GetActivePane(Pane& result) const noexcept
+        {
+            result = {};
+            return _current([&](const uint64_t window, const Reader& page) -> HRESULT {
+                auto pane = page.ActivePane();
+                RETURN_HR_IF(E_FAIL, pane.SessionId == winrt::guid{});
+                pane.WindowId = window;
+                result = std::move(pane);
+                return S_OK;
+            });
+        }
+
+        [[nodiscard]] HRESULT GetPaneContext(ContextRequest request, ContextResult& result, ContextFailure& failure) const noexcept
+        try
+        {
+            result = {};
+            failure = {};
+            if (request.explicitSource ? !_source : !_live)
+            {
+                failure.reason = "server_not_initialized";
+                return E_NOT_VALID_STATE;
+            }
+            RETURN_HR_IF(E_INVALIDARG, request.maxLines < 0 || request.maxLines > 1000 || request.maxCharacters < 0 || request.maxCharacters > 100000);
+            RETURN_HR_IF(E_INVALIDARG, request.explicitSource && request.source == winrt::guid{});
+
+            const auto read = [&](const uint64_t window, const Reader& page) {
+                failure = { "page_context_exception", window };
+                auto info = page.ReadContext(request);
+                failure = {};
+                if (info.Pane.SessionId == winrt::guid{})
+                {
+                    return false;
+                }
+                if (request.explicitSource && info.Pane.SessionId != request.source)
+                {
+                    return true; // Stop on an inconsistent answer. Do not retarget.
+                }
+                info.Pane.WindowId = request.explicitSource ? page.WindowId() : window;
+                const auto background = page.IsBackground(info.Pane.SessionId);
+                result = { std::move(info), background };
+                return true;
+            };
+            if (request.explicitSource)
+            {
+                _source([&](const Reader& page) { return read(0, page); });
+                if (result.info.Pane.SessionId == winrt::guid{})
+                {
+                    failure.reason = "explicit_source_unresolved";
+                    return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+                }
+                return S_OK;
+            }
+            // An implicit query deliberately ignores the incoming GUID. Only
+            // the selected live page may choose its effective source pane.
+            request.source = {};
+            const auto active = [&](const uint64_t window, const Reader& page) {
+                if (!read(window, page))
+                {
+                    failure = { "page_returned_no_pane", window };
+                    return E_FAIL;
+                }
+                return S_OK;
+            };
+            return _current(active, &failure);
+        }
+        CATCH_RETURN()
 
         [[nodiscard]] HRESULT ListTabs(const uint64_t windowId, Tabs& result) const noexcept
         {
@@ -75,6 +236,36 @@ namespace Microsoft::Terminal::Protocol
 
     private:
         Source _source;
+        LiveSource _live;
+
+        template<typename Query>
+        HRESULT _current(Query query, ContextFailure* failure = nullptr) const noexcept
+        try
+        {
+            RETURN_HR_IF(E_NOT_VALID_STATE, !_live);
+            HRESULT status = E_FAIL;
+            _live([&](const LiveSnapshot& hosts) {
+                if (const auto index = hosts.MostRecent())
+                {
+                    hosts.VisitPage(*index, [&](const uint64_t window, const Reader* page) {
+                        if (page)
+                        {
+                            status = query(window, *page);
+                        }
+                        else if (failure)
+                        {
+                            *failure = { "page_unavailable", window };
+                        }
+                    });
+                }
+                else if (failure)
+                {
+                    failure->reason = "no_recent_host";
+                }
+            });
+            return status;
+        }
+        CATCH_RETURN()
 
         template<typename List, typename Query>
         HRESULT _list(const uint64_t windowId, List& result, Query query) const noexcept

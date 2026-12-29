@@ -2026,9 +2026,12 @@ delivery. The test still requires the actual Chinese line and cursor column
 18; it does not retry input.
 
 The ARM64 Debug build passed 207 TAEF cases (including 26 owner cases) and
-the native `wtcli` mocks. All 11 shell cases passed together. In one peer
-run the two independent clients started at the same generation and showed
-a 66 × 23 split each. B acknowledged 56 × 19 while A was still parked. A
+the native `wtcli` mocks. All 75 portable cases passed: 11 shell cases in
+each of three fresh layouts, four session runs, two counter previews, nine
+fixed split cases, eight background cases, six manual-pad smoke cases and
+13 frame, interaction and lifecycle probes. No PowerShell child of those
+33 test owners remained. In one peer run the two independent clients started
+at the same generation and showed a 66 × 23 split each. B acknowledged 56 × 19 while A was still parked. A
 separate run moved PID 59792 between two HWNDs of owner 19396 without
 changing B's binding or restarting either shell.
 
@@ -2040,3 +2043,46 @@ changing B's binding or restarting either shell.
 | Frame | `AtlasEngine.h` `f2dd91cb5`, `AtlasEngine.r.cpp` `7124096da`, `ColdBindTrace.h` `a8c26ad19` |
 | Shell | `ColdBindBackground.h` `68e5175ad`, `ColdBindHost.h` `a470bed5b`, `ColdBindManual.h` `8a70afa04`, `ColdBindPad.cpp` `b048b4c8f`, `ColdBindShellView.h` `058a13b29` |
 | Tests | `ColdBindConcurrentSmoke.ps1` `0791ffb55`, `ColdBindForegroundSmoke.ps1` `5f725d833`, `ColdBindShellSmoke.ps1` `2792f843e`, `Test-ColdBind.ps1` `7bb0f9a6c`, `Test-HeadlessPreview.ps1` `1515d91e6` |
+
+### TS4b window and context reads
+
+The [presentation directory](17-terminal-server.md#ts4b-live-hosts-and-context)
+distinguishes a live host snapshot from the set of pages that can answer
+an explicit pane request. The pure [query tests](../../../src/cascadia/ut_app/PaneStatusTests.cpp)
+check activation order and ties, a missing recent page, the absence of a
+live window, effective profile metadata, explicit and implicit source
+selection, context limits, missing and mismatched identities, membership
+and exception diagnostics. No implicit fallback is allowed after an
+explicit miss.
+
+`Test-ColdBind.ps1 -SessionSmoke` supplies a one-host or zero-host adapter
+for the disposable layout. It executes the real projected page methods on
+the same MTA-to-dispatcher path as the five TS4a reads. In the visible,
+hidden, kept and restored states, check the live tab count, default profile,
+active pane and metadata-only implicit context. Explicit bounded context
+must contain the counter's own PID and report kept membership separately
+from pane visibility. Reject the independent counter as an explicit pane
+source. With zero HWNDs the kept pane must still answer, while the window
+list is empty and active pane, profiles and implicit context are unavailable.
+The `directory=9` marker rejects a stale instrumented build, and the last
+barrier still requires the windowless checks. This is not a test of packaged
+COM activation or a WTA end-to-end run.
+
+The ARM64 Debug build passed 211 TAEF cases, including 11 status and
+directory tests. All 23 portable reruns passed: the four session cases,
+two counter previews, all 11 shell scenarios, three fixed split cases,
+two background cases and the silent first-frame probe. All test layouts
+were reclaimed and no PowerShell test children remained.
+
+PID 54004 was the original counter in the first of four
+successful session runs; the independent client PID 31496 was not a pane.
+The three startup-close repeats ended with `0xC000013A`. The native `wtcli`
+compatibility mocks passed. Compared to U5, the four adapted COM method
+bodies changed without a change to the method order, IDLs, JSON projection
+helpers or CLI implementation.
+
+| TS4b component | Source blobs over U5 |
+| --- | --- |
+| Directory and adapters | `PaneDirectory.h` `c2c80907e`, `ProtocolPageSource.h` `9266fccbc`, `ProtocolWindowSource.h` `65078e232` |
+| Integration | `TerminalProtocolComServer.cpp` `226c21e20`, `WindowEmperor.cpp` `1f276875a` |
+| Tests | `ColdBindSessions.h` `dc230a340`, `PaneStatusTests.cpp` `20c43b097`, `Test-HeadlessPreview.ps1` `291cc92f3` |

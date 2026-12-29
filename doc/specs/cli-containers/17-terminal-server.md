@@ -240,13 +240,13 @@ retains a distinct connection, binding, input route and resize lease.
 
 [Tests and limits](12-validation-and-proof.md#ts3-process-status)
 
-`pane-status` and `wait-for` both use [GetProcessStatus](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L1077).
-[WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L2174)
+`pane-status` and `wait-for` both use [GetProcessStatus](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L976).
+[WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L2176)
 installs a [value-only directory](../../../src/cascadia/TerminalProtocol/PaneDirectory.h)
 before COM activation. The adapter searches live and retained pages. Each
 [page](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L596) still
 resolves the exact leaf on its dispatcher before sampling the leaf's connection.
-COM keeps argument checking and [JSON encoding](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L561).
+COM keeps argument checking and [JSON encoding](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L547).
 A pane miss never calls `TryGetSessionSnapshot`. A detached B9 session is not
 a legacy pane, even if a caller knows its GUID.
 
@@ -281,7 +281,39 @@ locks have been released. The page methods do their own dispatcher hops.
   not a borrowed process handle. The legacy [status projection](../../../src/cascadia/TerminalProtocol/PaneStatus.h)
   remains distinct from independent-session completion.
 
-This is a slice of TS4. Recent-window/profile queries, context selection,
-mutations and event routing still have their existing adapters and require
-separate compatibility checks. [Validation](12-validation-and-proof.md#ts4a-legacy-pane-directory)
+[TS4a validation](12-validation-and-proof.md#ts4a-legacy-pane-directory)
 does not imply a packaged cross-process COM test.
+
+### TS4b: live hosts and context
+
+The presentation directory now covers `ListWindows`, `ListProfiles`,
+`GetActivePane` and `GetPaneContext` as well. All nine GUI-dependent reads
+use typed requests and results rather than calling a page from COM. The
+[window adapter](../../../src/cascadia/WindowsTerminal/ProtocolWindowSource.h)
+borrows a fresh `GetWindows()` snapshot during a synchronous visit. The
+[page adapter](../../../src/cascadia/TerminalApp/ProtocolPageSource.h) supplies
+the same projected methods used before extraction. Neither collection is a
+persistent registry of GUI objects.
+
+- **Windows.** Preserve host order. The largest activation timestamp wins,
+  with the first host winning ties and `INT64_MIN` not selecting a host.
+  Skip missing window logic without promoting a different host. No windows
+  means a successful empty list, not one synthetic window per kept group.
+- **Profiles and active pane.** Use only the most recent live host. Do not
+  fall back to another window on a missing page or empty pane. Get effective
+  profiles from that page, not the settings file. `GetSettings` remains an
+  independent file read. The COM projection retains braces around profile
+  IDs and omits an absent `agent_id`.
+- **Context.** Preserve the limits of 1,000 lines and 100,000 characters,
+  including metadata-only requests. An explicit nonempty GUID uses protocol
+  pages, including kept pages, and never falls back to focus. An unresolved
+  explicit request returns `HRESULT_FROM_WIN32(ERROR_NOT_FOUND)`. Without
+  an explicit source, discard any supplied GUID and let the most recent
+  live page resolve its effective source. Missing host, page or pane returns
+  `E_FAIL`. Query `is_background_tab` on the answering page and add it only
+  in the JSON result, not in the IDL. Keep failure diagnostics separate from
+  the result.
+
+The query service is still in-process. [TS4b tests](12-validation-and-proof.md#ts4b-window-and-context-reads)
+cover selection and the page bridge, not a second executable. Mutations,
+event delivery and client compatibility checks remain on the TS4 track.

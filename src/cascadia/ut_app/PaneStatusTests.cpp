@@ -24,6 +24,13 @@ namespace TerminalAppUnitTests
             Directory::Output output{};
             Directory::Status status{};
             Directory::Variable variable{};
+            Directory::Pane active{};
+            Directory::Profiles profiles;
+            Directory::Context context{};
+            bool kept{};
+            mutable Directory::ContextRequest contextRequest{};
+            mutable winrt::guid membershipId{};
+            mutable uint32_t profilesRead{}, activeRead{}, contextsRead{}, membershipRead{};
             mutable uint32_t windowsRead{}, tabsRead{}, panesRead{}, statusRead{}, outputsRead{}, variablesRead{};
             mutable uint32_t tabFilter{};
             mutable winrt::guid requested{};
@@ -75,6 +82,64 @@ namespace TerminalAppUnitTests
                 argument = name;
                 return variable;
             }
+
+            Directory::Profiles ListProfiles() const override
+            {
+                ++profilesRead;
+                return profiles;
+            }
+
+            Directory::Pane ActivePane() const override
+            {
+                ++activeRead;
+                return active;
+            }
+
+            Directory::Context ReadContext(const Directory::ContextRequest& request) const override
+            {
+                ++contextsRead;
+                contextRequest = request;
+                THROW_IF_FAILED(error);
+                return context;
+            }
+
+            bool IsBackground(const winrt::guid id) const override
+            {
+                ++membershipRead;
+                membershipId = id;
+                return kept;
+            }
+        };
+
+        struct TestWindows final : Directory::LiveSnapshot
+        {
+            struct Host
+            {
+                uint64_t id;
+                int64_t activated;
+                const TestPage* page;
+                bool hasLogic{ true };
+            };
+            std::vector<Host> hosts;
+            mutable size_t descriptions{}, visits{};
+
+            size_t Count() const noexcept override { return hosts.size(); }
+            int64_t Activated(size_t index) const noexcept override { return hosts[index].activated; }
+            bool Describe(size_t index, Directory::Window& info) const override
+            {
+                ++descriptions;
+                const auto& host = hosts.at(index);
+                info.WindowId = host.id;
+                info.TabCount = 3;
+                info.Title = L"window";
+                return host.hasLogic;
+            }
+            void VisitPage(size_t index, const Directory::Current& visit) const override
+            {
+                ++visits;
+                const auto& host = hosts.at(index);
+                visit(host.id, host.page);
+            }
         };
     }
 
@@ -86,6 +151,10 @@ namespace TerminalAppUnitTests
         TEST_METHOD(DirectoryWithoutAnyPages);
         TEST_METHOD(DirectoryReadsFreshPages);
         TEST_METHOD(DirectoryFailureIsNotAMiss);
+        TEST_METHOD(LiveWindowSelection);
+        TEST_METHOD(ExplicitContextUsesProtocolPages);
+        TEST_METHOD(ImplicitContextUsesOnlyRecent);
+        TEST_METHOD(ContextLimitsAndFailures);
         TEST_METHOD(ConnectionStateIsNotRootOrStreamCompletion);
         TEST_METHOD(AbsentExitCodeIsNotSuccess);
     };
@@ -241,6 +310,165 @@ namespace TerminalAppUnitTests
         one.output.SessionId = winrt::guid{ L"{0771c815-f421-42a1-a2c5-a381c07ce842}" };
         VERIFY_ARE_EQUAL(E_FAIL, directory.ReadPaneOutput(id, {}, 0, output));
         VERIFY_ARE_EQUAL(0u, two.outputsRead);
+    }
+
+    void PaneStatusTests::LiveWindowSelection()
+    {
+        const winrt::guid id{ L"{13f7aa41-8837-473e-92a3-f1e682ab1014}" };
+        TestPage a, b;
+        a.active.SessionId = id;
+        a.profiles.resize(1);
+        a.profiles[0].Name = L"effective";
+        a.profiles[0].AgentId = L"provider";
+        a.profiles[0].IsDefault = true;
+        TestWindows hosts;
+        const Directory directory{ {}, [&](const auto& visit) { visit(hosts); } };
+        Directory::Windows rows;
+        Directory::Profiles profiles;
+        Directory::Pane active{};
+        VERIFY_ARE_EQUAL(E_NOT_VALID_STATE, Directory{}.ListWindows(rows));
+        VERIFY_ARE_EQUAL(S_OK, directory.ListWindows(rows));
+        VERIFY_IS_TRUE(rows.empty());
+        VERIFY_ARE_EQUAL(E_FAIL, directory.GetActivePane(active));
+        VERIFY_ARE_EQUAL(E_FAIL, directory.ListProfiles(profiles));
+        hosts.hosts = { { 44, INT64_MIN, &a }, { 55, INT64_MIN, &b } };
+        VERIFY_ARE_EQUAL(E_FAIL, directory.GetActivePane(active));
+        VERIFY_ARE_EQUAL(0u, hosts.visits);
+        hosts.hosts = { { 44, 5, &a }, { 55, 5, &b }, { 66, 1, nullptr, false } };
+        VERIFY_ARE_EQUAL(S_OK, directory.ListWindows(rows));
+        VERIFY_ARE_EQUAL(2u, rows.size());
+        VERIFY_ARE_EQUAL(44ull, rows.at(0).WindowId);
+        VERIFY_IS_TRUE(rows.at(0).IsFocused);
+        VERIFY_IS_FALSE(rows.at(1).IsFocused);
+        VERIFY_ARE_EQUAL(3u, rows.at(1).TabCount);
+        VERIFY_ARE_EQUAL(S_OK, directory.ListProfiles(profiles));
+        VERIFY_ARE_EQUAL(1u, profiles.size());
+        VERIFY_IS_TRUE(profiles.at(0).IsDefault);
+        VERIFY_ARE_EQUAL(winrt::hstring{ L"provider" }, profiles.at(0).AgentId);
+        VERIFY_ARE_EQUAL(S_OK, directory.GetActivePane(active));
+        VERIFY_ARE_EQUAL(id, active.SessionId);
+        VERIFY_ARE_EQUAL(44ull, active.WindowId);
+        hosts.hosts[1].activated = 6;
+        VERIFY_ARE_EQUAL(S_OK, directory.ListProfiles(profiles));
+        VERIFY_IS_TRUE(profiles.empty());
+        VERIFY_ARE_EQUAL(E_FAIL, directory.GetActivePane(active));
+        VERIFY_ARE_EQUAL(winrt::guid{}, active.SessionId);
+        VERIFY_ARE_EQUAL(1u, a.activeRead);
+        VERIFY_ARE_EQUAL(1u, b.activeRead);
+        VERIFY_ARE_EQUAL(3u, hosts.descriptions); // Polling the active pane did not read tab counts.
+        hosts.hosts[2].activated = 7;
+        VERIFY_ARE_EQUAL(E_FAIL, directory.ListProfiles(profiles));
+        VERIFY_ARE_EQUAL(S_OK, directory.ListWindows(rows));
+        VERIFY_IS_FALSE(rows.at(0).IsFocused || rows.at(1).IsFocused);
+    }
+
+    void PaneStatusTests::ExplicitContextUsesProtocolPages()
+    {
+        const winrt::guid id{ L"{13f7aa41-8837-473e-92a3-f1e682ab1014}" };
+        TestPage live, kept;
+        TestWindows hosts;
+        kept.window = 91;
+        kept.kept = true;
+        kept.context.Pane.SessionId = id;
+        kept.context.OutputSource = L"metadata_only";
+        unsigned hostReads{};
+        const auto pages = [&](const auto& visit) {
+            if (!visit(live))
+            {
+                visit(kept);
+            }
+        };
+        const Directory directory{ pages, [&](const auto& visit) {
+                                      ++hostReads;
+                                      visit(hosts);
+                                  } };
+        Directory::ContextResult result;
+        Directory::ContextFailure failure;
+        VERIFY_ARE_EQUAL(S_OK, directory.GetPaneContext({ id, true, 0, 0 }, result, failure));
+        VERIFY_IS_NULL(failure.reason);
+        VERIFY_IS_TRUE(result.background);
+        VERIFY_ARE_EQUAL(91ull, result.info.Pane.WindowId);
+        VERIFY_ARE_EQUAL(id, kept.membershipId);
+        VERIFY_IS_TRUE(kept.contextRequest.explicitSource);
+        VERIFY_ARE_EQUAL(id, kept.contextRequest.source);
+        VERIFY_ARE_EQUAL(0u, live.membershipRead);
+        VERIFY_ARE_EQUAL(0u, hostReads);
+        hosts.hosts.push_back({ 8, 100, &live });
+        kept.context = {};
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NOT_FOUND), directory.GetPaneContext({ id, true, 1, 100 }, result, failure));
+        VERIFY_IS_TRUE(failure.reason && std::string_view{ failure.reason } == "explicit_source_unresolved");
+        VERIFY_ARE_EQUAL(winrt::guid{}, result.info.Pane.SessionId);
+        VERIFY_IS_FALSE(result.background);
+        VERIFY_ARE_EQUAL(0u, hostReads);
+        live.context.Pane.SessionId = winrt::guid{ L"{0771c815-f421-42a1-a2c5-a381c07ce842}" };
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NOT_FOUND), directory.GetPaneContext({ id, true, 1, 100 }, result, failure));
+        VERIFY_ARE_EQUAL(2u, kept.contextsRead);
+        VERIFY_ARE_EQUAL(0u, live.membershipRead);
+    }
+
+    void PaneStatusTests::ImplicitContextUsesOnlyRecent()
+    {
+        const winrt::guid id{ L"{13f7aa41-8837-473e-92a3-f1e682ab1014}" };
+        TestPage older, recent;
+        TestWindows hosts;
+        unsigned pageReads{};
+        const Directory directory{ [&](const auto&) { ++pageReads; }, [&](const auto& visit) { visit(hosts); } };
+        Directory::ContextResult result;
+        Directory::ContextFailure failure;
+        const Directory::ContextRequest implicit{ id, false, 1000, 100000 };
+        VERIFY_ARE_EQUAL(E_FAIL, directory.GetPaneContext(implicit, result, failure));
+        VERIFY_IS_TRUE(failure.reason && std::string_view{ failure.reason } == "no_recent_host");
+        hosts.hosts = { { 4, 10, &older }, { 8, 20, nullptr } };
+        VERIFY_ARE_EQUAL(E_FAIL, directory.GetPaneContext(implicit, result, failure));
+        VERIFY_IS_TRUE(failure.reason && std::string_view{ failure.reason } == "page_unavailable");
+        VERIFY_ARE_EQUAL(8ull, failure.windowId);
+        hosts.hosts[1].page = &recent;
+        VERIFY_ARE_EQUAL(E_FAIL, directory.GetPaneContext(implicit, result, failure));
+        VERIFY_IS_TRUE(failure.reason && std::string_view{ failure.reason } == "page_returned_no_pane");
+        recent.context.Pane.SessionId = id;
+        recent.context.Content = L"tail";
+        recent.context.Truncated = true;
+        VERIFY_ARE_EQUAL(S_OK, directory.GetPaneContext(implicit, result, failure));
+        VERIFY_IS_NULL(failure.reason);
+        VERIFY_ARE_EQUAL(8ull, result.info.Pane.WindowId);
+        VERIFY_IS_FALSE(result.background);
+        VERIFY_ARE_EQUAL(winrt::hstring{ L"tail" }, result.info.Content);
+        VERIFY_IS_TRUE(result.info.Truncated);
+        VERIFY_ARE_EQUAL(winrt::guid{}, recent.contextRequest.source);
+        VERIFY_IS_FALSE(recent.contextRequest.explicitSource);
+        VERIFY_ARE_EQUAL(1000, recent.contextRequest.maxLines);
+        VERIFY_ARE_EQUAL(100000, recent.contextRequest.maxCharacters);
+        VERIFY_ARE_EQUAL(0u, older.contextsRead);
+        VERIFY_ARE_EQUAL(0u, pageReads);
+    }
+
+    void PaneStatusTests::ContextLimitsAndFailures()
+    {
+        const winrt::guid id{ L"{13f7aa41-8837-473e-92a3-f1e682ab1014}" };
+        TestPage page;
+        TestWindows hosts;
+        hosts.hosts = { { 9, 100, &page } };
+        const Directory directory{ [&](const auto& visit) { visit(page); }, [&](const auto& visit) { visit(hosts); } };
+        Directory::ContextResult result;
+        Directory::ContextFailure failure;
+        VERIFY_ARE_EQUAL(E_NOT_VALID_STATE, Directory{}.GetPaneContext({}, result, failure));
+        VERIFY_IS_TRUE(failure.reason && std::string_view{ failure.reason } == "server_not_initialized");
+        VERIFY_ARE_EQUAL(E_INVALIDARG, directory.GetPaneContext({ {}, true, 1, 1 }, result, failure));
+        VERIFY_ARE_EQUAL(E_INVALIDARG, directory.GetPaneContext({ id, true, -1, 3 }, result, failure));
+        VERIFY_ARE_EQUAL(E_INVALIDARG, directory.GetPaneContext({ id, false, 1001, 2 }, result, failure));
+        VERIFY_ARE_EQUAL(E_INVALIDARG, directory.GetPaneContext({ id, true, 0, -1 }, result, failure));
+        VERIFY_ARE_EQUAL(E_INVALIDARG, directory.GetPaneContext({ id, false, 0, 100001 }, result, failure));
+        VERIFY_IS_NULL(failure.reason);
+        VERIFY_ARE_EQUAL(0u, page.contextsRead);
+        VERIFY_ARE_EQUAL(0u, hosts.visits);
+        page.error = E_ABORT;
+        for (const auto explicitSource : { true, false })
+        {
+            VERIFY_ARE_EQUAL(E_ABORT, directory.GetPaneContext({ id, explicitSource, 0, 0 }, result, failure));
+            VERIFY_IS_TRUE(failure.reason && std::string_view{ failure.reason } == "page_context_exception");
+            VERIFY_ARE_EQUAL(explicitSource ? 0ull : 9ull, failure.windowId);
+            VERIFY_ARE_EQUAL(0u, page.membershipRead);
+        }
     }
 
     void PaneStatusTests::ConnectionStateIsNotRootOrStreamCompletion()

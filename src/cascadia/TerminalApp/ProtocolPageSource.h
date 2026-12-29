@@ -15,9 +15,9 @@ namespace Microsoft::Terminal::Protocol
     {
     public:
         template<typename Snapshot>
-        static PaneDirectory Bind(Snapshot snapshot)
+        static PaneDirectory Bind(Snapshot snapshot, PaneDirectory::LiveSource live = {})
         {
-            return PaneDirectory{ [pages = std::move(snapshot)](const PaneDirectory::Visitor& visit) {
+            auto source = [pages = std::move(snapshot)](const PaneDirectory::Visitor& visit) {
                 for (const auto& page : pages())
                 {
                     if (page && visit(ProtocolPageSource{ page }))
@@ -25,7 +25,14 @@ namespace Microsoft::Terminal::Protocol
                         break;
                     }
                 }
-            } };
+            };
+            return PaneDirectory{ std::move(source), std::move(live) };
+        }
+
+        static void VisitCurrent(const uint64_t windowId, const winrt::TerminalApp::TerminalPage& page, const PaneDirectory::Current& visit)
+        {
+            const ProtocolPageSource reader{ page };
+            visit(windowId, page ? &reader : nullptr);
         }
 
         uint64_t WindowId() const override { return _page.WindowProperties().WindowId(); }
@@ -53,6 +60,26 @@ namespace Microsoft::Terminal::Protocol
         PaneDirectory::Variable SessionVariable(const winrt::guid id, const winrt::hstring& name) const override
         {
             return _page.GetProtocolSessionVariable(id, name).get();
+        }
+
+        PaneDirectory::Profiles ListProfiles() const override
+        {
+            return _copy<PaneDirectory::Profiles>(_page.GetProtocolProfiles().get());
+        }
+
+        PaneDirectory::Pane ActivePane() const override
+        {
+            return _page.GetProtocolActivePane().get();
+        }
+
+        PaneDirectory::Context ReadContext(const PaneDirectory::ContextRequest& request) const override
+        {
+            return _page.GetProtocolPaneContext(request.source, request.explicitSource, request.maxLines, request.maxCharacters).get();
+        }
+
+        bool IsBackground(const winrt::guid id) const override
+        {
+            return _page.GetProtocolPaneIsBackground(id).get();
         }
 
     private:

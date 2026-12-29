@@ -20,7 +20,7 @@
 #include "PreviewRoute.h"
 #endif
 #include "TerminalProtocolComServer.h"
-#include "../TerminalApp/ProtocolPageSource.h"
+#include "ProtocolWindowSource.h"
 #include "../inc/TerminalProtocolEnvironment.h"
 #include "resource.h"
 #include "VirtualDesktopUtils.h"
@@ -2169,9 +2169,11 @@ void WindowEmperor::_checkWindowsForNotificationIcon()
 void WindowEmperor::_initializeProtocolServer()
 {
     // Register COM class factory for cross-process access (runs on MTA thread).
-    // Install a provider, not a cached set of windows. Each legacy query
-    // must see the current live and retained pages, even with zero HWNDs.
-    TerminalProtocolComServer::s_setEmperor(this, ::Microsoft::Terminal::Protocol::ProtocolPageSource::Bind([this] { return GetProtocolPages(); }));
+    // Bind two fresh snapshot providers. Kept pages can answer explicit
+    // reads with zero HWNDs, but never impersonate a live or active window.
+    namespace Adapter = ::Microsoft::Terminal::Protocol;
+    auto live = Adapter::ProtocolWindowSource::Bind([this] { return GetWindows(); });
+    TerminalProtocolComServer::s_setEmperor(this, Adapter::ProtocolPageSource::Bind([this] { return GetProtocolPages(); }, std::move(live)));
     if (SUCCEEDED_LOG(TerminalProtocolComServer::s_StartListening()))
     {
         // Stringify the CLSID so child processes can discover us via CoCreateInstance.

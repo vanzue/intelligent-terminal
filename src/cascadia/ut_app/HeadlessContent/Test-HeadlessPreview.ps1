@@ -1065,6 +1065,7 @@ foreach ($scenario in $scenarios) {
                     if ($text -like 'READY *') { $text }
                 }
                 Write-Host $report
+                if ($report -notmatch '\bdirectory=9\b') { throw 'Expected the nine-query fixture. Rebuild the instrumented DLLs.' }
                 if ((Test-Path "$layout\.cold-bind-startup-close") -and $report -notmatch 'early=true exit=C000013A') {
                     throw 'Expected a normal CTRL_CLOSE termination, not an aborted client initialization.'
                 }
