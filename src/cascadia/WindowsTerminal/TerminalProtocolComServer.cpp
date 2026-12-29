@@ -183,7 +183,7 @@ catch (...)
 
 // Static state — set once before registration, never mutated.
 WindowEmperor* TerminalProtocolComServer::s_emperor = nullptr;
-Microsoft::Terminal::Protocol::PaneStatus::Source TerminalProtocolComServer::s_paneStatus;
+Microsoft::Terminal::Protocol::PaneDirectory TerminalProtocolComServer::s_panes;
 
 static DWORD g_comRegistration = 0;
 static DWORD g_activeRegistration = 0;
@@ -251,10 +251,10 @@ namespace
 std::mutex TerminalProtocolComServer::s_instancesMutex;
 std::vector<TerminalProtocolComServer*> TerminalProtocolComServer::s_instances;
 
-void TerminalProtocolComServer::s_setEmperor(WindowEmperor* emperor, Microsoft::Terminal::Protocol::PaneStatus::Source paneStatus) noexcept
+void TerminalProtocolComServer::s_setEmperor(WindowEmperor* emperor, Microsoft::Terminal::Protocol::PaneDirectory panes) noexcept
 {
     s_emperor = emperor;
-    s_paneStatus = std::move(paneStatus);
+    s_panes = std::move(panes);
 }
 
 HRESULT TerminalProtocolComServer::s_StartListening()
@@ -933,24 +933,12 @@ try
 {
     RETURN_HR_IF_NULL(E_POINTER, json);
     *json = nullptr;
-    RETURN_HR_IF(E_NOT_VALID_STATE, !s_emperor);
-
+    Microsoft::Terminal::Protocol::PaneDirectory::Tabs tabs;
+    RETURN_IF_FAILED(s_panes.ListTabs(windowIdFilter, tabs));
     Json::Value arr(Json::arrayValue);
-
-    for (const auto& page : s_emperor->GetProtocolPages())
+    for (const auto& tab : tabs)
     {
-        const auto props = page.WindowProperties();
-        if (windowIdFilter != 0 && props.WindowId() != windowIdFilter)
-            continue;
-
-        const auto windowId = props.WindowId();
-        const auto tabs = page.GetProtocolTabs().get();
-        for (uint32_t i = 0; i < tabs.Size(); ++i)
-        {
-            auto t = tabs.GetAt(i);
-            t.WindowId = windowId;
-            arr.append(_toJson(t));
-        }
+        arr.append(_toJson(tab));
     }
 
     *json = _bstrFromJson(arr);
@@ -963,24 +951,12 @@ try
 {
     RETURN_HR_IF_NULL(E_POINTER, json);
     *json = nullptr;
-    RETURN_HR_IF(E_NOT_VALID_STATE, !s_emperor);
-
+    Microsoft::Terminal::Protocol::PaneDirectory::Panes panes;
+    RETURN_IF_FAILED(s_panes.ListPanes(windowIdFilter, tabIdFilter, panes));
     Json::Value arr(Json::arrayValue);
-
-    for (const auto& page : s_emperor->GetProtocolPages())
+    for (const auto& pane : panes)
     {
-        const auto props = page.WindowProperties();
-        if (windowIdFilter != 0 && props.WindowId() != windowIdFilter)
-            continue;
-
-        const auto windowId = props.WindowId();
-        const auto panes = page.GetProtocolPanes(tabIdFilter).get();
-        for (uint32_t i = 0; i < panes.Size(); ++i)
-        {
-            auto p = panes.GetAt(i);
-            p.WindowId = windowId;
-            arr.append(_toJson(p));
-        }
+        arr.append(_toJson(pane));
     }
 
     *json = _bstrFromJson(arr);
@@ -993,25 +969,10 @@ try
 {
     RETURN_HR_IF_NULL(E_POINTER, json);
     *json = nullptr;
-    RETURN_HR_IF(E_NOT_VALID_STATE, !s_emperor);
-
-    const auto src = _hstr(source);
-    const auto effectiveSource = src.empty() ? winrt::hstring{ L"scrollback" } : src;
-
-    for (const auto& page : s_emperor->GetProtocolPages())
-    {
-        if (!page)
-            continue;
-
-        auto info = page.ReadProtocolPaneOutput(winrt::guid{ sessionId }, effectiveSource, maxLines).get();
-        if (info.SessionId != winrt::guid{})
-        {
-            *json = _bstrFromJson(_toJson(info));
-            return S_OK;
-        }
-    }
-
-    return E_FAIL; // Pane not found
+    Protocol::PaneOutput info{};
+    RETURN_IF_FAILED(s_panes.ReadPaneOutput(winrt::guid{ sessionId }, _hstr(source), maxLines, info));
+    *json = _bstrFromJson(_toJson(info));
+    return S_OK;
 }
 CATCH_RETURN()
 
@@ -1119,7 +1080,7 @@ try
     RETURN_HR_IF_NULL(E_POINTER, json);
     *json = nullptr;
     Protocol::ProcessStatus status{};
-    RETURN_IF_FAILED(Microsoft::Terminal::Protocol::PaneStatus::Query(s_paneStatus, winrt::guid{ sessionId }, status));
+    RETURN_IF_FAILED(s_panes.GetProcessStatus(winrt::guid{ sessionId }, status));
     *json = _bstrFromJson(_toJson(status));
     return S_OK;
 }
@@ -1130,22 +1091,10 @@ try
 {
     RETURN_HR_IF_NULL(E_POINTER, json);
     *json = nullptr;
-    RETURN_HR_IF(E_NOT_VALID_STATE, !s_emperor);
-
-    for (const auto& page : s_emperor->GetProtocolPages())
-    {
-        if (!page)
-            continue;
-
-        auto info = page.GetProtocolSessionVariable(winrt::guid{ sessionId }, _hstr(name)).get();
-        if (info.SessionId != winrt::guid{})
-        {
-            *json = _bstrFromJson(_toJson(info));
-            return S_OK;
-        }
-    }
-
-    return E_FAIL;
+    Protocol::SessionVariable info{};
+    RETURN_IF_FAILED(s_panes.GetSessionVariable(winrt::guid{ sessionId }, _hstr(name), info));
+    *json = _bstrFromJson(_toJson(info));
+    return S_OK;
 }
 CATCH_RETURN()
 

@@ -67,10 +67,11 @@ one attached view per terminal. No new daemon is required. A live terminal
 does not survive the exit of the Terminal process.
 
 The [Terminal Server design](17-terminal-server.md) maps today's COM calls
-to their owners. The first implementation shares read-only process observations
-between the runtime and the legacy pane adapter. [Hide, Keep Running and Detach](17-terminal-server.md#ts21-pane-visibility-and-retention)
+to their owners. [Five legacy reads](17-terminal-server.md#ts4a-legacy-pane-directory)
+use a common presentation directory. The runtime and the legacy pane adapter
+share process observations. [Hide, Keep Running and Detach](17-terminal-server.md#ts21-pane-visibility-and-retention)
 retain different things; none creates a second execution record. There is no
-new public command or separate runtime executable. The [session smoke test](12-validation-and-proof.md#ts3-process-status)
+new public command or separate runtime executable. The [session smoke test](12-validation-and-proof.md#ts4a-legacy-pane-directory)
 checks the same counter in a visible split, hidden split, kept group and
 windowless owner, plus a separate unbound terminal that is not a pane.
 

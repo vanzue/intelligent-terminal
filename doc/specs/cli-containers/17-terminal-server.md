@@ -238,11 +238,11 @@ because it sits next to a managed one.
 
 [Tests and limits](12-validation-and-proof.md#ts3-process-status)
 
-`pane-status` and `wait-for` both use [GetProcessStatus](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L1116).
-[WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L2168)
-installs a [value-only source](../../../src/cascadia/TerminalProtocol/PaneStatus.h)
+`pane-status` and `wait-for` both use [GetProcessStatus](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L1077).
+[WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L2174)
+installs a [value-only directory](../../../src/cascadia/TerminalProtocol/PaneDirectory.h)
 before COM activation. The adapter searches live and retained pages. Each
-[page](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L605) still
+[page](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L596) still
 resolves the exact leaf on its dispatcher before sampling the leaf's connection.
 COM keeps argument checking and [JSON encoding](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L561).
 A pane miss never calls `TryGetSessionSnapshot`. A detached B9 session is not
@@ -255,3 +255,31 @@ exit code known versus absent. Preserve `has_exit_code` and omission of
 from no pages. A legacy `exited` projection is **not** evidence of managed
 stream completion. A managed wait must use the separate [finalization
 barrier](10-headless-rendering.md#finalization-barrier).
+
+### TS4a: legacy pane directory
+
+`ListTabs`, `ListPanes`, `ReadPaneOutput`, `GetProcessStatus` and
+`GetSessionVariable` share one [read-only service](../../../src/cascadia/TerminalProtocol/PaneDirectory.h).
+For these methods COM handles the output pointer, BSTR conversion and the
+unchanged JSON mapping. It no longer traverses hosts, reads window properties
+or calls a projected page. The [GUI adapter](../../../src/cascadia/TerminalApp/ProtocolPageSource.h)
+takes a fresh `GetProtocolPages()` snapshot per call, not at installation.
+Iteration is synchronous on the COM worker, after the host and kept-page
+locks have been released. The page methods do their own dispatcher hops.
+
+- Preserve GUI order and page-local tab indices. Filter by the full 64-bit
+  window ID before reading a page. Propagate the tab ID unchanged, including
+  `0` and `UINT32_MAX`. Stamp the owning window on each result. An empty
+  directory returns a successful empty list, not a fabricated active window.
+- Session reads stop at the first nonempty identity. No answer or a different
+  identity fails the lookup. Empty content, no marks and a missing variable
+  on a **found** pane are valid results. A page exception is not a miss.
+- Process polling does not read window metadata. Pane listings and process
+  status use the same [connection-owned PID observation](../../../src/cascadia/TerminalConnection/SessionProcess.h),
+  not a borrowed process handle. The legacy [status projection](../../../src/cascadia/TerminalProtocol/PaneStatus.h)
+  remains distinct from independent-session completion.
+
+This is a slice of TS4. Recent-window/profile queries, context selection,
+mutations and event routing still have their existing adapters and require
+separate compatibility checks. [Validation](12-validation-and-proof.md#ts4a-legacy-pane-directory)
+does not imply a packaged cross-process COM test.

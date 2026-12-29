@@ -1902,9 +1902,13 @@ On ARM64 Debug the native compact button opened PID 28408 in owner 63824.
 The tab and two successive [selected-leaf placements](03-layout.md#selected-leaf-in-the-powershell-lab)
 used binding generations 2, 4 and 6 with content 2. The viewport changed
 from 132 × 28 to 66 × 11. Moving to the other 66 × 11 split did not submit
-a redundant resize. All eight shell cases passed in this layout. Physical
-Alt-click and IME composition remain manual checks. The fixed workload is
-managed from launch; there is no retrofit of a live unmanaged console.
+a redundant resize. All eight shell cases passed in each of three fresh
+layouts. The U4 matrix passed 202 TAEF cases and 60 portable cases: 24 shell
+cases, nine fixed split cases, eight background cases, six manual-pad smoke
+cases and 13 frame/interaction/lifecycle probes. No PowerShell child from
+those 24 test owners remained. Physical Alt-click and IME composition remain
+manual checks. The fixed workload is managed from launch; there is no
+retrofit of a live unmanaged console.
 
 An earlier burst run reported five signals instead of four. `SetWindowPos`
 had returned before XAML presented its last layout to the control. The driver
@@ -1919,3 +1923,52 @@ infer layout completion.
 | Native actions | `Tab.PaneChrome.cpp` `91777be78`, `Tab.cpp` `879501b3d`, `Tab.h` `2cdf0c69b`, `TerminalPage.cpp` `7dbfec6f4`, `TerminalPage.h` `7735ef793` |
 | Shell | `ColdBindBackground.h` `dc2b2045d`, `ColdBindManual.h` `9b2675a38`, `ColdBindPad.cpp` `d8b9fc609` |
 | Tests | `ColdBindShellSmoke.ps1` `060a2fab3`, `ColdBindForegroundSmoke.ps1` `47aa9bdd5`, `Test-ColdBind.ps1` `db38052d3`, `Test-HeadlessPreview.ps1` `f35588e80` |
+
+### TS4a legacy pane directory
+
+The [query service](17-terminal-server.md#ts4a-legacy-pane-directory) is an
+in-process seam. The [TAEF tests](../../../src/cascadia/ut_app/PaneStatusTests.cpp)
+use value-only readers and no XAML. Exercise missing service versus no pages,
+matching identity versus a wrong nonempty identity, multiple pages in order,
+a high 64-bit window ID, tab zero versus all tabs, empty output, absent versus
+empty variables, per-call membership changes and page exceptions. Verify no
+query to filtered pages, no fallback after a failed read, no partial result
+and no window metadata access just to poll process status.
+
+The [session fixture](../../../src/cascadia/ut_app/HeadlessContent/ColdBindSessions.h)
+uses the same projected-page adapter on an MTA worker as the COM dispatch
+path. It supplies only the test page, not a registered COM service. For a
+visible split, hidden leaf, kept tab, restored leaf and windowless kept page:
+
+1. Check both tab and pane enumeration, including filtering by the observed
+   tab index, the actual owner ID, two terminals and nonzero grid dimensions.
+2. Compare the PID and connection state with the original counter. Read its
+   last lines and query the empty `last_prompt` result without substituting a
+   different pane. Verify a present and a missing pane variable. The restored
+   leaf gets its own test value; this is not a claim of variable migration.
+3. In the normal run, query a live unbound counter's ID. The directory must
+   not return a process, output or variable despite a valid runtime snapshot.
+   Keep the early-close variant independent of these extra round trips.
+4. After the driver observes zero hosting HWNDs, complete the same reads on
+   the kept page before releasing its group and signaling completion.
+
+The ARM64 Debug integration run passed 206 TAEF cases, including seven status
+and directory tests. `-SessionSmoke` passed with the counter's original PID
+5932, including a hidden increment from 1 to 2, while the independent PID
+87124 remained absent from the pane directory. The three `-CloseAtLaunch`
+runs passed with `0xC000013A` each time. All 20 portable checks passed:
+those four session runs, two counter preview cases, the eight shell cases,
+three split cases, two background cases and the silent first-frame probe.
+No test layout or PowerShell test child remained.
+
+The native `wtcli` compatibility mocks passed. Compared to U4, only the five
+specified COM method bodies changed; the IDLs, method order, JSON projections
+and CLI implementation were unchanged. These tests do not activate the
+installed package, replace a COM registration, exercise WTA agents or
+qualify a separate server process.
+
+| TS4a component | Source blobs over U4 |
+| --- | --- |
+| Directory and adapter | `PaneDirectory.h` `936d8ecbb`, `PaneStatus.h` `99c39d0ba`, `ProtocolPageSource.h` `f6ba1d1ca`, `TerminalPage.Protocol.cpp` `285b4a1fc` |
+| Integration | `TerminalProtocolComServer.cpp` `87a93d887`, `TerminalProtocolComServer.h` `625b25100`, `WindowEmperor.cpp` `508548779` |
+| Tests | `ColdBindSessions.h` `c8934ea21`, `PaneStatusTests.cpp` `5267833f9` |

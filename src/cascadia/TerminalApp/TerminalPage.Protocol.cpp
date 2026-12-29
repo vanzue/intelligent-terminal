@@ -43,18 +43,9 @@ namespace winrt::TerminalApp::implementation
     {
         if (const auto termControl = pane->GetTerminalControl())
         {
-            const auto conn = termControl.Connection();
-            if (conn)
-            {
-                if (const auto conpty = conn.try_as<ConptyConnection>())
-                {
-                    const auto handle = conpty.RootProcessHandle();
-                    if (handle)
-                    {
-                        return static_cast<uint32_t>(GetProcessId(reinterpret_cast<HANDLE>(handle)));
-                    }
-                }
-            }
+            // Use the same connection-owned observation as pane-status. A
+            // borrowed process handle can be retired before GetProcessId.
+            return SessionProcess::Read(termControl.Connection()).root.pid;
         }
         return 0;
     }

@@ -20,6 +20,7 @@
 #include "PreviewRoute.h"
 #endif
 #include "TerminalProtocolComServer.h"
+#include "../TerminalApp/ProtocolPageSource.h"
 #include "../inc/TerminalProtocolEnvironment.h"
 #include "resource.h"
 #include "VirtualDesktopUtils.h"
@@ -2168,22 +2169,9 @@ void WindowEmperor::_checkWindowsForNotificationIcon()
 void WindowEmperor::_initializeProtocolServer()
 {
     // Register COM class factory for cross-process access (runs on MTA thread).
-    // The status source runs on a COM worker. Snapshot live and kept pages
-    // first, then let each page marshal its own lookup to the UI thread.
-    TerminalProtocolComServer::s_setEmperor(this, [this](const winrt::guid sessionId) {
-        for (const auto& page : GetProtocolPages())
-        {
-            if (page)
-            {
-                auto status = page.GetProtocolProcessStatus(sessionId).get();
-                if (status.SessionId != winrt::guid{})
-                {
-                    return status;
-                }
-            }
-        }
-        return winrt::Microsoft::Terminal::Protocol::ProcessStatus{};
-    });
+    // Install a provider, not a cached set of windows. Each legacy query
+    // must see the current live and retained pages, even with zero HWNDs.
+    TerminalProtocolComServer::s_setEmperor(this, ::Microsoft::Terminal::Protocol::ProtocolPageSource::Bind([this] { return GetProtocolPages(); }));
     if (SUCCEEDED_LOG(TerminalProtocolComServer::s_StartListening()))
     {
         // Stringify the CLSID so child processes can discover us via CoCreateInstance.

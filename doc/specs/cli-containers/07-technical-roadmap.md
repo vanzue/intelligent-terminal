@@ -32,9 +32,12 @@ needed to advance, not a percentage complete or a schedule.
 responsibilities, not when to expose capabilities. [TS2.1](17-terminal-server.md#ts21-pane-visibility-and-retention)
 keeps Hide distinct from Detach. [TS2.2](17-terminal-server.md#ts22-read-only-session-lookup)
 shares process observations with the [TS3 legacy adapter](17-terminal-server.md#ts3-first-change-pane-status)
-inside `WindowsTerminal.exe`. The process split depends on a rendering
-prototype and compatibility evidence. It is neither required for M1 nor a
-substitute for the M2/M3 gates.
+inside `WindowsTerminal.exe`. [TS4a](17-terminal-server.md#ts4a-legacy-pane-directory)
+extracts enumeration, output, status and variable reads for live and kept
+pages. Recent-window queries, explicit versus implicit context, mutations and
+event routing still require separate adapters. The process split depends on
+a rendering prototype and compatibility evidence. It is neither required for
+M1 nor a substitute for the M2/M3 gates.
 
 ## M0 — Architecture and feasibility
 
