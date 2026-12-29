@@ -6,6 +6,9 @@
 #include <set>
 #include <til/commandline.h>
 #include <til/env.h>
+#ifdef WT_TEST_COLD_BIND
+#include "../ut_app/HeadlessContent/ColdBindPowerShell.h"
+#endif
 
 namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 {
@@ -25,6 +28,19 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 
         explicit NativeLaunch(const Settings& settings)
         {
+#ifdef WT_TEST_COLD_BIND
+            // A distinct, closed recipe. Never accept an executable, arguments,
+            // environment, working directory or shell text from this selector.
+            if (settings.HasKey(ColdBindPowerShell::Selector))
+            {
+                THROW_HR_IF(E_INVALIDARG, settings.Size() != 2 || !_property(settings, L"applicationOutputOnly", PropertyType::Boolean).GetBoolean() || !_property(settings, ColdBindPowerShell::Selector, PropertyType::Boolean).GetBoolean());
+                ColdBindPowerShell::Configure(*this);
+                _validatePath(executable);
+                _validatePath(directory);
+                _prepareEnvironment();
+                return;
+            }
+#endif
             constexpr std::wstring_view allowed[]{ L"applicationOutputOnly", L"nativeExecutable", L"nativeArguments", L"startingDirectory", L"nativeEnvironment", L"initialRows", L"initialCols" };
             for (const auto& item : settings)
             {
@@ -59,11 +75,10 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
             // Rebuild the host baseline, not the invoking shell's environment.
             // Literal overrides must not use env::set_user_environment_var,
             // which expands variables and rewrites certain paths.
-            environment.regenerate();
-            auto& vars = environment.as_map();
-            std::erase_if(vars, [](const auto& item) { return _reserved(item.first); });
+            _prepareEnvironment();
             if (settings.HasKey(L"nativeEnvironment"))
             {
+                auto& vars = environment.as_map();
                 com_array<hstring> changes;
                 _property(settings, L"nativeEnvironment", PropertyType::StringArray).GetStringArray(changes);
                 std::set<std::wstring, til::env_key_sorter> seen;
@@ -100,6 +115,13 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
 
     private:
         static constexpr size_t MaxLength = 32766; // CreateProcessW includes the terminating NUL.
+
+        void _prepareEnvironment()
+        {
+            environment.regenerate();
+            auto& vars = environment.as_map();
+            std::erase_if(vars, [](const auto& item) { return _reserved(item.first); });
+        }
 
         static Windows::Foundation::IPropertyValue _property(const Settings& settings, const hstring& key, PropertyType type)
         {

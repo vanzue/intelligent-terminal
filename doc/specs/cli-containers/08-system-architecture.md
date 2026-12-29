@@ -156,7 +156,7 @@ The normal split operation places an [inert pane host](../../../src/cascadia/Ter
 to the right. Verify actual available space, the installed leaf and the
 original sibling before borrowing a control. Rollback removes only that leaf.
 The foreground guide can reflow during staging; this is not an invisible
-background placement API. The pad remains at 88 × 24. No launch recipe,
+background placement API. The pad or U2 shell remains at 88 × 24. No launch recipe,
 broadcast writer or legacy protocol target is created for it.
 
 Hide and restore use the existing Tab visibility plan, not owner detach. The
@@ -181,13 +181,23 @@ ordinary splits of the mixed tab are not supported in this profile.
    **Detach first** to keep an independent leaf alive. Detaching the last leaf
    may remove its empty tab and window; that cleanup must not issue a second close.
 
-The [B9 lab](12-validation-and-proof.md#b9-background-list) opts only its fixed
-background pads into a detach request **before** window close. If composition
+The [B9 lab](12-validation-and-proof.md#b9-background-list) and the separate
+[U2 shell lab](12-validation-and-proof.md#u2-real-powershell-session) request
+detach **before** window close for their own bound workload. If composition
 is still active the window remains open. On success, regular window teardown
 sees an inert test leaf, not a bound terminal. This does not change tab close,
 confirmed Quit or any non-lab window. Reopening lists the live records, never
 a persisted command. The UI discards closed pages and keeps no view while
 windowless.
+
+U2 does not treat a signaled shell root as the end of the terminal. The
+[shared list](../../../src/cascadia/ut_app/HeadlessContent/ColdBindBackground.h)
+uses the runtime snapshot's parser finalization timestamp to retire the view
+on natural exit. The root exit code can be unavailable. Only a complete
+[sealed grid](../../../src/cascadia/ut_app/HeadlessContent/ColdBindShellView.h)
+can be opened as text on request. This never creates a binding. The logical
+record remains subject to owner retention and the original lab deadline;
+opening it resets neither. An explicit close is not a request to retain it.
 
 Normal split, drag, restart, close, persistence and restore paths must respect
 this distinction too. If an operation cannot preserve it, refuse that operation

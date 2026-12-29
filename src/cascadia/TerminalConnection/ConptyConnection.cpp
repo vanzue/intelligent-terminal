@@ -774,7 +774,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         if (_applicationOutputOnly)
         {
             // The reader must be able to keep draining output while the input
-            // pipe is full. No user input is admitted on this experimental path.
+            // pipe is full. The bound control and VT replies use the same writer.
             THROW_HR_IF(RO_E_CLOSED, !_isConnected() || !_inputWriter);
             THROW_IF_FAILED(_inputWriter->Submit(data));
             return;

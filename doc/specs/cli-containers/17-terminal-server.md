@@ -159,8 +159,8 @@ client loss aborts only this claim. After commit, invalidate the binding and
 old input/resize callbacks; keep independently owned content unbound unless
 an explicit close already won. A late first frame cannot revive the route.
 A lost acknowledgement is reconciled against the original request, never by
-relaunching. An explicit tab/window close retains its existing policy; B9's
-pre-close detach is an opt-in lab behavior, not a new default.
+relaunching. An explicit tab/window close retains its existing policy;
+pre-close detach in B9 and U2 is opt-in lab behavior, not a new default.
 
 **Example: zero GUI clients.** A live runtime still drains ConPTY and answers
 VT queries. The presentation directory has no windows; this says nothing about
@@ -206,10 +206,13 @@ independent records also report the transport end, parser drain, finalization
 timestamp, claim/binding phase and generation. These are observations, not
 an input route, a wait result or an atomic snapshot of the OS and parser.
 The [B9 list](../../../src/cascadia/ut_app/HeadlessContent/ColdBindBackground.h)
-uses this snapshot for PID and binding state; its controls still only operate
-on its own fixed pads. [U1](08-system-architecture.md#the-first-shared-split-adapter)
+uses this snapshot for PID and binding state. [U1](08-system-architecture.md#the-first-shared-split-adapter)
 lets the same record borrow a real split or a new tab. The pane host can be
 hidden and restored without changing the binding or restarting the process.
+[U2](12-validation-and-proof.md#u2-real-powershell-session) reuses that path
+for a separately selected PowerShell workload. Its command can complete with
+no window. Only after the terminal seals does the list offer the final grid;
+this does not make the retained shell a legacy pane or a new COM endpoint.
 
 ## Migration and exit tests
 

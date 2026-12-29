@@ -12,6 +12,8 @@
 # fresh copy using fixed test input, then removes it like the automated probes.
 # -Background and -BackgroundSmoke are the B9 equivalents. Reopen the same
 # printed executable to find the original owner, not a second staged layout.
+# -PowerShell explicitly opts a fresh layout into real local PowerShell 7 sessions.
+# -PowerShellSmoke is separate and runs only the built-in state/exit checks.
 # -SplitSmoke mounts one fixed pad beside the real guide and drives pane chrome.
 # Add -Mismatch for rollback in a deliberately too-short tab. -StageOnly creates
 # a fresh manual layout without opening it; reuse the printed executable.
@@ -34,6 +36,8 @@ param(
     [switch] $Background,
     [switch] $BackgroundSmoke,
     [switch] $SplitSmoke,
+    [switch] $PowerShell,
+    [switch] $PowerShellSmoke,
     [switch] $SessionSmoke,
     [switch] $CloseAtLaunch,
     [switch] $LifetimeOnly,
@@ -44,16 +48,23 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($CloseAtLaunch -and !$SessionSmoke) { throw 'Use -CloseAtLaunch only with -SessionSmoke.' }
 if ($LifetimeOnly -and !$BackgroundSmoke) { throw 'Use -LifetimeOnly only with -BackgroundSmoke.' }
-$shelf = $Background -or $BackgroundSmoke -or $SplitSmoke
+$shellLab = $PowerShell -or $PowerShellSmoke
+$shelf = $Background -or $BackgroundSmoke -or $SplitSmoke -or $shellLab
 $pad = $Manual -or $ManualSmoke -or $shelf
-$handsOn = $Manual -or $Background
-if ($StageOnly -and !$handsOn) { throw 'Use -StageOnly with -Manual or -Background.' }
+$handsOn = $Manual -or $Background -or $PowerShell
+if ($StageOnly -and !$handsOn) { throw 'Use -StageOnly with -Manual, -Background or -PowerShell.' }
 if ($SessionSmoke -and ($pad -or $Focus -or $Interaction -or $Lifecycle -or $Reflow -or $Rebind -or $Mismatch)) {
     throw 'Run -SessionSmoke on its own portable layout.'
 }
-if ($pad -and ((@($Manual, $ManualSmoke, $Background, $BackgroundSmoke, $SplitSmoke | Where-Object { $_ }).Count -ne 1) -or
+if ($pad -and ((@($Manual, $ManualSmoke, $Background, $BackgroundSmoke, $SplitSmoke, $PowerShell, $PowerShellSmoke | Where-Object { $_ }).Count -ne 1) -or
     $Focus -or $Interaction -or $Lifecycle -or $Reflow -or $Rebind -or ($Mismatch -and !$SplitSmoke) -or ($handsOn -and $Repeat -ne 1))) {
-    throw 'Choose one pad mode: -Manual, -Background, -ManualSmoke, -BackgroundSmoke or -SplitSmoke. Only smoke modes support -Repeat.'
+    throw 'Choose one manual or smoke workload. Only smoke modes support -Repeat.'
+}
+if ($shellLab) {
+    $psHome7 = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'PowerShell\7'
+    foreach ($required in 'pwsh.exe', 'Modules\PSReadLine\PSReadLine.psd1') {
+        if (!(Test-Path -LiteralPath (Join-Path $psHome7 $required) -PathType Leaf)) { throw "Requires $psHome7\$required. No fallback shell." }
+    }
 }
 if ($Focus) { $Interaction = $true }
 if ($Interaction) {
@@ -95,7 +106,15 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
         if ($SessionSmoke) { New-Item -ItemType File "$layout\.cold-bind-session-smoke" | Out-Null }
         if ($CloseAtLaunch) { New-Item -ItemType File "$layout\.cold-bind-startup-close" | Out-Null }
         if ($shelf) { New-Item -ItemType File "$layout\.cold-bind-background" | Out-Null }
-        if ($BackgroundSmoke -or $SplitSmoke) { New-Item -ItemType File "$layout\.cold-bind-background-smoke" | Out-Null }
+        if ($BackgroundSmoke -or $SplitSmoke -or $PowerShellSmoke) { New-Item -ItemType File "$layout\.cold-bind-background-smoke" | Out-Null }
+        if ($shellLab) {
+            New-Item -ItemType Directory "$layout\Workspace" | Out-Null
+            New-Item -ItemType File "$layout\.cold-bind-powershell" | Out-Null
+            if ($PowerShellSmoke) {
+                New-Item -ItemType Directory "$layout\Workspace\nested" | Out-Null
+                New-Item -ItemType File "$layout\.cold-bind-powershell-smoke" | Out-Null
+            }
+        }
         if ($SplitSmoke) { New-Item -ItemType File "$layout\.cold-bind-split-smoke" | Out-Null }
         if ($Manual -or $ManualSmoke) { New-Item -ItemType File "$layout\.cold-bind-manual" | Out-Null }
         if ($ManualSmoke) { New-Item -ItemType File "$layout\.cold-bind-manual-smoke" | Out-Null }
@@ -149,8 +168,13 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
                 $config.tabLayout = 'horizontal'
                 $config.sidebarCollapsed = $true
             }
-            $config.profiles.list[0].name = if ($shelf) { 'B9 · 后台终端' } else { 'B8 · 使用说明' }
-            $guide = if ($shelf) { 'background-guide' } else { 'guide' }
+            if ($shellLab) {
+                $config.agentPanePrewarmEnabled = $false
+                $config.sidebarSessionAutoDiscoveryEnabled = $false
+                $config.profiles.list[0].shellIntegrationEnabled = $false
+            }
+            $config.profiles.list[0].name = if ($shellLab) { 'U2 · PowerShell 使用说明' } elseif ($shelf) { 'B9 · 后台终端' } else { 'B8 · 使用说明' }
+            $guide = if ($shellLab) { 'powershell-guide' } elseif ($shelf) { 'background-guide' } else { 'guide' }
             $config.profiles.list[0].commandline = '"{0}\ColdBindPad.exe" {1}' -f $layout, $guide
             $config.profiles.list[0].startingDirectory = $layout
             $config.profiles.list[0].font.size = if ($shelf) { 9 } else { 11 }
@@ -159,7 +183,10 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
         if ($handsOn) {
             if (!$StageOnly) { Start-Process -FilePath $exe -WorkingDirectory $layout }
             $keep = $true
-            if ($Background) {
+            if ($PowerShell) {
+                Write-Host "U2: $exe"
+                Write-Host 'This is a real local PowerShell. Reopen this exact executable to resume. Sessions have a 15-minute limit.'
+            } elseif ($Background) {
                 Write-Host "B9: $exe"
                 Write-Host 'Reopen this exact file to resume. Stop all pads and close the windows before deleting this directory.'
             } else {

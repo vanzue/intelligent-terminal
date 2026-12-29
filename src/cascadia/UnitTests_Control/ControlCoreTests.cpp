@@ -2127,6 +2127,15 @@ namespace ControlUnitTests
         reject(L"nativeExecutable", PropertyValue::CreateString(L"relative.exe"));
         reject(L"nativeExecutable", PropertyValue::CreateString(L"C:\\tools\\script.cmd"));
         reject(L"nativeExecutable", PropertyValue::CreateString(L"C:\\Windows\\System32\\wsl.exe"));
+        reject(L"nativeExecutable", PropertyValue::CreateString(L"C:\\Program Files\\PowerShell\\7\\pwsh.exe"));
+        reject(L"coldBindPowerShell", winrt::box_value(true));
+        // The normal DLL must also reject the complete, unmodified lab recipe.
+        const winrt::Windows::Foundation::Collections::ValueSet shell;
+        shell.Insert(L"applicationOutputOnly", winrt::box_value(true));
+        shell.Insert(L"coldBindPowerShell", winrt::box_value(true));
+        const TerminalConnection::ConptyConnection unsupported;
+        VERIFY_THROWS(unsupported.Initialize(shell), winrt::hresult_error);
+        VERIFY_IS_FALSE(unsupported.ProcessStarted());
         reject(L"startingDirectory", PropertyValue::CreateString(L"C:relative"));
         reject(L"commandline", PropertyValue::CreateString(L"ignored.exe"));
         reject(L"applicationOutputOnly", winrt::box_value(false));

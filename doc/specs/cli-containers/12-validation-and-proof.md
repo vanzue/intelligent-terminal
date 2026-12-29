@@ -1729,3 +1729,73 @@ termination, arbitrary shell adoption or the G2/G3 gates.
 | Tree | `Pane.cpp` `778f2e85b`, `Pane.h` `9c4ff8dc7`, `Tab.cpp` `dbbfe83ca`, `Tab.h` `b59d0715c`, `TabManagement.cpp` `3153faf8e`, `TerminalPage.PaneDrag.cpp` `15775e62a`, `TerminalPage.cpp` `35355090c`, `TerminalPage.h` `c38b4aabf` |
 | Lab | `ColdBindBackground.h` `febf5b87e`, `ColdBindHost.h` `f196550f7`, `ColdBindManual.h` `6c2376af3`, `ColdBindPad.cpp` `e06e2965c`, `ColdBindSessions.h` `c244e54dc` |
 | Tests | `ConsoleArgumentsTests.cpp` `07809245e`, `ControlCoreTests.cpp` `d5c46a472`, `HeadlessConptyClient.cpp` `b005e7b98`, `Run-HeadlessConpty.ps1` `5fa7ee739`, `HeadlessContentTests.cpp` `0820c8e60`, `Test-ColdBind.ps1` `6e93552e1`, `Test-HeadlessPreview.ps1` `1e4d4b698` |
+
+### U2 real PowerShell session
+
+**Scope:** Windows 11 build 26300, ARM64 Debug, local PowerShell 7.6.11 with
+its bundled PSReadLine. Each layout starts with a static guide, not a shell.
+The [workload](01-launch.md#separate-fixed-powershell-workload-u2) starts only
+on **新建 PowerShell**. It uses the U1 owner, grid, binding and split adapter,
+not a second execution manager. The [hands-on directory](README.md#try-the-u2-powershell-session)
+is never the test target.
+
+```powershell
+$probe = '.\src\cascadia\ut_app\HeadlessContent\Test-ColdBind.ps1'
+& $probe -PowerShellSmoke -Repeat 3 # visible desktop, native VS developer PowerShell
+```
+
+The [driver](../../../src/cascadia/ut_app/HeadlessContent/ColdBindShellSmoke.ps1)
+checks the executable path, parent, creation time and original process handle.
+Require the shell's own startup signal **before** any view. In the first
+bound control verify `$PID`, `WT_SESSION`, `Workspace` and UTF-8. Neither a
+live PID nor the shelf's elapsed timer proves the runspace did work.
+
+1. **PowerShellRoundTrip.** In a split, create a random runspace variable,
+   set a counter to 40, change to `nested` and wait. Hide via the real pane
+   header. Require no input button and no view on the canvas. Signal the
+   client, require its acknowledgement while still hidden and observe 41
+   after restore. The first control, grid, binding and renderer must survive.
+2. Leave `$u2Text='中文'` in PSReadLine without Enter. Detach, reopen in a
+   new tab, verify the unfinished line and complete it there. Close the last
+   window while the command waits. After observing zero hosting HWNDs and
+   no guide, release the command, require its acknowledgement, verify zero
+   HWNDs again, then reopen the same executable. In a split beside a **new**
+   guide, ask PowerShell to print the actual variables and directory. Require
+   the two Chinese characters, 42, `nested` and the original random value.
+   Binding generations are 2 (split and restore), 4 (tab), 6 (new split).
+3. Complete the final command and `exit 37`. Check the held process handle
+   and UI exit code independently. There must be no Attach or input action.
+   Explicitly show the sealed grid, require both the live variable check and
+   the last marker at 43, remove the record and check that the text disappears.
+4. **PowerShellWindowlessExit.** Repeat, but release that final command only
+   after closing all windows again. The shell must exit before reopening.
+   The same owner must still provide its original final grid and exit code.
+5. **PowerShellStop.** Start two shells without views. Confirm termination
+   of the second, then verify the first shell's own identity at its prompt.
+   Close that pane through its native header. No affected sibling or live
+   test root is acceptable.
+
+The [fixed test steps](../../../src/cascadia/ut_app/HeadlessContent/ColdBindShellView.h)
+are compiled into the instrumented host only. They target a focused control
+and exact binding generation; the driver passes no command text. Test-only
+synchronization events carry no terminal data. The normal DLL rejects the
+lab selector. Both builds reject a generic native launch of `pwsh.exe`, and
+the instrumented test rejects mixed recipes with caller-provided fields.
+
+**Negative evidence:** the first run preserved Chinese input but .NET wrote
+`??` when printing it. The test failed despite the same PID and successful
+windowless acknowledgement. After setting UTF-8 on this new console, three
+fresh layouts passed all nine shell cases. In one windowless-exit run, owner
+11508 retained PowerShell PID 67008 across the first handoff and recovered
+its exit result after the second. The full rerun passed the same 199 TAEF
+cases, the `wtcli` mock suite and 51 portable scenarios (42 U1 regressions
+plus the 9 new shell cases). All automated layouts were reclaimed and no
+PowerShell test children remained. The manual U1 and U2 directories were
+not used as smoke targets. This does not qualify physical IME input, other
+shells, host crash recovery, external input or general launch.
+
+| U2 component | Source blobs over U1 |
+| --- | --- |
+| Launch | `NativeLaunch.h` `e4ccf8152`, `ConptyConnection.cpp` `dd724f9d9`, `ColdBindPowerShell.h` `2557c2b30` |
+| UI and workload | `ColdBindBackground.h` `9ca2bf7a4`, `ColdBindPad.cpp` `d7d20a355`, `ColdBindShellView.h` `d20eef038` |
+| Tests | `ControlCoreTests.cpp` `70de644ea`, `ColdBindShellSmoke.ps1` `a5dc51f85`, `Test-ColdBind.ps1` `b56a1047b`, `Test-HeadlessPreview.ps1` `eb13a70e1` |

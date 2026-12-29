@@ -28,6 +28,16 @@ if ($ColdBind -and ($Recovery -or $RecoverySoak -or $Capacity -or $WaitForExpiry
 if ($LifetimeOnly -and (!$ColdBind -or !(Test-Path "$layout\.cold-bind-background-smoke"))) {
     throw 'Lifetime-only checks require the isolated B9 smoke layout.'
 }
+$shellLab = Test-Path -LiteralPath "$layout\.cold-bind-powershell"
+if ($shellLab) {
+    if (!$ColdBind -or $LifetimeOnly -or $WaitForExpiry -or !(Test-Path "$layout\.cold-bind-powershell-smoke") -or
+        !(Test-Path "$layout\.cold-bind-background-smoke") -or !(Test-Path "$layout\.cold-bind-background") -or
+        (Test-Path "$layout\.cold-bind-split-smoke") -or (Test-Path "$layout\settings\state.json")) {
+        throw 'Only a fresh, dedicated PowerShell smoke layout can be driven.'
+    }
+    . "$PSScriptRoot\ColdBindShellSmoke.ps1"
+}
+$borrowedControlId = if ($shellLab) { 'U2Shell' } else { 'B9Pad' }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 if (!('PreviewWindows' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -701,10 +711,11 @@ function Test-ColdFrame {
 }
 
 function Wait-BackgroundList([int]$Count, [string]$Visible = '', [switch]$Hidden) {
-    Wait-Preview "B9 list ($Count pads, open=$Visible)" {
+    Wait-Preview "session list ($Count entries, open=$Visible)" {
         $heading = (Find-Preview 'B9Status').Current.Name
         if (!$heading) { return }
         if ($heading -match '失败|终端未就绪') { throw $heading }
+        if ($shellLab -and !$heading.StartsWith('U2')) { throw 'Expected the isolated PowerShell controller.' }
         if (!$heading.Contains("$Count/3")) { return }
         $windows = [PreviewWindows]::Hosts($owner.Id)
         if ($windows.Count -ne 1) { return }
@@ -716,17 +727,18 @@ function Wait-BackgroundList([int]$Count, [string]$Visible = '', [switch]$Hidden
             if ($id -notlike 'B9Row-*') { continue }
             $id = $id.Substring(6)
             if ([guid]$id -eq [guid]::Empty -or $rows.ContainsKey($id)) { throw 'Invalid or duplicate pad ID.' }
+            if ($shellLab -and $label.Current.Name.Contains('已结束')) { throw "Shell exited before expected: $($label.Current.Name)" }
             if ($label.Current.Name -notmatch '(后台运行|已连接|已隐藏)\s+·\s+PID (\d+)\s+T\+(\d+)s') { return }
             if (($Matches[1] -ne '后台运行') -ne ($id -eq $Visible)) { return }
             if (($Matches[1] -eq '已隐藏') -ne ($Hidden -and $id -eq $Visible)) { return }
             $rows[$id] = [pscustomobject]@{ Client = [int]$Matches[2]; Tick = [int]$Matches[3]; Presentation = $label.Current.HelpText }
         }
         if ($rows.Count -ne $Count -or ($Visible -and !$rows.ContainsKey($Visible))) { return }
-        if ([bool](Find-Preview 'B9Pad') -ne ([bool]$Visible -and !$Hidden)) { return }
+        if ([bool](Find-Preview $borrowedControlId) -ne ([bool]$Visible -and !$Hidden)) { return }
         if ($Visible) {
             $facts = $rows[$Visible].Presentation
             if ($facts -notmatch 'first=[0-9A-F]{8} visible=00000000 attempts=[1-9][0-9]*') { throw "No post-panel frame: $facts" }
-            Write-Host "B9 open $Visible $facts"
+            Write-Host "Bound $Visible $facts"
         }
         [pscustomobject]@{ Window = $windows[0]; Rows = $rows }
     }
@@ -748,7 +760,7 @@ function Assert-BackgroundLine([string]$Expected) {
     } | Out-Null
 }
 
-function Reopen-BackgroundList($List, $Workers) {
+function Close-BackgroundWindow($List, $Workers) {
     Assert-Owner
     if (![PreviewWindows]::CloseHost($owner.Id, $List.Window)) { throw 'Could not close the B9 window.' }
     Wait-Preview 'a windowless B9 owner' { [PreviewWindows]::Hosts($owner.Id).Count -eq 0 } | Out-Null
@@ -756,17 +768,32 @@ function Reopen-BackgroundList($List, $Workers) {
     Wait-Preview 'the same processes with no guide or terminal window' {
         if ([PreviewWindows]::Hosts($owner.Id).Count -or ($Workers.Values | Where-Object HasExited)) { throw 'Window or process changed while detached.' }
         $pads = @(Get-Process ColdBindPad -ErrorAction SilentlyContinue | Where-Object Path -eq "$layout\ColdBindPad.exe")
-        $pads.Count -eq $Workers.Count -and $elapsed.ElapsedMilliseconds -ge 2100
+        $pads.Count -eq $(if ($shellLab) { 0 } else { $Workers.Count }) -and $elapsed.ElapsedMilliseconds -ge 2100
     } | Out-Null
+}
+
+function Reopen-BackgroundWindow {
+    Assert-Owner
+    if ([PreviewWindows]::Hosts($owner.Id).Count) { throw 'A window appeared before handoff.' }
     $handoff = Start-Process $Executable -WorkingDirectory $layout -PassThru
-    if (!$handoff.WaitForExit(15000) -or $handoff.ExitCode) { throw 'B9 failed to hand off to its original owner.' }
+    if (!$handoff.WaitForExit(15000) -or $handoff.ExitCode) { throw 'Failed to hand off to the original owner.' }
+    Assert-Owner
+}
+
+function Reopen-BackgroundList($List, $Workers, $WindowlessBarrier = $null) {
+    Close-BackgroundWindow $List $Workers
+    if ($shellLab) {
+        if (!$WindowlessBarrier) { throw 'PowerShell needs its own work-completion barrier.' }
+        Resume-ShellWork $WindowlessBarrier
+    }
+    Reopen-BackgroundWindow
     $after = Wait-BackgroundList $Workers.Count
     foreach ($id in $Workers.Keys) {
         $row = $after.Rows[$id]
         if (!$row -or $Workers[$id].HasExited -or $row.Client -ne $Workers[$id].Id -or $row.Tick -le $List.Rows[$id].Tick) {
             throw 'A pad was restarted, missing or stalled after reopening.'
         }
-        Write-Host "B9 owner=$($owner.Id) session=$id PID=$($row.Client) heartbeat=$($List.Rows[$id].Tick)->$($row.Tick)"
+        Write-Host "Owner=$($owner.Id) session=$id PID=$($row.Client) elapsed=$($List.Rows[$id].Tick)->$($row.Tick)"
     }
     return $after
 }
@@ -804,7 +831,7 @@ function Assert-BackgroundBinding($List, [string]$Id) {
 }
 
 function Invoke-SplitHeader([ValidateSet('Hide','Close')][string]$Action, [IntPtr]$Window, [switch]$Guide) {
-    $title = if ($Guide) { 'B9 · 后台终端' } else { 'B9 · 练习 1' }
+    $title = if ($Guide) { 'B9 · 后台终端' } elseif ($shellLab) { 'U2 · PowerShell 1' } else { 'B9 · 练习 1' }
     $button = Wait-Preview "$title $Action button" {
         if ($Window -notin [PreviewWindows]::Hosts($owner.Id)) { throw 'Lost split window.' }
         $root = [Windows.Automation.AutomationElement]::FromHandle($Window)
@@ -820,6 +847,25 @@ function Invoke-SplitHeader([ValidateSet('Hide','Close')][string]$Action, [IntPt
     $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
+function Assert-SessionBinding($List, [string]$Session, $Child, [int]$Generation, [bool]$Split, [switch]$Promoted) {
+    $row = $List.Rows[$Session]
+    if (!$row -or $row.Client -ne $Child.Id -or $Child.HasExited) { throw 'Binding changed the original process.' }
+    $facts = @{}
+    foreach ($pair in $row.Presentation.Split(' ')) {
+        $name, $value = $pair.Split('=', 2)
+        $facts[$name] = $value
+    }
+    $views = $Generation / 2
+    $paired = $Split -and !$Promoted
+    if ($facts.binding -ne "$Generation" -or !$facts.content -or !$facts.leaf -or $facts.split -ne "$Split" -or
+        $facts.panes -ne "$(1 + [int]$paired)" -or $facts.keep -ne 'false' -or $facts.starts -ne '1' -or $facts.grids -ne '1' -or
+        $facts.views -ne "$views" -or $facts.engines -ne "$views" -or $facts.retired -ne "$($views - 1)" -or
+        (!$paired -and $facts.anchor -ne '-') -or ($paired -and ([guid]$facts.anchor -eq [guid]::Empty -or $facts.anchor -eq $Session))) {
+        throw "Bad placement: $($row.Presentation)"
+    }
+    return $facts
+}
+
 function Test-BackgroundSplit([string]$Scenario) {
     if (!(Test-Path "$layout\.cold-bind-split-smoke")) { throw 'Not a split fixture.' }
     $list = Wait-BackgroundList 0
@@ -833,22 +879,6 @@ function Test-BackgroundSplit([string]$Scenario) {
     $child = Get-Process -Id $list.Rows[$id].Client
     if ($child.Path -ne "$layout\ColdBindPad.exe" -or $child.StartTime -lt $owner.StartTime -or $child.Id -eq $guide.Id) { throw 'Wrong split client.' }
     $workers = @{ $id = $child }
-    function Check-Placement($List, [int]$Generation, [bool]$Split, [switch]$Promoted) {
-        $row = $List.Rows[$id]
-        if (!$row -or $row.Client -ne $child.Id -or $child.HasExited) { throw 'Split changed the original process.' }
-        $facts = @{}
-        foreach ($pair in $row.Presentation.Split(' ')) {
-            $name, $value = $pair.Split('=', 2)
-            $facts[$name] = $value
-        }
-        $views = $Generation / 2
-        $paired = $Split -and !$Promoted
-        if ($facts.binding -ne "$Generation" -or !$facts.content -or !$facts.leaf -or $facts.split -ne "$Split" -or
-            $facts.panes -ne "$(1 + [int]$paired)" -or $facts.keep -ne 'false' -or $facts.starts -ne '1' -or $facts.grids -ne '1' -or
-            $facts.views -ne "$views" -or $facts.engines -ne "$views" -or $facts.retired -ne "$($views - 1)" -or
-            (!$paired -and $facts.anchor -ne '-') -or ($paired -and ([guid]$facts.anchor -eq [guid]::Empty -or $facts.anchor -eq $id))) { throw "Bad placement: $($row.Presentation)" }
-        $facts
-    }
     function Hide-Split($List) {
         Invoke-SplitHeader Hide $List.Window
         $hidden = Wait-BackgroundList 1 $id -Hidden
@@ -869,11 +899,11 @@ function Test-BackgroundSplit([string]$Scenario) {
         return
     }
     $list = Wait-BackgroundList 1 $id
-    $first = Check-Placement $list 2 $true
+    $first = Assert-SessionBinding $list $id $child 2 $true
     Invoke-PadAction $list.Window "B9Sample-$id"
     Assert-BackgroundLine '1  > 中文'
     $hidden = Hide-Split $list
-    $held = Check-Placement $hidden 2 $true
+    $held = Assert-SessionBinding $hidden $id $child 2 $true
     Wait-Preview 'progress while hidden' {
         $text = (Find-Preview "B9Row-$id").Current.Name
         $text -match '已隐藏.*T\+(\d+)s' -and [int]$Matches[1] -gt $hidden.Rows[$id].Tick
@@ -882,7 +912,7 @@ function Test-BackgroundSplit([string]$Scenario) {
         Invoke-SplitHeader Close $hidden.Window -Guide
         if (!$guide.WaitForExit(12000)) { throw 'The original guide did not close.' }
         $list = Wait-BackgroundList 1 $id
-        $promoted = Check-Placement $list 2 $true -Promoted
+        $promoted = Assert-SessionBinding $list $id $child 2 $true -Promoted
         if ($first.leaf -ne $promoted.leaf -or $first.content -ne $promoted.content -or (Find-Preview PaneHeaderHide)) { throw 'Promotion lost the retained leaf.' }
         Assert-BackgroundLine '1  > 中文'
         $list = Reopen-BackgroundList $list $workers
@@ -892,7 +922,7 @@ function Test-BackgroundSplit([string]$Scenario) {
     }
     Invoke-PadAction $hidden.Window "B9Restore-$id"
     $list = Wait-BackgroundList 1 $id
-    $restored = Check-Placement $list 2 $true
+    $restored = Assert-SessionBinding $list $id $child 2 $true
     foreach ($key in 'content','leaf','anchor') {
         if ($first[$key] -ne $held[$key] -or $first[$key] -ne $restored[$key]) { throw "Hide changed $key" }
     }
@@ -906,18 +936,18 @@ function Test-BackgroundSplit([string]$Scenario) {
     if ($guide.HasExited -or (Find-Preview PaneHeaderHide)) { throw 'Hidden detach damaged the guide or left a split.' }
     Invoke-PadAction $list.Window "B9Show-$id"
     $list = Wait-BackgroundList 1 $id
-    $tab = Check-Placement $list 4 $false
+    $tab = Assert-SessionBinding $list $id $child 4 $false
     Assert-BackgroundLine '1  > 中文中文'
     Invoke-PadAction $list.Window "B9Detach-$id"
     $list = Wait-BackgroundList 1
     Invoke-PadAction $list.Window "B9Split-$id"
     $list = Wait-BackgroundList 1 $id
-    $second = Check-Placement $list 6 $true
+    $second = Assert-SessionBinding $list $id $child 6 $true
     if ($second.anchor -ne $first.anchor -or $second.leaf -eq $first.leaf -or $guide.HasExited) { throw 'Wrong anchor or reused stale leaf.' }
     $list = Reopen-BackgroundList $list $workers
     Invoke-PadAction $list.Window "B9Split-$id"
     $list = Wait-BackgroundList 1 $id
-    $last = Check-Placement $list 8 $true
+    $last = Assert-SessionBinding $list $id $child 8 $true
     if ($last.anchor -eq $first.anchor -or $last.content -ne $first.content -or $second.content -ne $first.content -or $tab.content -ne $first.content) { throw 'Reopen replaced the content or reused the old anchor.' }
     Assert-BackgroundLine '1  > 中文中文'
     Invoke-SplitHeader Close $list.Window
@@ -999,8 +1029,10 @@ if ($ColdBind -and (Test-Path "$layout\.cold-bind-background")) {
 if ($ColdBind -and (Test-Path "$layout\.cold-bind-split-smoke")) {
     $scenarios = if (Test-Path "$layout\.cold-bind-mismatch") { 'SplitRollback' } else { 'SplitRoundTrip', 'SplitPromotion' }
 }
+if ($shellLab) { $scenarios = 'PowerShellRoundTrip', 'PowerShellWindowlessExit', 'PowerShellStop' }
 if ($WaitForExpiry) { $scenarios += 'Expiry' }
 foreach ($scenario in $scenarios) {
+    $shellRoots = [Collections.Generic.List[Diagnostics.Process]]::new()
     if (Get-Process WindowsTerminal -ErrorAction SilentlyContinue | Where-Object Path -eq $Executable) { throw 'Layout is already in use.' }
     $owner = Start-Process $Executable -WorkingDirectory $layout -PassThru
     try {
@@ -1032,6 +1064,7 @@ foreach ($scenario in $scenarios) {
                     $passed.Dispose()
                 }
             }
+            elseif ($shellLab) { Test-PowerShellSession $scenario }
             elseif ($scenario -like 'Split*') { Test-BackgroundSplit $scenario }
             elseif ($scenario -like 'Background*') { Test-BackgroundPads $scenario }
             elseif ($scenario -like 'Pad*') { Test-ManualPad $scenario }
@@ -1040,6 +1073,9 @@ foreach ($scenario in $scenarios) {
             elseif ($RecoverySoak) { Test-RecoverySoak }
             else { Test-Recovery ($scenario -eq 'RecoveryRepair') }
             if (!$owner.WaitForExit(15000) -or $owner.ExitCode) { throw "$scenario owner did not exit normally." }
+            if ($shellLab -and (Test-Path -LiteralPath "$layout\Workspace\.u2-history") -and (Get-Item -LiteralPath "$layout\Workspace\.u2-history").Length) {
+                throw 'The PowerShell smoke session unexpectedly saved history.'
+            }
             Write-Host "$scenario passed."
             continue
         }
@@ -1104,6 +1140,10 @@ foreach ($scenario in $scenarios) {
                 $owner.Kill()
                 $null = $owner.WaitForExit(5000)
             }
+        }
+        foreach ($shellRoot in $shellRoots) {
+            if (!$shellRoot.WaitForExit(10000)) { throw "PowerShell from this layout survived: $($shellRoot.Id)" }
+            $shellRoot.Dispose()
         }
     }
 }

@@ -86,6 +86,24 @@ child. After handoff, disclose possible execution and handle cancellation as a
 separate stop request. If the approval flow cannot express the action, return
 unsupported; do not fall back to typing a command into another shell.
 
+### Separate fixed PowerShell workload (U2)
+
+The normal structured native recipe still rejects `pwsh.exe`. In the
+instrumented Debug DLL only, a distinct [lab selector](../../../src/cascadia/TerminalConnection/NativeLaunch.h)
+accepts exactly two true Boolean fields: the managed transport choice and
+the PowerShell workload choice. It accepts no executable, arguments, cwd,
+environment or user command text. [The fixture](../../../src/cascadia/ut_app/HeadlessContent/ColdBindPowerShell.h)
+checks the dedicated portable layout, resolves the standard PowerShell 7
+installation and starts its own shell in `Workspace`. No PATH search or
+fallback to a default terminal profile. There is no `wtcli` verb for this.
+
+A fixed bootstrap prepares the interactive shell without loading user
+profiles. It sets the **new console's** input and output to UTF-8 and turns
+off PSReadLine history saving in that process. The manual and smoke modes
+are separate. Only the latter defines the fixed probe functions and accepts
+the test button sequence. Both use normal owner creation, not a wrapper
+process or a series of one-shot PowerShell commands.
+
 ## What success means
 
 ```json

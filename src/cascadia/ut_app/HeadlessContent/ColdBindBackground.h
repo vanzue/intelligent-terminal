@@ -3,8 +3,10 @@
 
 #pragma once
 
-// Included only in the instrumented Debug host. B9 owns no launch recipes:
-// the registry owns the live grids, and only a selected pad borrows a view.
+#include "ColdBindShellView.h"
+
+// B9 and U2 share the same presentation controller. The registry owns the
+// live grids. The UI keeps receipts and never saves a command for replay.
 namespace winrt::TerminalApp::implementation
 {
     struct ColdBindHost::Background : std::enable_shared_from_this<Background>
@@ -16,13 +18,14 @@ namespace winrt::TerminalApp::implementation
         static constexpr uint64_t lifetime = 15 * 60 * 1000;
         static inline std::weak_ptr<Background> current;
 
-        struct Pad
+        struct Session
         {
             ContentManager::IndependentStart receipt;
             wil::unique_handle process;
             unsigned number{};
             uint64_t expires{};
             bool prepared{};
+            unsigned smokeStep{};
         };
 
         struct Row
@@ -31,6 +34,7 @@ namespace winrt::TerminalApp::implementation
             uint64_t generation{};
             TextBlock text;
             Button show{ nullptr }, split{ nullptr }, restore{ nullptr }, detach{ nullptr }, stop{ nullptr }, sample{ nullptr };
+            Button review{ nullptr }, remove{ nullptr };
         };
 
         struct Window
@@ -41,6 +45,19 @@ namespace winrt::TerminalApp::implementation
             Button start{ nullptr };
             Panel list;
             std::vector<Row> rows;
+            guid reviewing{};
+            Windows::UI::Xaml::Controls::ScrollViewer output{ nullptr };
+            TextBlock finalText{ nullptr };
+
+            void closeReview()
+            {
+                if (reviewing != guid{})
+                {
+                    reviewing = {};
+                    output.Visibility(Visibility::Collapsed);
+                    finalText.Text(L"");
+                }
+            }
         };
 
         enum class Action
@@ -51,6 +68,8 @@ namespace winrt::TerminalApp::implementation
             Restore,
             Detach,
             Stop,
+            Review,
+            Remove,
             Sample
         };
         struct Request
@@ -65,13 +84,13 @@ namespace winrt::TerminalApp::implementation
         com_ptr<ContentManager> owner;
         Windows::System::DispatcherQueueTimer timer{ nullptr };
         std::vector<Window> windows;
-        std::vector<Pad> pads;
+        std::vector<Session> sessions;
         std::shared_ptr<Manual> display;
         std::optional<Request> pending;
         guid confirming{};
         uint64_t confirmUntil{};
         unsigned nextNumber{};
-        bool smoke{}, updating{};
+        bool smoke{}, powerShell{}, updating{};
         std::wstring note;
 
         static bool install(TerminalPage& page)
@@ -92,6 +111,11 @@ namespace winrt::TerminalApp::implementation
                 current = self;
                 self->owner.copy_from(get_self<ContentManager>(page._manager));
                 self->smoke = std::filesystem::is_regular_file(dir / L".cold-bind-background-smoke");
+                self->powerShell = std::filesystem::is_regular_file(dir / L".cold-bind-powershell");
+                if (self->powerShell && self->smoke != std::filesystem::is_regular_file(dir / L".cold-bind-powershell-smoke"))
+                {
+                    return true; // Do not turn a manual layout into an input test.
+                }
                 auto& trace = ColdBindObservations;
                 trace.manual = true;
                 trace.ownerThread = GetCurrentThreadId();
@@ -175,11 +199,26 @@ namespace winrt::TerminalApp::implementation
             window.heading.VerticalAlignment(Windows::UI::Xaml::VerticalAlignment::Center);
             window.heading.TextWrapping(Windows::UI::Xaml::TextWrapping::Wrap);
             Automation::SetAutomationId(window.heading, L"B9Status");
-            window.start = action(window, L"新建后台终端", L"B9Start", Action::Start);
+            window.start = action(window, powerShell ? L"新建 PowerShell" : L"新建后台终端", L"B9Start", Action::Start);
             window.start.IsEnabled(false);
             panel.Children().Append(IndependentPreview::Line(window.heading, window.start));
             window.list.Spacing(4);
             panel.Children().Append(window.list);
+            if (powerShell)
+            {
+                using namespace Windows::UI::Xaml::Controls;
+                window.output = ScrollViewer{};
+                window.output.MaxHeight(175);
+                window.output.Visibility(Visibility::Collapsed);
+                window.output.HorizontalScrollBarVisibility(ScrollBarVisibility::Auto);
+                window.output.HorizontalScrollMode(ScrollMode::Enabled);
+                window.finalText = TextBlock{};
+                window.finalText.FontFamily(Windows::UI::Xaml::Media::FontFamily{ L"Consolas" });
+                window.finalText.FontSize(12);
+                Automation::SetAutomationId(window.finalText, L"U2FinalText");
+                window.output.Content(window.finalText);
+                panel.Children().Append(window.output);
+            }
             page.InfoBarsPanel().Children().Append(panel);
         }
 
@@ -205,38 +244,55 @@ namespace winrt::TerminalApp::implementation
                 };
                 if (smoke)
                 {
-                    row.sample = append(L"测试输入", L"B9Sample-", Action::Sample);
+                    row.sample = append(powerShell ? L"下一步测试" : L"测试输入", L"B9Sample-", Action::Sample);
                 }
                 row.show = append(L"打开", L"B9Show-", Action::Show);
                 row.split = append(L"分屏打开", L"B9Split-", Action::Split);
                 row.restore = append(L"恢复", L"B9Restore-", Action::Restore);
                 row.detach = append(L"回到后台", L"B9Detach-", Action::Detach);
                 row.stop = append(L"终止", L"B9Stop-", Action::Stop);
+                if (powerShell)
+                {
+                    row.review = append(L"查看末屏", L"U2Review-", Action::Review);
+                    row.remove = append(L"移除记录", L"U2Remove-", Action::Remove);
+                }
                 window.list.Children().Append(IndependentPreview::Line(row.text, buttons));
             }
         }
 
         auto find(const guid& id)
         {
-            return std::ranges::find_if(pads, [&](const Pad& pad) { return pad.receipt.launch.sessionId == id; });
+            return std::ranges::find_if(sessions, [&](const Session& session) { return session.receipt.launch.sessionId == id; });
         }
 
         void start(TerminalPage& page)
         {
             THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), owner->IndependentCharges().records >= limit);
-            auto receipt = Manual::startPad(page, *owner, true);
+            static_assert(Manual::columns == ColdBindPowerShell::Columns && Manual::rows == ColdBindPowerShell::Rows);
+            if (powerShell && smoke && !nextNumber)
+            {
+                ShellView::CheckRecipe();
+            }
+            auto receipt = powerShell ? ShellView::Start(*owner, page._settings) : Manual::startPad(page, *owner, true);
             THROW_IF_FAILED(receipt.launch.result);
             const auto id = receipt.launch.sessionId;
             auto rollback = wil::scope_exit([&]() noexcept { owner->CloseIndependent(id); });
-            const auto content = owner->TryLookupIndependent(id);
+            const auto snapshot = owner->TryGetSessionSnapshot(id);
+            THROW_HR_IF(E_UNEXPECTED, !snapshot || !snapshot->independent || snapshot->contentId != receipt.contentId || snapshot->process.root.pid != receipt.launch.rootPid);
             wil::unique_handle process;
-            THROW_IF_FAILED(content.Core().Connection().as<Microsoft::Terminal::TerminalConnection::IConptyLaunch>()->DuplicateRootProcess(process.addressof()));
-            THROW_HR_IF(E_UNEXPECTED, content.Id() != receipt.contentId || GetProcessId(process.get()) != receipt.launch.rootPid);
-            pads.push_back({ std::move(receipt), std::move(process), ++nextNumber, GetTickCount64() + lifetime });
+            if (!powerShell)
+            {
+                // The original pad has a single-process lifetime. Shell status
+                // comes from the runtime and requires no extra process handle.
+                const auto content = owner->TryLookupIndependent(id);
+                THROW_IF_FAILED(content.Core().Connection().as<Microsoft::Terminal::TerminalConnection::IConptyLaunch>()->DuplicateRootProcess(process.addressof()));
+                THROW_HR_IF(E_UNEXPECTED, GetProcessId(process.get()) != receipt.launch.rootPid);
+            }
+            sessions.push_back({ std::move(receipt), std::move(process), ++nextNumber, GetTickCount64() + lifetime });
             rollback.release();
         }
 
-        void show(TerminalPage& page, Window& window, Pad& pad, const std::optional<IndependentSplit>& destination)
+        void show(TerminalPage& page, Window& window, Session& session, const std::optional<IndependentSplit>& destination)
         {
             THROW_HR_IF(E_ILLEGAL_METHOD_CALL, display || !page.IsLoaded() || !page._hostingHwnd || !page._WindowProperties.WindowId() || page._tabs.Size() != 1);
             if (!window.witness)
@@ -247,22 +303,24 @@ namespace winrt::TerminalApp::implementation
             view->owner = owner;
             view->windows[0].page = window.page;
             view->windows[0].witness = window.witness;
-            view->prepared = pad.prepared;
+            window.closeReview();
+            view->prepared = session.prepared;
             auto& host = view->host;
-            host.receipt = pad.receipt;
-            host.original = owner->TryLookupIndependent(pad.receipt.launch.sessionId);
-            THROW_HR_IF(RO_E_CLOSED, !host.original || host.original.Id() != pad.receipt.contentId);
+            host.receipt = session.receipt;
+            host.original = owner->TryLookupIndependent(session.receipt.launch.sessionId);
+            THROW_HR_IF(RO_E_CLOSED, !host.original || host.original.Id() != session.receipt.contentId);
             host.connection = host.original.Core().Connection();
             display = view; // Validation during layout must see this exact view.
             try
             {
-                view->attach(page, hstring{ fmt::format(L"B9 · 练习 {}", pad.number) }, L"B9Pad", destination);
-                pad.prepared = true;
+                const auto title = powerShell ? fmt::format(L"U2 · PowerShell {}", session.number) : fmt::format(L"B9 · 练习 {}", session.number);
+                view->attach(page, hstring{ title }, powerShell ? L"U2Shell" : L"B9Pad", destination);
+                session.prepared = true;
             }
             catch (...)
             {
                 const auto hr = wil::ResultFromCaughtException();
-                pad.prepared = view->prepared;
+                session.prepared = view->prepared;
                 display.reset();
                 if (destination && hr == E_BOUNDS && host.leaf)
                 {
@@ -293,7 +351,9 @@ namespace winrt::TerminalApp::implementation
             {
                 return false;
             }
-            const auto hr = view->host.trace.textInput(view->host.view, ColdBindTrace::TextAction::PrepareDetach);
+            const auto snapshot = owner->TryGetSessionSnapshot(view->host.binding.sessionId);
+            const auto sealed = powerShell && snapshot && snapshot->independent && snapshot->independent->finalizedAtMs;
+            const auto hr = sealed ? S_OK : view->host.trace.textInput(view->host.view, ColdBindTrace::TextAction::PrepareDetach);
             if (hr == HRESULT_FROM_WIN32(ERROR_BUSY))
             {
                 note = L"请先确认或取消候选词";
@@ -325,9 +385,30 @@ namespace winrt::TerminalApp::implementation
                 return;
             }
             const auto id = request.id;
-            const auto pad = find(id);
-            if (pad == pads.end() || !request.generation || owner->IndependentViewGeneration(id) != request.generation)
+            const auto session = find(id);
+            const auto snapshot = owner->TryGetSessionSnapshot(id);
+            if (session == sessions.end() || !snapshot || !snapshot->independent || !request.generation || snapshot->independent->generation != request.generation || snapshot->contentId != session->receipt.contentId)
             {
+                return;
+            }
+            if (powerShell && snapshot->independent->finalizedAtMs)
+            {
+                if (request.action == Action::Remove)
+                {
+                    window->closeReview();
+                    owner->CloseIndependent(id);
+                }
+                else if (!display && request.action == Action::Review)
+                {
+                    const auto wasOpen = window->reviewing == id;
+                    window->closeReview();
+                    if (!wasOpen)
+                    {
+                        window->finalText.Text(ShellView::FinalText(*owner, id));
+                        window->reviewing = id;
+                        window->output.Visibility(Visibility::Visible);
+                    }
+                }
                 return;
             }
             const bool mounted = display && display->host.receipt.launch.sessionId == id;
@@ -338,7 +419,7 @@ namespace winrt::TerminalApp::implementation
                     note = L"目标窗格已改变，请重试";
                     return;
                 }
-                show(*page, *window, *pad, request.destination);
+                show(*page, *window, *session, request.destination);
             }
             else if (request.action == Action::Restore && mounted && display->windows[0].page.get() == page)
             {
@@ -370,7 +451,16 @@ namespace winrt::TerminalApp::implementation
             else if (request.action == Action::Sample && smoke && mounted && display->phase == Manual::Phase::Active && !display->host.hidden() && display->windows[0].page.get() == page)
             {
                 const auto& host = display->host;
-                THROW_HR_IF(E_FAIL, host.trace.textInput(host.view, ColdBindTrace::TextAction::FixedCommit) != S_OK);
+                THROW_IF_FAILED(display->validate(host.trace.binding));
+                if (powerShell)
+                {
+                    THROW_HR_IF(RO_E_CLOSED, !ColdBindFocus::focused(host.view) || host.view.Connection() != host.connection || host.connection.SessionId() != id);
+                    ShellView::Step(host.view, request.generation, session->smokeStep);
+                }
+                else
+                {
+                    THROW_HR_IF(E_FAIL, host.trace.textInput(host.view, ColdBindTrace::TextAction::FixedCommit) != S_OK);
+                }
             }
         }
 
@@ -386,11 +476,19 @@ namespace winrt::TerminalApp::implementation
                 const auto page = display->windows[0].live();
                 const auto& host = display->host;
                 const auto id = host.receipt.launch.sessionId;
-                if (!page || !host.tab || !page->_GetTabIndex(*host.tab) || !owner->TryLookupIndependent(id))
+                const auto status = owner->TryGetSessionSnapshot(id);
+                if (!page || !host.tab || !page->_GetTabIndex(*host.tab) || !status || !status->independent)
                 {
                     // Explicit tab close, confirmed Quit or recovery-panel Close.
                     // A normal B9 window close has already unmounted its leaf.
                     display->stop();
+                    display.reset();
+                }
+                else if (powerShell && status->independent->finalizedAtMs)
+                {
+                    // A natural exit is not a pane-close request. Drop the
+                    // presentation and keep the sealed record for inspection.
+                    display->detach(*page);
                     display.reset();
                 }
                 else
@@ -407,9 +505,11 @@ namespace winrt::TerminalApp::implementation
                 const auto page = window.page.get();
                 return !page || page->_windowPanesShutdown;
             });
-            std::erase_if(pads, [&](const auto& pad) {
-                const auto id = pad.receipt.launch.sessionId;
-                if (now < pad.expires && WaitForSingleObject(pad.process.get(), 0) == WAIT_TIMEOUT && owner->TryLookupIndependent(id))
+            std::erase_if(sessions, [&](const auto& session) {
+                const auto id = session.receipt.launch.sessionId;
+                // Only the fixed editor is known to have exactly one client.
+                // A shell's root may exit before its last ConPTY client.
+                if (now < session.expires && (powerShell || WaitForSingleObject(session.process.get(), 0) == WAIT_TIMEOUT) && owner->TryLookupIndependent(id))
                 {
                     return false;
                 }
@@ -446,27 +546,28 @@ namespace winrt::TerminalApp::implementation
                 {
                     rebuild(window, ids);
                 }
+                if (window.reviewing != guid{} && (display || std::ranges::find(ids, window.reviewing) == ids.end()))
+                {
+                    window.closeReview();
+                }
                 window.start.IsEnabled(reachable && !busy && owner->IndependentCharges().records < limit);
-                const auto closeHint = display ? L"关窗口会先解绑 · 关闭练习窗格或标签会终止" : L"关闭窗口后仍运行 · 重开同一程序可找回";
+                const auto closeHint = display ? L"关窗口会先解绑 · 关闭窗格或标签会终止" : L"关闭窗口后仍运行 · 重开同一程序可找回";
                 const auto hint = busy ? L"请先确认或取消候选词" : closeHint;
-                const auto heading = fmt::format(L"B9  ·  后台终端 {}/{}    {}    {}", ids.size(), limit, reachable ? hint : L"当前无法重新打开，已暂停新建", note);
+                const auto name = powerShell ? L"U2  ·  PowerShell 7" : L"B9  ·  后台终端";
+                const auto heading = fmt::format(L"{} {}/{}    {}    {}", name, ids.size(), limit, reachable ? hint : L"当前无法重新打开，已暂停新建", note);
                 if (window.heading.Text() != heading)
                 {
                     window.heading.Text(heading);
                 }
                 for (auto& row : window.rows)
                 {
-                    const auto pad = find(row.id);
+                    const auto session = find(row.id);
                     const auto snapshot = owner->TryGetSessionSnapshot(row.id);
-                    if (pad == pads.end() || !snapshot || !snapshot->independent || snapshot->independent->generation != row.generation)
+                    if (session == sessions.end() || !snapshot || !snapshot->independent || snapshot->independent->generation != row.generation || snapshot->contentId != session->receipt.contentId)
                     {
                         continue;
                     }
-                    const auto content = owner->TryLookupIndependent(row.id);
-                    if (!content || content.Id() != snapshot->contentId)
-                    {
-                        continue;
-                    }
+                    const auto finished = powerShell && snapshot->independent->finalizedAtMs != 0;
                     const auto mounted = snapshot->independent->presentation == ContentManager::Presentation::Bound;
                     const auto local = mounted && display && display->host.receipt.launch.sessionId == row.id && display->windows[0].page.get() == page;
                     const auto ready = local && display->phase == Manual::Phase::Active;
@@ -480,19 +581,47 @@ namespace winrt::TerminalApp::implementation
                             state = L"已隐藏";
                         }
                     }
-                    const auto text = fmt::format(L"练习 {}   ·   {}   ·   PID {}   {}   / 15 分钟", pad->number, state, snapshot->process.root.pid, content.Core().Title().c_str());
+                    std::wstring text;
+                    if (powerShell)
+                    {
+                        const auto& root = snapshot->process.root;
+                        const auto complete = snapshot->independent->drain == Microsoft::Terminal::TerminalConnection::DrainStatus::Complete;
+                        if (finished)
+                        {
+                            const auto code = root.hasExitCode ? std::to_wstring(root.exitCode) : L"未知";
+                            text = fmt::format(L"PowerShell {}   ·   已结束   ·   PID {}   ·   退出码 {}{}", session->number, root.pid, code, complete ? L"" : L"   ·   输出不完整");
+                        }
+                        else
+                        {
+                            const auto elapsed = (GetTickCount64() - (session->expires - lifetime)) / 1000;
+                            text = fmt::format(L"PowerShell {}   ·   {}   ·   PID {}   T+{}s   / 限时 15 分钟", session->number, state, root.pid, elapsed);
+                        }
+                        row.review.Visibility(finished && complete ? Visibility::Visible : Visibility::Collapsed);
+                        row.review.IsEnabled(!display);
+                        const hstring label{ window.reviewing == row.id ? L"收起末屏" : L"查看末屏" };
+                        if (unbox_value<hstring>(row.review.Content()) != label)
+                        {
+                            row.review.Content(box_value(label));
+                        }
+                        row.remove.Visibility(finished ? Visibility::Visible : Visibility::Collapsed);
+                    }
+                    else if (const auto content = owner->TryLookupIndependent(row.id))
+                    {
+                        text = fmt::format(L"练习 {}   ·   {}   ·   PID {}   {}   / 15 分钟", session->number, state, snapshot->process.root.pid, content.Core().Title().c_str());
+                    }
                     if (row.text.Text() != text)
                     {
                         row.text.Text(text);
                     }
-                    row.show.Visibility(mounted ? Visibility::Collapsed : Visibility::Visible);
+                    row.show.Visibility(mounted || finished ? Visibility::Collapsed : Visibility::Visible);
                     row.show.IsEnabled(!display && page->_tabs.Size() == 1);
-                    row.split.Visibility(mounted ? Visibility::Collapsed : Visibility::Visible);
+                    row.split.Visibility(mounted || finished ? Visibility::Collapsed : Visibility::Visible);
                     row.split.IsEnabled(!display && page->_tabs.Size() == 1 && IndependentSplit::Capture(*page).has_value());
                     row.restore.Visibility(hidden ? Visibility::Visible : Visibility::Collapsed);
                     row.restore.IsEnabled(hidden && !busy);
                     row.detach.Visibility(local ? Visibility::Visible : Visibility::Collapsed);
                     row.detach.IsEnabled(ready && !busy);
+                    row.stop.Visibility(finished ? Visibility::Collapsed : Visibility::Visible);
                     row.stop.IsEnabled(!busy && (!mounted || ready));
                     const hstring label{ confirming == row.id ? L"确认终止" : L"终止" };
                     if (unbox_value<hstring>(row.stop.Content()) != label)
@@ -548,7 +677,7 @@ namespace winrt::TerminalApp::implementation
                     handle(*action);
                 }
                 refresh();
-                if (windows.empty() && pads.empty())
+                if (windows.empty() && sessions.empty())
                 {
                     timer.Stop();
                     timer = nullptr;

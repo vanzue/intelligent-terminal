@@ -42,9 +42,10 @@ a fixed Chinese text commit, not a real IME candidate session. [B8](#try-the-b8-
 provides a separate hands-on Debug fixture for that manual check.
 [B9](#try-the-b9-background-list) keeps several fixed pads in the same owner
 with no visible windows. [U1](12-validation-and-proof.md#u1-one-terminal-in-a-split-or-a-tab)
-places one of those very same pads in a real split or a new tab. These tests
-do not enable a public Attach button,
-general launch or external input.
+places one of those same pads in a real split or a new tab. [U2](#try-the-u2-powershell-session)
+uses the same runtime and presentation path with a real local PowerShell 7
+in its own opt-in Debug layout. These tests do not enable a public Attach
+button, general launch or external input.
 Production resource limits remain open.
 
 **A terminal is independent of its presentation.** Start a shell, a build or
@@ -73,6 +74,42 @@ windowless owner, plus a separate unbound terminal that is not a pane.
 Start with [the terminal and its view](attachable-terminals.md) and
 [agent interaction and scheduling](00-agent-interaction.md). A user showing
 or hiding a worker must not change who receives its result or wake the model.
+
+## Try the U2 PowerShell session
+
+**This is a real local shell, not the B9 text pad or a sandbox.** Use only
+short experiments. The lab stops each session after 15 minutes, allows up to
+three records and displays one 88 × 24 view at a time. It requires PowerShell 7
+and its bundled PSReadLine under the standard Program Files installation.
+No existing shell or installed Terminal is adopted.
+
+From a restored native ARM64 or x64 VS developer PowerShell 7 at the repo root:
+
+```powershell
+$probe = '.\src\cascadia\ut_app\HeadlessContent\Test-ColdBind.ps1'
+$exe = & $probe -PowerShell -StageOnly # add -SkipBuild if binaries are current
+& $exe
+```
+
+1. Choose **新建 PowerShell**. The new shell starts in this layout's `Workspace`
+   directory without opening a view. Choose **分屏打开** beside the guide, or
+   **打开** to use a new tab. Enlarge the window if the split cannot fit.
+2. In the shell, run `$x = 42; $PID`. Hide the pane via its header, then choose
+   **恢复**. Choose **回到后台** and open the same row in the other placement.
+3. Run `Start-Sleep 10; $x++; $x` and close the **window** with X. Reopen
+   **the same executable** with `& $exe`. Run `$PID; $x` in the same row:
+   expect the original PID and 43. Rerunning the staging script creates
+   another layout, not a connection to this one.
+4. Run `exit 37`. After finalization, the row shows the exit code. Choose
+   **查看末屏** for a text-only view of the sealed screen and **移除记录** to
+   release it. The screen is not a restart prompt or complete scrollback.
+   Closing the **pane or tab** or confirming **终止** requests close instead.
+
+The experiment skips user profiles and PSReadLine history saving. It does
+not persist live sessions across owner exit. Stop all sessions before
+removing the layout; keep any files you created in `Workspace`. The
+[automated smoke cases](12-validation-and-proof.md#u2-real-powershell-session)
+use separate disposable directories, never the hands-on executable.
 
 ## Try the B9 background list
 

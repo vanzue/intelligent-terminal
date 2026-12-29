@@ -1,7 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-// B8/B9 only. A fixed console line editor, not a shell. Let the console echo
+// A fixed guide and B8/B9 line editor, not a shell. Let the console echo
 // and edit the line. Never interpret, replay, persist or log its contents.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -22,7 +22,8 @@ int wmain(int argc, wchar_t** argv)
 {
     const std::wstring_view mode = argc == 2 ? argv[1] : L"";
     const auto background = mode == L"background" || mode == L"background-guide";
-    const auto guide = mode == L"guide" || mode == L"background-guide";
+    const auto shellGuide = mode == L"powershell-guide";
+    const auto guide = shellGuide || mode == L"guide" || mode == L"background-guide";
     if (!guide && mode != L"pad" && mode != L"background")
     {
         return 1;
@@ -35,7 +36,19 @@ int wmain(int argc, wchar_t** argv)
     {
         return 2;
     }
-    if (guide && background)
+    if (shellGuide)
+    {
+        SetConsoleTitleW(L"U2 · PowerShell 使用说明");
+        print(output, L"\r\n  U2  /  后台 PowerShell 7\r\n\r\n"
+                      L"  1   点击「新建 PowerShell」，选「分屏打开」或「打开」。\r\n"
+                      L"  2   在 PowerShell 输入  $x = 42  并回车，再试试隐藏和恢复。\r\n"
+                      L"  3   点「回到后台」，换一个位置打开后输入  $PID; $x  核对状态。\r\n"
+                      L"  4   关闭窗口会先解绑。再运行同一个入口，找回原来的会话。\r\n\r\n"
+                      L"  输入 exit 后可查看末屏。关闭窗格或标签会终止对应会话。\r\n"
+                      L"  这是本机真实的 PowerShell，不是沙箱。初始目录为本版的 Workspace。\r\n"
+                      L"  每个会话限时 15 分钟，请勿用它运行重要任务。\r\n");
+    }
+    else if (guide && background)
     {
         SetConsoleTitleW(L"B9 · 后台终端");
         print(output, L"\r\n  B9  /  后台终端实验\r\n\r\n"
