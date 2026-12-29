@@ -39,9 +39,11 @@ the GUI-dependent read side. [TS4c](17-terminal-server.md#ts4c-pane-commands)
 routes pane commands through those same snapshot providers.
 [TS4d](17-terminal-server.md#ts4d-event-routing-and-subscriptions) separates
 page selection, UI dispatch and bounded subscriber delivery. COM no longer
-traverses the GUI. TS5 must demonstrate screen synchronization and measure
-its cost before a process split. A separate executable is neither required
-for M1 nor a substitute for the M2/M3 gates.
+traverses the GUI. [TS5a](17-terminal-server.md#ts5a-a-cross-process-screen-replica)
+tests full and incremental visible grids in a replaceable diagnostic process.
+TS5 still needs production renderer parity, device loss and a measured choice
+of transport before TS6. A separate executable is neither required for M1
+nor a substitute for the M2/M3 gates.
 
 ## M0 — Architecture and feasibility
 

@@ -11,7 +11,9 @@ and WTA use the same protocol; the runtime must also work without WTA.
 route legacy reads, commands and events without looking up GUI objects in COM.
 The content owner and the pane adapter share a [read-only process snapshot](#ts22-read-only-session-lookup).
 The server is not a separate process. B9 demonstrates a living `WindowsTerminal.exe`
-with zero windows, not a surviving server after that process exits. The
+with zero windows, not a surviving server after that process exits.
+[TS5a](#ts5a-a-cross-process-screen-replica) replaces a test viewer across a
+real process boundary while its test owner remains alive. The
 [existing release gates](12-validation-and-proof.md#evidence-required-to-advance)
 still apply. TS numbers distinguish this work from the S1–S10 scenarios.
 
@@ -380,5 +382,87 @@ subscription gets a fresh queue. No subscriber callback runs under the broker
 lock. See the [routing and delivery tests](12-validation-and-proof.md#ts4d-event-routing-and-subscriptions).
 
 This completes the in-process routing change, not a switch to a different
-endpoint or an independent server. The next process-boundary experiment is
-screen synchronization in TS5, not moving the COM registration.
+endpoint or an independent server.
+
+### TS5a: a cross-process screen replica
+
+[Try the read-only counter](README.md#try-the-ts5-screen-replica) ·
+[Checks and measurements](12-validation-and-proof.md#ts5a-cross-process-screen-replica)
+
+```text
+fixed native client ↔ OpenConsole ↔ ConptyConnection ↔ ControlCore / Terminal
+                                                        │ visible sample
+                                     test owner process │
+                                  ──────────────────────┼─────────────────────
+                                        viewer process  │ snapshot or row patch
+                                                        ▼
+                                                 Replica → local DIB
+```
+
+The owner answers terminal queries, parses output and performs reflow even
+when the viewer cannot read or does not exist. The viewer receives neither
+raw VT nor a handle to the connection. It has no parser, input route, or
+command dispatcher. This experiment uses a test host, not the installed
+Terminal, and does not change COM discovery or the existing U5 layouts.
+
+**Capture.** [Capture](../../../src/cascadia/TerminalCore/Screen/Capture.h)
+copies `Terminal::GetViewport()` and the active text buffer under one read
+lock, not the application viewport returned by `GetBufferAndViewport()`.
+The latter can be several rows below a user reading history. The sample
+contains only visible rows. Cursor coordinates remain buffer-relative, so
+a cursor below the visible window is not painted on the last visible row.
+Selection is clipped to that window. Synchronized output defers publication
+until reset or the existing deadline. An unsupported visible image or an
+over-budget sample leaves the caller's last image intact.
+
+The [value model](../../../src/cascadia/TerminalCore/Screen/Frame.h) keeps
+UTF-16 cluster ends, continuation cells, padding, wrap flags, line rendition,
+attribute runs, resolved foreground/background/underline colors, selection and
+cursor style. The owner resolves palette changes even if no text changed.
+`e` plus a combining acute and `中` occupy three code units and three cells,
+but the exclusive ends are `2,3,3`, not `1,2,3`. A reader cannot reconstruct
+cell boundaries by counting characters or re-measuring them in its own font.
+No hyperlink targets, scrollback archive, search results, soft fonts, images
+or composition buffers are transferred. A live sample is not a sealed
+[final screen](10-headless-rendering.md#finalization-barrier).
+
+**Ordering and repair.** The [prototype codec](../../../src/cascadia/TerminalCore/Screen/Replica.h)
+is private and versioned. It writes fixed-width little-endian fields, not C++
+object layouts. Each stream has an expected session and presentation
+generation. A new viewer is given a new stream; its first accepted frame must
+be complete. Wire revisions count published observations, not PTY reads,
+parser mutations or application commands.
+
+- Base zero replaces the whole screen. A size or primary/alternate switch
+  requires a snapshot. Otherwise send complete changed rows in increasing
+  index order, plus current viewport and cursor metadata. Cursor-only changes
+  need no rows. An unchanged sample normally produces no packet.
+- Accept a patch only against its exact base. On a gap, retain the last good
+  screen and require a full refresh at least as new as the gap. Neither an
+  old snapshot nor the belated missing patch can roll the display backwards.
+  A wrong session or generation cannot supply even a full refresh.
+- Validate the complete packet and the size of the **merged** image before
+  committing any changes. The prototype allows at most 512 × 256 cells,
+  524,288 UTF-16 units in aggregate, 32,767 per line, and 4 MiB per packet.
+  These are experiment bounds, not product admission limits.
+- One pending sample can replace another **before** numbering. A frame
+  already handed to the consumer cannot be overwritten. Comparison, encoding,
+  publication, acknowledgement and drawing all happen outside the terminal
+  lock. This iteration still samples every visible row; sparse wire traffic
+  does not imply sparse work in the parser's critical section.
+
+**Test transport.** An [anonymous single slot](../../../src/cascadia/UnitTests_Control/ScreenReplica/Transport.h)
+and events are inherited by one [viewer](../../../src/cascadia/UnitTests_Control/ScreenReplica/Viewer.cpp).
+The test can ask for a canonical full image back to check every byte. Normal
+measurement and demonstration frames get an acknowledgement only. A quiet
+terminal is not a disconnect. Stopping the viewer never closes a session by
+itself: the demo owner decides whether to replace the viewer or end the test.
+The generation values in this fixture are controlled by the test owner, not
+new public binding handles.
+
+**Still open.** The GDI diagnostic surface is not Atlas. Recreating a DIB
+from retained rows does not test DXGI device removal, GPU recovery, font
+fallback parity, graphics, IME or physical input. TS5 must still measure
+lock time and contention under sustained real workloads, test a production
+renderer client and compare transport choices before deciding whether to
+move any owner into `TerminalServer.exe`.

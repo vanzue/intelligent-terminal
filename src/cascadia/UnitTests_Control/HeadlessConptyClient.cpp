@@ -385,9 +385,55 @@ static int run(const std::filesystem::path& self, std::wstring_view role)
     return writeAll(output, "\x1b[2J\x1b[H\xe4") && writeAll(output, tail) ? 0 : 9;
 }
 
+// Fixed, time-bounded workload for the read-only screen replica demo. This
+// client has no IPC to the viewer. It only writes to its own console.
+static int screenDemo()
+{
+    const auto output = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!SetConsoleMode(output, ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING | ENABLE_WRAP_AT_EOL_OUTPUT))
+    {
+        return 80;
+    }
+    const auto emit = [&](std::wstring_view text) {
+        DWORD written{};
+        return WriteConsoleW(output, text.data(), static_cast<DWORD>(text.size()), &written, nullptr) && written == text.size();
+    };
+    if (!emit(L"\x1b[?25l\x1b[48;2;10;17;29m\x1b[2J\x1b[2;5H\x1b[38;2;87;215;201mINTELLIGENT TERMINAL    /    TS5"
+              L"\x1b[4;5H\x1b[38;2;235;241;253mThe program and the screen live in different processes."
+              L"\x1b[6;5H\x1b[38;2;153;175;211mConPTY application PID    " +
+              std::to_wstring(GetCurrentProcessId()) +
+              L"\x1b[8;5HUTF-16 cells              \x1b[38;2;235;241;253m\u4e2d\u6587  /  e\u0301  /  \u7ec8\u7aef\u5c4f\u5e55\u540c\u6b65"
+              L"\x1b[16;5H\x1b[38;2;153;175;211mSPACE   Freeze this view. The counter keeps running in the owner."
+              L"\x1b[18;5HD       Miss a revision. Watch the gap and snapshot counts above."
+              L"\x1b[20;5HR       Reopen in a new viewer process. Compare the PIDs and tick."
+              L"\x1b[22;5HESC     Close the demo. Automatic stop after two minutes."))
+    {
+        return 81;
+    }
+    const auto start = GetTickCount64();
+    while (GetTickCount64() - start < 120000)
+    {
+        const auto elapsed = GetTickCount64() - start;
+        const auto tick = elapsed / 50;
+        const auto length = static_cast<size_t>(tick % 73);
+        const auto line = L"\x1b[11;5H\x1b[38;2;250;197;112mLIVE     tick " + std::to_wstring(tick) + L"         elapsed " + std::to_wstring(elapsed / 1000) +
+                          L" s   \x1b[13;5H\x1b[38;2;87;215;201m" + std::wstring(length, L'=') + L">\x1b[38;2;58;77;105m" + std::wstring(72 - length, L'-');
+        if (!emit(line))
+        {
+            return 82;
+        }
+        Sleep(50);
+    }
+    return 0;
+}
+
 int wmain(int argc, wchar_t** argv)
 {
     const std::wstring_view role = argc >= 2 ? argv[1] : L"";
+    if (role == L"screen demo")
+    {
+        return screenDemo();
+    }
     if (role == L"fast exit")
     {
         return 37;

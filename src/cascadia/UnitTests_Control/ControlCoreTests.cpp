@@ -10,6 +10,8 @@
 #include "../TerminalControl/ControlCore.h"
 #include "../TerminalControl/HeadlessVtQueue.h"
 #include "../TerminalControl/HeadlessControl.h"
+#include "../TerminalCore/Screen/Capture.h"
+#include "ScreenReplica/Transport.h"
 #include "MockControlSettings.h"
 #include "MockConnection.h"
 #include "../../inc/TestUtils.h"
@@ -267,6 +269,8 @@ namespace ControlUnitTests
         TEST_METHOD(NativeConptyRootExit);
         TEST_METHOD(NativeConptyCancel);
         TEST_METHOD(NativeConptyDrainDeadline);
+        TEST_METHOD(ScreenStreamConpty);
+        TEST_METHOD(ShowScreenReplica);
         enum class NativeCase
         {
             RoundTrip,
@@ -2301,12 +2305,16 @@ namespace ControlUnitTests
         }
     }
 
-    static winrt::Windows::Foundation::Collections::ValueSet nativeLaunch(const std::filesystem::path& directory, const hstring& role)
+    static winrt::Windows::Foundation::Collections::ValueSet nativeLaunch(const std::filesystem::path& directory, const hstring& role, const std::wstring& barrier = {})
     {
         using winrt::Windows::Foundation::PropertyValue;
         const auto client = directory / L"HeadlessConptyClient.exe";
         const hstring arguments[]{ role, L"", L"a b", L"\u4e2d\u6587", L"a\"b", LR"(C:\dir with space\)", LR"(slash\\\"quote)", L"%SystemRoot%", L"one;two", L"\t" };
-        const hstring environment[]{ L"GRID_PROBE=120x40", L"GRID_LITERAL=%SystemRoot%", L"GRID_EMPTY=", L"tmp" };
+        std::vector<hstring> environment{ L"GRID_PROBE=120x40", L"GRID_LITERAL=%SystemRoot%", L"GRID_EMPTY=", L"tmp" };
+        if (!barrier.empty())
+        {
+            environment.emplace_back(L"GRID_OWNER_BARRIER=" + barrier);
+        }
         const winrt::Windows::Foundation::Collections::ValueSet launch;
         launch.Insert(L"applicationOutputOnly", winrt::box_value(true));
         launch.Insert(L"nativeExecutable", winrt::box_value(hstring{ client.c_str() }));
@@ -2317,6 +2325,225 @@ namespace ControlUnitTests
         launch.Insert(L"initialRows", winrt::box_value(24u));
         launch.Insert(L"initialCols", winrt::box_value(80u));
         return launch;
+    }
+
+    void ControlCoreTests::ScreenStreamConpty()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:0:45")
+        END_TEST_METHOD_PROPERTIES()
+        namespace S = ::Microsoft::Terminal::ScreenSync;
+        using namespace TerminalConnection;
+        const auto directory = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(wil::GetModuleInstanceHandle()) }.parent_path();
+        const auto barrier = Utils::GuidToPlainString(Utils::CreateGuid());
+        const auto prefix = L"Local\\WT.Grid." + barrier;
+        wil::unique_event ack, resume;
+        ack.create(wil::EventOptions::None, (prefix + L".ack").c_str());
+        resume.create(wil::EventOptions::None, (prefix + L".resume").c_str());
+        const ConptyConnection connection;
+        connection.Initialize(nativeLaunch(directory, L"reflow fixture", barrier));
+        const auto id = connection.SessionId();
+        const S::Stream stream{ std::bit_cast<std::array<uint8_t, 16>>(id), 2 };
+        ScreenLab::Transport viewer{ directory, stream };
+        S::Publisher source{ stream };
+        S::Replica reference{ stream };
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(20);
+        const auto budget = winrt::make_self<RecordingBudget>();
+        budget->limit = 12800; // 7,200 resident cells plus the new 3,600 + 2,000 pair.
+        const auto token = budget.as<::IUnknown>();
+        VERIFY_SUCCEEDED(connection.as<::Microsoft::Terminal::IHeadlessLifetime>()->RetainReservation(token.get()));
+        const auto core = winrt::make_self<Control::implementation::ControlCore>(*settings, *settings, connection);
+        VERIFY_SUCCEEDED(core->RetainReservation(token.get()));
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+        wil::shared_event ended;
+        ended.create();
+        const auto state = connection.StateChanged(winrt::auto_revoke, [ended](const auto& sender, auto&&) {
+            if (sender.State() >= ConnectionState::Closed)
+            {
+                ended.SetEvent();
+            }
+        });
+        auto cleanup = wil::scope_exit([&]() noexcept {
+            resume.SetEvent();
+            core->Close();
+        });
+        const auto capture = [&] {
+            S::Image image;
+            VERIFY_ARE_EQUAL(S_OK, S::Capture(*core->_terminal, image));
+            return image;
+        };
+        connection.Start();
+        wil::unique_handle root;
+        VERIFY_SUCCEEDED(connection.as<IConptyLaunch>()->DuplicateRootProcess(root.addressof()));
+        VERIFY_IS_TRUE(ack.wait(8000)); // The application consumed its first cursor reply.
+        const auto first = source.next(capture());
+        VERIFY_IS_TRUE(source.current().lines.at(2).text.substr(4, 5) == L"ABxyE");
+        viewer.park(first);
+        resume.SetEvent();
+        VERIFY_IS_TRUE(ack.wait(8000)); // Second reply while the viewer is still parked.
+        auto later = capture();
+        VERIFY_IS_TRUE(later.lines.at(3).text.substr(5, 5) == L"NEW42" && later.view.cursor.x == 89);
+        VERIFY_IS_TRUE(viewer.release() == S::Result::Applied && reference.apply(first.bytes) == S::Result::Applied);
+        VERIFY_IS_TRUE(viewer.equals(reference) && reference.current() == source.current());
+        const auto patch = source.next(std::move(later));
+        VERIFY_IS_TRUE(patch.base == 1 && patch.changed == 2);
+        VERIFY_IS_TRUE(viewer.send(patch.bytes) == S::Result::Applied && reference.apply(patch.bytes) == S::Result::Applied);
+        VERIFY_IS_TRUE(viewer.equals(reference) && reference.current() == source.current());
+        VERIFY_IS_TRUE(viewer.stop());
+
+        // No viewer exists during resize. Reuse the real B4 application
+        // barrier (OS size, then CPR) rather than treating a signal as an ack.
+        VERIFY_ARE_EQUAL(S_OK, core->ResizeGrid(80, 25));
+        VERIFY_ARE_EQUAL(12800ull, budget->peak);
+        VERIFY_ARE_EQUAL(5600ull, budget->cells);
+        resume.SetEvent();
+        VERIFY_IS_TRUE(ack.wait(8000));
+        resume.SetEvent();
+        VERIFY_IS_TRUE(ack.wait(8000));
+        const S::Stream next{ stream.session, 4 };
+        ScreenLab::Transport replacement{ directory, next };
+        S::Replica restored{ next };
+        S::Publisher rebound{ next };
+        VERIFY_IS_TRUE(replacement.send(first.bytes) == S::Result::OtherStream);
+        const auto show = [&] {
+            const auto update = rebound.next(capture());
+            VERIFY_IS_TRUE(restored.apply(update.bytes) == S::Result::Applied && replacement.send(update.bytes) == S::Result::Applied);
+            VERIFY_IS_TRUE(replacement.equals(restored) && restored.current() == rebound.current());
+        };
+        show();
+        const auto& picture = restored.current();
+        VERIFY_IS_TRUE(picture.view.columns == 80 && picture.view.rows == 25 && picture.view.cursor.x == 9 && picture.view.cursor.y - picture.view.top == 6);
+        VERIFY_IS_TRUE(picture.lines[5].wrapped && picture.lines[6].text.substr(5, 5) == L"WRAP5");
+        VERIFY_IS_TRUE(core->Connection().SessionId() == id && GetProcessId(root.get()) == SessionProcess::Read(connection).root.pid);
+        VERIFY_ARE_EQUAL(DWORD{ WAIT_TIMEOUT }, WaitForSingleObject(root.get(), 0));
+        VERIFY_IS_FALSE(static_cast<bool>(core->_renderEngine));
+        resume.SetEvent();
+        VERIFY_IS_TRUE(ended.wait(10000));
+        VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::Complete && core->FinalizedAtMs());
+        VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 5000));
+        DWORD code{};
+        VERIFY_WIN32_BOOL_SUCCEEDED(GetExitCodeProcess(root.get(), &code));
+        VERIFY_ARE_EQUAL(0u, code);
+        show();
+        VERIFY_IS_TRUE(picture.lines[0].text.starts_with(L"\u4e2dEND-42") && picture.lines[0].glyph(1).empty());
+        core->Close();
+        cleanup.release();
+        VERIFY_IS_TRUE(replacement.send({}, ScreenLab::Request::Repaint) == S::Result::Applied && replacement.equals(restored));
+        VERIFY_IS_TRUE(replacement.stop());
+        Log::Comment(fmt::format(L"TS5 live owner={} app={} viewers={}/{} session={} bytes={}/{} reflow=120x40->80x25 cursor=9,6 final=END-42", GetCurrentProcessId(), GetProcessId(root.get()), viewer.pid(), replacement.pid(), winrt::to_hstring(id).c_str(), first.bytes.size(), patch.bytes.size()).c_str());
+    }
+
+    void ControlCoreTests::ShowScreenReplica()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:2:30")
+        END_TEST_METHOD_PROPERTIES()
+        namespace S = ::Microsoft::Terminal::ScreenSync;
+        const auto directory = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(wil::GetModuleInstanceHandle()) }.parent_path();
+        const TerminalConnection::ConptyConnection connection;
+        connection.Initialize(nativeLaunch(directory, L"screen demo"));
+        const auto id = connection.SessionId();
+        const auto smoke = std::filesystem::is_regular_file(directory / L".screen-replica-smoke");
+        const auto settings = winrt::make_self<MockControlSettings>();
+        const auto core = winrt::make_self<Control::implementation::ControlCore>(*settings, *settings, connection);
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 96, 24 }));
+        auto cleanup = wil::scope_exit([&]() noexcept { core->Close(); });
+        connection.Start();
+        wil::unique_handle root;
+        VERIFY_SUCCEEDED(connection.as<TerminalConnection::IConptyLaunch>()->DuplicateRootProcess(root.addressof()));
+        const auto started = GetTickCount64();
+        uint64_t minimumTick{};
+        DWORD previousViewer{};
+        for (uint64_t generation = 2;; generation += 2)
+        {
+            // No viewer is alive during this barrier. Wait for the same
+            // application's counter to advance, never start another client.
+            const auto deadline = GetTickCount64() + 10000;
+            const auto capture = [&](S::Image& image, uint64_t& tick) {
+                const auto hr = S::Capture(*core->_terminal, image);
+                THROW_IF_FAILED(hr);
+                if (hr == S_FALSE)
+                {
+                    return false;
+                }
+                const auto& line = image.lines.at(10).text;
+                const auto marker = line.find(L"tick ");
+                if (marker == std::wstring::npos || line.find(L"elapsed ") == std::wstring::npos)
+                {
+                    return false;
+                }
+                tick = std::wcstoull(line.c_str() + marker + 5, nullptr, 10);
+                return tick >= minimumTick;
+            };
+            S::Image image;
+            uint64_t tick{};
+            while (!capture(image, tick))
+            {
+                THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_TIMEOUT), GetTickCount64() >= deadline);
+                THROW_HR_IF(E_ABORT, WaitForSingleObject(root.get(), 16) != WAIT_TIMEOUT);
+            }
+            const auto firstTick = tick;
+            const S::Stream stream{ std::bit_cast<std::array<uint8_t, 16>>(id), generation };
+            ScreenLab::Transport viewer{ directory, stream, smoke ? ScreenLab::Presentation::Smoke : ScreenLab::Presentation::Manual };
+            S::Publisher publisher{ stream };
+            VERIFY_IS_TRUE(viewer.pid() != previousViewer && connection.SessionId() == id && GetProcessId(root.get()) == TerminalConnection::SessionProcess::Read(connection).root.pid);
+            bool repair{};
+            unsigned gaps{}, dropped{};
+            for (;;)
+            {
+                THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_TIMEOUT), GetTickCount64() - started >= (smoke ? 20000ull : 130000ull));
+                const auto packet = publisher.next(std::move(image), repair);
+                if (!packet.bytes.empty())
+                {
+                    try
+                    {
+                        const auto status = viewer.send(packet.bytes, ScreenLab::Request::Present);
+                        THROW_HR_IF(E_FAIL, status == S::Result::Invalid || status == S::Result::OtherStream);
+                        repair = status == S::Result::NeedSnapshot;
+                        gaps += repair;
+                        dropped += status == S::Result::Late;
+                    }
+                    catch (...)
+                    {
+                        if (WaitForSingleObject(viewer.process(), 0) != WAIT_OBJECT_0)
+                        {
+                            throw;
+                        }
+                        break;
+                    }
+                }
+                while (WaitForSingleObject(viewer.process(), 16) == WAIT_TIMEOUT && WaitForSingleObject(root.get(), 0) == WAIT_TIMEOUT && !capture(image, tick))
+                {
+                    THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_TIMEOUT), GetTickCount64() - started >= (smoke ? 20000ull : 130000ull));
+                }
+                if (WaitForSingleObject(viewer.process(), 0) != WAIT_TIMEOUT || WaitForSingleObject(root.get(), 0) != WAIT_TIMEOUT)
+                {
+                    break;
+                }
+            }
+            const auto replace = viewer.replacementRequested();
+            Log::Comment(fmt::format(L"TS5 demo owner={} app={} viewer={} session={} binding={} ticks={}->{} revisions={} skipped={} repairs={}", GetCurrentProcessId(), GetProcessId(root.get()), viewer.pid(), winrt::to_hstring(id).c_str(), generation, firstTick, tick, publisher.revision(), dropped, gaps).c_str());
+            if (smoke)
+            {
+                VERIFY_IS_TRUE(generation == 2 ? (replace && dropped == 4 && gaps == 2) : (generation == 4 && !replace && !dropped && !gaps));
+                VERIFY_IS_TRUE(tick > firstTick && viewer.revision() == publisher.revision());
+            }
+            if (!replace)
+            {
+                VERIFY_IS_TRUE(viewer.stop());
+                break;
+            }
+            minimumTick = tick + 1;
+            previousViewer = viewer.pid();
+        }
+        core->Close();
+        cleanup.release();
+        VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 6000));
     }
 
     void ControlCoreTests::NativeConptyProjectedGrid()

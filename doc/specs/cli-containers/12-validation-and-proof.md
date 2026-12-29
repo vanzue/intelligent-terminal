@@ -2267,3 +2267,118 @@ an independent-server recovery test.
 | Routing and delivery tests | `PaneStatusTests.cpp` `df92175e6`, `ProtocolEvents.Tests.cpp` `608cdf014`, `ProtocolEvents.Tests.targets` `8f6f63907` |
 | Focus | `TerminalFocus.h` `8ebef08ac`, `TermControl.cpp` `7f76514b3`, `Pane.cpp` `b74d1a0e2` |
 | Session fixture | `Tab.h` `f94a2bb3d`, `ColdBindSessions.h` `134ed2c09`, `Test-ColdBind.ps1` `5d297e6dd`, `Test-HeadlessPreview.ps1` `7e68da493` |
+
+### TS5a cross-process screen replica
+
+[Scope and contract](17-terminal-server.md#ts5a-a-cross-process-screen-replica) ·
+[Hands-on demo](README.md#try-the-ts5-screen-replica)
+
+Use native VS developer PowerShell 7 on Windows ARM64 or x64. The
+[driver](../../../src/cascadia/UnitTests_Control/Run-ScreenReplica.ps1) builds
+the Debug owner and tests, then stages the real ConPTY host, fixed workload,
+and a separately compiled `/O2` Windows SDK viewer in a fresh directory.
+The viewer does not link Terminal Core, Terminal Control or WTA. Do not use
+`-StageOnly` for automated testing. The regular suite does not open windows.
+
+```powershell
+$lab = '.\src\cascadia\UnitTests_Control\Run-ScreenReplica.ps1'
+& $lab
+& $lab -SkipBuild -Repeat 3
+& $lab -SkipBuild -DemoSmoke -Repeat 3 # two disposable viewer windows per case
+```
+
+**In memory.** Twelve [TAEF cases](../../../src/cascadia/UnitTests_Control/ScreenReplicaTests.cpp)
+include an independent cell oracle. It reads `GlyphAt`, `DbcsAttrAt` and
+`GetAttrByColumn`, not the producer's offsets or encoded runs. Compare the
+replica after each of 150 parser fragments, including overwrites on wide
+trailers. Cover combining marks, surrogate pairs, CJK, line rendition, padded
+wrap, palette-only changes, selection, cursor-only updates, a scrolled view,
+primary/alternate switches, reflow and synchronized output expiry. Reject a
+visible SIXEL rather than claiming that the text sample contains the image.
+
+Check all truncation points of a multi-row patch, duplicate row numbers,
+invalid style and glyph boundaries, incompatible geometry, stale identity,
+old full frames and the aggregate size of an updated image. On failure the
+previous screen must still serialize identically, including cursor metadata.
+The maximum-size case uses 512 × 256 cells, one style per cell and four UTF-16
+units per cell. One additional code unit must fail without spending a revision.
+
+**Across a process boundary.** For correctness checks, compare the viewer's
+full readback against the local replica and independently compare that replica
+against the owner. The application never supplies an output log to replay.
+
+- A deliberately omitted revision 3 makes revision 4 request a snapshot.
+  Late revision 3 cannot repair the gap. Revision 5 repairs it without new
+  application output. Recreate the viewer's DIB from its retained rows and
+  compare all pixels to a non-uniform pre-loss raster. This is not a GPU
+  device-loss test.
+- Park the consumer before it reads a frame, generate 128 further samples
+  and require 127 replacements of one pending observation. Drain the original
+  frame and then a contiguous one-row patch to the latest sample. A replacement
+  process must reject the old binding. Exchange the largest legal 3,672,901-byte
+  frame in both directions in the bounded slot.
+- [ScreenStreamConpty](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp)
+  uses the existing [B4 client](../../../src/cascadia/UnitTests_Control/HeadlessConptyClient.cpp).
+  While the viewer is parked, the client must receive a second cursor reply
+  and produce `NEW42`. Release the first frame, then send the two changed rows.
+  Stop the viewer, reflow 120 × 40 to 80 × 25 with no viewer and require both
+  the client's OS-size check and its cursor reply. A fresh viewer must recover
+  `WRAP5` at the new position and cursor `(9,6)` on the same session and PID.
+  After the final burst and parser drain require `中END-42` and an empty trailer
+  slice for `中`. Release the core and repaint from the viewer's copy.
+- The initial resize test hit `ERROR_NOT_ENOUGH_QUOTA` with a 12,000-cell
+  test reservation. The corrected fixture reserves and checks exactly 12,800
+  at peak (7,200 old primary + 3,600 new primary + 2,000 alternate), then
+  5,600 resident. The runtime limit and the resize path are unchanged.
+- `-DemoSmoke` uses the viewer's own display actions after real `WM_PAINT`
+  blits, without global input. Pause for three publications, resume, drop one
+  more, and require two repairs. The first viewer exits before another counter
+  tick is observed. Only then may generation 4 open and display a new snapshot.
+  The owner checks that the application and connection never changed.
+
+**ARM64 results.** The final run passed 264 TAEF executions: the previous
+237 checks, 12 new in-memory tests, four passes each of the three isolated
+transport/ConPTY/cost tests and three visual smoke runs. All 33 in-process
+COM callback checks also passed. Test layouts were reclaimed. In one visual
+run owner PID 69260 and application PID 75516 retained session
+`a6484d52-c85e-4afe-9738-223967ed82ed` as viewer PID 30368 (ticks 0–11)
+was replaced by PID 58392 (ticks 12–16). The three visual runs together
+intentionally discarded 12 publications and verified six repairs.
+
+**Cost sample.** Four fresh Debug test hosts, each with an optimized viewer,
+ran 120 updates per mode against a populated 120 × 40 text grid. The sparse
+and forced modes perform the same six-digit update to one row. Dense changes
+all 40 rows. The table shows the range of the four per-run p95s in microseconds,
+not a sum of percentiles. Total is from the beginning of capture to the
+acknowledgement after apply. It excludes VT generation/parsing, full-image
+readback, drawing and monitor presentation. Bytes are the encoded screen
+payload, not the reserved mapping or synchronization traffic.
+
+| Update | Bytes/frame | Capture µs | Encode µs | Apply µs | Total µs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cursor only | 69 | 385–393 | 79–82 | 1 | 504–527 |
+| One changed row | 334 | 379–386 | 81–85 | 5–6 | 505–527 |
+| Force full on one changed row | 10,669 | 379–391 | 130–135 | 25–26 | 573–600 |
+| All rows changed | 10,669 | 377–385 | 138–140 | 21–22 | 585–594 |
+
+The single-row payload fell **96.9%**, but the total latency did not fall by
+that fraction. An earlier three-run sample took 703–730 µs p95 to capture a
+sparse frame. Using one offset lookup per cell instead of separate offset
+and trailer queries reduced that cost; the per-cell oracle still agreed.
+Capture still dominates. In the final sparse runs the owner used 1.70–1.76
+million cycles per frame and the viewer 81–97 thousand. End-of-mode private
+usage was 6,496–6,504 KiB and 1,268–1,276 KiB respectively. These process
+samples include the test harness and exclude shared pages. Process CPU time
+was too coarse for some viewer runs; zero clock ticks do not mean zero work.
+This is not a Release throughput, GPU or multi-client capacity result.
+
+**Separate Atlas check, not passed:** two additional `-Focus -Reflow` probes
+returned `DXGI_STATUS_OCCLUDED` (`0x087A0001`) at the first presentation,
+before any input or focus report. Both disposable layouts were reclaimed.
+Repeat on a visible desktop; a successful TS5 GDI blit cannot qualify Atlas.
+
+| TS5a component | Source blobs over TS4d |
+| --- | --- |
+| Capture and replica | `Capture.h` `2b9caac5c`, `Frame.h` `668ac1067`, `Replica.h` `ac82cd7ab` |
+| Test channel and client | `Channel.h` `94db093d2`, `Transport.h` `0e7cd5eb8`, `Viewer.cpp` `46cd79abb` |
+| Fixtures | `Run-ScreenReplica.ps1` `fe6f97343`, `HeadlessConptyClient.cpp` `05f737a99`, `ControlCoreTests.cpp` `5ef464cc3`, `ScreenReplicaTests.cpp` `1180360a5`, `Control.UnitTests.vcxproj` `836c3e96b` |
