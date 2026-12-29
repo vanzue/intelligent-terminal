@@ -12,6 +12,9 @@
 #include "SessionProcess.h"
 #include "../inc/HeadlessLifetime.h"
 #include "ITerminalHandoff.h"
+#ifdef WT_TEST_COLD_BIND
+struct ColdBindTrace;
+#endif
 
 #include <til/env.h>
 #include <til/ticket_lock.h>
@@ -23,6 +26,9 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
     private:
         // final_release runs asynchronously. Release this last, not at Closed.
         winrt::com_ptr<::IUnknown> _reservation;
+#ifdef WT_TEST_COLD_BIND
+        ColdBindTrace* _observations{};
+#endif
 
     public:
         explicit ConptyConnection();

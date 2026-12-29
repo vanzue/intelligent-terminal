@@ -1736,7 +1736,7 @@ termination, arbitrary shell adoption or the G2/G3 gates.
 its bundled PSReadLine. Each layout starts with a static guide, not a shell.
 The [workload](01-launch.md#separate-fixed-powershell-workload-u2) starts only
 on **新建 PowerShell**. It uses the U1 owner, grid, binding and split adapter,
-not a second execution manager. The [hands-on directory](README.md#try-the-u4-powershell-session)
+not a second execution manager. The [hands-on directory](README.md#try-the-u5-powershell-sessions)
 is never the test target.
 
 ```powershell
@@ -1972,3 +1972,71 @@ qualify a separate server process.
 | Directory and adapter | `PaneDirectory.h` `936d8ecbb`, `PaneStatus.h` `99c39d0ba`, `ProtocolPageSource.h` `f6ba1d1ca`, `TerminalPage.Protocol.cpp` `285b4a1fc` |
 | Integration | `TerminalProtocolComServer.cpp` `87a93d887`, `TerminalProtocolComServer.h` `625b25100`, `WindowEmperor.cpp` `508548779` |
 | Tests | `ColdBindSessions.h` `c8934ea21`, `PaneStatusTests.cpp` `5267833f9` |
+
+### U5 concurrent shell views
+
+**Scope:** native ARM64 Debug, Windows 11, one isolated PowerShell lab per
+run. Use the [manual entry](README.md#try-the-u5-powershell-sessions) or run
+`Test-ColdBind.ps1 -PowerShellSmoke` from a native developer shell. The
+[concurrency driver](../../../src/cascadia/ut_app/HeadlessContent/ColdBindConcurrentSmoke.ps1)
+addresses each test control by owner, HWND and session. It never chooses
+the first visible shell when two match. Only fixed smoke input and the
+fixture's own processes and windows participate.
+
+- **OwnerBoundPeerSplit.** Start two real, silent clients. Reject the wrong
+  tab, a different incarnation of the same window number, a different leaf,
+  an anchor detached before commit and a stale generation after reattachment.
+  Permit the refreshed split. Reject another binding of the same terminal.
+  Close the anchor and require the peer to resolve until explicitly closed.
+  Both reservations must be refunded. The initial test caught a valid claim
+  returning `ERROR_RETRY`: ordinary registration sequences are zero for
+  managed content. Use the verified peer binding generation instead.
+- **PowerShellPeerSplit.** Open A in a tab and B in a split beside it. Both
+  are at generation 2 but have different callback cookies, controls, content
+  IDs, PIDs and shell-generated runspace markers. Park A after resize signal
+  submission. Require B's matching Atlas geometry **and** its own console
+  acknowledgement before releasing A. Hide and restore A, close the only
+  window with two unfinished Chinese inputs, then reopen with B as the root.
+  Finish each line in the correct runspace, and check that neither transcript
+  contains the other's marker. Detach B via its header without closing A.
+  Detach promoted A from the native tab menu. Reopen both, let A exit with
+  code 37 and inspect and remove its final grid while B stays connected.
+- **PowerShellParallelTabs.** Use the native + three times. Reject a fourth
+  record without starting a guide. Switch via **定位**, checking the original
+  shell prompt and distinct tab IDs. Terminate an inactive tab and confirm
+  the other two keep their bindings. Close and reopen with both unbound.
+- **PowerShellParallelWindows.** Open a second window in the same owner.
+  A stop confirmation must not appear there or survive a new binding. Check
+  the remote rows have no second attachment or detach action. Close the
+  first window, verify the other binding did not change, then move A beside
+  B. Closing root B must leave the promoted A alive and interactive.
+
+U5 supersedes the U2/U4 **global** single-view assertions, not the limit of
+one binding per terminal. The fixed B9 pad still offers one view at a time.
+The lab continues to admit at most three records for 15 minutes each. No
+existing unmanaged console is converted. Real IME composition, arbitrary
+workloads and long-duration multi-renderer capacity remain separate checks.
+
+An early restore run returned to a prompt but never saw the unsubmitted
+line. The list was recalculating a split hint even without a background row,
+changing the measured panel height. The input fixture could also discard a
+click admitted on a matching frame when the next tick observed a redraw.
+Avoid that layout change and keep the original identity and focus checks at
+delivery. The test still requires the actual Chinese line and cursor column
+18; it does not retry input.
+
+The ARM64 Debug build passed 207 TAEF cases (including 26 owner cases) and
+the native `wtcli` mocks. All 11 shell cases passed together. In one peer
+run the two independent clients started at the same generation and showed
+a 66 × 23 split each. B acknowledged 56 × 19 while A was still parked. A
+separate run moved PID 59792 between two HWNDs of owner 19396 without
+changing B's binding or restarting either shell.
+
+| U5 component | Source blobs over TS4a |
+| --- | --- |
+| Ownership | `ContentManager.cpp` `5442e02af`, `ContentManager.h` `ee768c2e5`, `HeadlessContentTests.cpp` `a6a8867e9` |
+| Layout | `IndependentPaneContent.h` `a9af5ef1e`, `IndependentSplit.h` `b640720ad`, `Tab.cpp` `f04f3bcd2`, `TerminalPage.cpp` `9b6a950cd` |
+| Transport and control | `ConptyConnection.cpp` `6ecb23b49`, `ConptyConnection.h` `5901565c9`, `ControlCore.cpp` `82aa5cef3`, `ControlCore.h` `7fd209f86`, `TermControl.cpp` `ac52c2a32`, `TermControl.h` `118941f9e` |
+| Frame | `AtlasEngine.h` `f2dd91cb5`, `AtlasEngine.r.cpp` `7124096da`, `ColdBindTrace.h` `a8c26ad19` |
+| Shell | `ColdBindBackground.h` `68e5175ad`, `ColdBindHost.h` `a470bed5b`, `ColdBindManual.h` `8a70afa04`, `ColdBindPad.cpp` `b048b4c8f`, `ColdBindShellView.h` `058a13b29` |
+| Tests | `ColdBindConcurrentSmoke.ps1` `0791ffb55`, `ColdBindForegroundSmoke.ps1` `5f725d833`, `ColdBindShellSmoke.ps1` `2792f843e`, `Test-ColdBind.ps1` `7bb0f9a6c`, `Test-HeadlessPreview.ps1` `1515d91e6` |

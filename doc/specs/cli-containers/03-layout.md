@@ -58,9 +58,11 @@ A fresh lookup of `2` after approval is **not** revalidation.
 
 [U4](12-validation-and-proof.md#u4-native-entry-and-detach) admits a right
 split beside the selected ordinary terminal in a visible non-zoomed tree.
-Exclude hidden panes, agents including stashed helpers, group retention,
-content transfers and trees that already have an independent leaf. This
-is placement beside ordinary terminals, not adoption of those connections.
+[U5](12-validation-and-proof.md#u5-concurrent-shell-views) also accepts an
+already mounted shell as the anchor. Exclude hidden panes, agents including
+stashed helpers, group retention, content transfers and views still awaiting
+their first frame. This is placement beside existing terminals, not adoption
+of unmanaged connections.
 
 [Capture](../../../src/cascadia/TerminalApp/IndependentSplit.h) records the
 tab and selected anchor, a preorder sequence of weak pane identities, branch
@@ -70,6 +72,14 @@ whole tab. After staging, the only permitted difference is the selected leaf
 becoming a vertical split with the original terminal first and the new host
 second. If verification fails, remove only that host. Do not reconstruct the
 other terminals or fall back to the newly focused pane.
+
+For a managed anchor, compare the exact window witness, tab, leaf GUID,
+content ID, session and **binding generation** at claim and commit. The
+generation matters even with an unchanged session, leaf and content ID. A
+new tab cannot reuse an occupied tab ID. Once installed, neither sibling
+owns the other. An original root can become a branch and a split child can
+be promoted to the root. Resolve the layout content key and original
+`IPaneContent` again for focus, detach and close.
 
 ## Proposed operations
 

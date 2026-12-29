@@ -5,6 +5,24 @@
 # sequence of fixed actions on a fresh layout. No global keyboard or clipboard.
 . "$PSScriptRoot\ColdBindForegroundSmoke.ps1"
 
+# Single-view cases may omit the ID. Never resolve an ambiguous control by
+# tree order, even for a smoke-only read.
+function Find-ShellControl([string]$Session, [IntPtr]$Window = [IntPtr]::Zero) {
+    if ($Session) { return Find-Preview "U5Shell-$Session" -Window $Window }
+    Assert-Owner
+    $hosts = [PreviewWindows]::Hosts($owner.Id)
+    if (!$hosts.Count) { return }
+    if ($hosts.Count -ne 1) { throw 'A multi-window check must identify the session and window.' }
+    $root = [Windows.Automation.AutomationElement]::FromHandle($hosts[0])
+    if (!$root -or $root.Current.ProcessId -ne $owner.Id) { return }
+    $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ClassNameProperty, 'TermControl')
+    $items = @($root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition) | Where-Object {
+        $_.Current.ProcessId -eq $owner.Id -and !$_.Current.IsOffscreen -and $_.Current.AutomationId -like 'U5Shell-*'
+    })
+    if ($items.Count -gt 1) { throw 'Missing session identifier for concurrent views.' }
+    if ($items.Count) { $items[0] }
+}
+
 function Get-ShellRoot($List, [string]$Session, [switch]$Foreground) {
     Assert-Owner
     $process = Get-Process -Id $List.Rows[$Session].Client
@@ -17,7 +35,7 @@ function Get-ShellRoot($List, [string]$Session, [switch]$Foreground) {
     $shellRoots.Add($process)
     $started = 'Local\WT.U2.' + ([guid]$Session).ToString('D') + '.started'
     Wait-Preview 'PowerShell code executing in the original runspace' {
-        if ($process.HasExited -or [bool](Find-Preview 'U2Shell') -ne $Foreground.IsPresent) { throw 'Unexpected shell presentation at startup.' }
+        if ($process.HasExited -or [bool](Find-ShellControl $Session $List.Window) -ne $Foreground.IsPresent) { throw 'Unexpected shell presentation at startup.' }
         $signal = $null
         if ([Threading.EventWaitHandle]::TryOpenExisting($started, [ref]$signal)) {
             try { $signal.WaitOne(0) } finally { $signal.Dispose() }
@@ -26,13 +44,13 @@ function Get-ShellRoot($List, [string]$Session, [switch]$Foreground) {
     return $process
 }
 
-function Wait-ShellText([string]$Pattern, [switch]$Prompt) {
-    $stage = if ($Pattern -match '^U2-([A-Z]+(?:-[HW])?)') { $Matches[1] } else { 'partial input' }
+function Wait-ShellText([string]$Pattern, [switch]$Prompt, [string]$Session, [IntPtr]$Window = [IntPtr]::Zero) {
+    $stage = if ($Pattern -match '^U[23]-([A-Z]+(?:-[HW])?)') { $Matches[1] } else { 'partial input' }
     $watch = [Diagnostics.Stopwatch]::StartNew()
     Wait-Preview "PowerShell $stage in the bound control" {
-        $status = (Find-Preview 'B9Status').Current.Name
+        $status = (Find-Preview 'B9Status' -Window $Window).Current.Name
         if ($status -match '失败|未就绪') { throw $status }
-        $view = Find-Preview 'U2Shell'
+        $view = Find-ShellControl $Session $Window
         if (!$view -or $view.Current.ClassName -ne 'TermControl') { return }
         $provider = $view.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
         $text = $provider.DocumentRange.GetText(32768)
@@ -42,7 +60,9 @@ function Wait-ShellText([string]$Pattern, [switch]$Prompt) {
         if ($watch.Elapsed.TotalSeconds -gt 15) {
             # Only report structural facts about the fixed test, not buffer text.
             $markers = [regex]::Matches($text, 'U2-(?:READY|(?:WAIT|DONE)-[HW]-\d+|CHECK-(?:中文)?-\d+)')
-            throw "PowerShell ${stage}: matched=$($match.Success) prompt=$atPrompt cells=$($text.Length) markers=$($markers.Value -join ',')"
+            $key = $view.Current.AutomationId.Substring('U5Shell-'.Length)
+            $facts = (Find-Preview "B9Row-$key" -Window $Window).Current.HelpText
+            throw "PowerShell ${stage}: matched=$($match.Success) prompt=$atPrompt cells=$($text.Length) markers=$($markers.Value -join ',') $facts"
         }
     }
 }
@@ -75,7 +95,7 @@ function Wait-ShellGrid([string]$Session, $Previous = $null, [int]$Direction = 0
         if ($facts -notmatch 'grid=(\d+)x(\d+) panel=(\d+)x(\d+) cell=(\d+)x(\d+) cursor=(\d+),(\d+) signals=(\d+) settled=true paused=false') { return }
         $cols, $rows, $w, $h, $cw, $ch, $x, $y, $signals = 1..9 | ForEach-Object { [int]$Matches[$_] }
         if ($Direction -and (($cols - $Previous.Columns) * $Direction -le 0 -or ($rows - $Previous.Rows) * $Direction -le 0)) { return }
-        $rect = (Find-Preview 'U2Shell').Current.BoundingRectangle
+        $rect = (Find-ShellControl $Session).Current.BoundingRectangle
         if (!$rect -or [Math]::Abs($rect.Width - $w) -gt 2 -or [Math]::Abs($rect.Height - $h) -gt 2) { return }
         if ($cols -ne [Math]::Floor($w / $cw) -or $rows -ne [Math]::Floor($h / $ch) -or $x -ge $cols -or $y -ge $rows) { throw "Panel and grid disagree: $facts" }
         if ($Previous -and $signals -le $Previous.Signals) { throw 'Changed cells without a ConPTY signal.' }
@@ -93,9 +113,9 @@ function Resize-ShellWindow($List, $Grid, [int]$Columns, [int]$Rows) {
     }
 }
 
-function Confirm-ShellSize($Barrier, [string]$Phase, [int]$Index, $Grid) {
+function Confirm-ShellSize($Barrier, [string]$Phase, [int]$Index, $Grid, [string]$Session) {
     $null = $Barrier.probe.Set()
-    $marker = Wait-ShellText "U3-SIZE-$Phase-$Index-\d+x\d+"
+    $marker = Wait-ShellText "U3-SIZE-$Phase-$Index-\d+x\d+" -Session $Session
     if ($marker -ne "U3-SIZE-$Phase-$Index-$($Grid.Size)") { throw "ConPTY client reported $marker instead of $($Grid.Size)." }
     Write-Host "PowerShell confirmed $marker"
 }
@@ -115,7 +135,7 @@ function Test-ShellInterruptedResize($List, $Workers, [string]$Session, [string]
     $first = Assert-SessionBinding $List $Session $Workers[$Session] 2 $ClosePane
     $null = Wait-ShellText $Identity -Prompt
     $grid = Wait-ShellGrid $Session
-    $gate = [Threading.EventWaitHandle]::OpenExisting("Local\WT.U3.$($owner.Id).resize")
+    $gate = [Threading.EventWaitHandle]::OpenExisting("Local\WT.U5.$Session.resize")
     try {
         Suspend-ShellResize $List $Session $grid $gate
         if ($ClosePane) {
@@ -192,7 +212,7 @@ function Test-PowerShellSession([ValidateSet('PowerShellReflow','PowerShellResiz
             Invoke-PadAction $list.Window "B9Show-$other"
             $list = Wait-BackgroundList 2 $other
             $null = Wait-ShellText ('U2-READY-' + $workers[$other].Id + '-' + ([guid]$other).ToString('D')) -Prompt
-            if ((Find-Preview "B9Show-$id").Current.IsEnabled -or (Find-Preview "B9Split-$id").Current.IsEnabled) { throw 'A second simultaneous view was offered.' }
+            if (!(Find-Preview "B9Show-$id").Current.IsEnabled -or !(Find-Preview "B9Split-$id").Current.IsEnabled) { throw 'A different session blocked this one.' }
             Invoke-PadAction $list.Window "B9Detach-$other"
             $list = Wait-BackgroundList 2
             if ($guides | Where-Object HasExited) { throw 'Detach closed a guide instead of the new tab.' }
@@ -223,7 +243,7 @@ function Test-PowerShellSession([ValidateSet('PowerShellReflow','PowerShellResiz
                 Confirm-ShellSize $hidden H 1 $original
                 # Change the available space repeatedly while the first signal
                 # is still outstanding. Only the latest panel should follow it.
-                $gate = [Threading.EventWaitHandle]::OpenExisting("Local\WT.U3.$($owner.Id).resize")
+                $gate = [Threading.EventWaitHandle]::OpenExisting("Local\WT.U5.$id.resize")
                 try {
                     Suspend-ShellResize $list $id $original $gate
                     Resize-ShellWindow $list $original 10 2
@@ -232,7 +252,7 @@ function Test-PowerShellSession([ValidateSet('PowerShellReflow','PowerShellResiz
                     # SetWindowPos returning is not a XAML layout barrier. Wait
                     # for the final half-width panel before releasing the worker.
                     Wait-Preview 'last burst geometry while the first signal is parked' {
-                        $rect = (Find-Preview 'U2Shell').Current.BoundingRectangle
+                        $rect = (Find-ShellControl $id).Current.BoundingRectangle
                         if (!$rect -or [Math]::Abs($rect.Width - ($original.Width - 13 * $original.CellWidth)) -gt 2 -or
                             [Math]::Abs($rect.Height - ($original.Height - 5 * $original.CellHeight)) -gt 2) { return }
                         $facts = (Find-Preview "B9Row-$id").Current.HelpText
@@ -333,7 +353,7 @@ function Test-PowerShellSession([ValidateSet('PowerShellReflow','PowerShellResiz
                     [PreviewWindows]::Hosts($owner.Id)[0]
                 }
             }
-            if ((Find-Preview 'U2Shell') -or (Find-Preview "B9Show-$id") -or (Find-Preview "B9Split-$id")) { throw 'Dead shell still offered a binding.' }
+            if ((Find-ShellControl $id) -or (Find-Preview "B9Show-$id") -or (Find-Preview "B9Split-$id")) { throw 'Dead shell still offered a binding.' }
             Invoke-PadAction $window "U2Review-$id"
             Wait-Preview 'final grid from the original shell' {
                 $final = (Find-Preview 'U2FinalText').Current.Name

@@ -8,9 +8,18 @@
 
 namespace winrt::TerminalApp::implementation::ShellView
 {
-    inline ContentManager::IndependentStart Start(ContentManager& owner, const Microsoft::Terminal::Settings::Model::CascadiaSettings& settings)
+    inline std::wstring Title(const unsigned number)
     {
-        const auto control = Microsoft::Terminal::Settings::TerminalSettings::CreateWithNewTerminalArgs(settings, nullptr).DefaultSettings();
+        return fmt::format(L"U5 · PowerShell {}", number);
+    }
+
+    inline ContentManager::IndependentStart Start(ContentManager& owner, const Microsoft::Terminal::Settings::Model::CascadiaSettings& settings, const unsigned number)
+    {
+        // The automation peer reads StartingTitle. Give each view its shell's
+        // name rather than inheriting the ordinary guide's profile title.
+        const Microsoft::Terminal::Settings::Model::NewTerminalArgs appearance;
+        appearance.TabTitle(Title(number));
+        const auto control = Microsoft::Terminal::Settings::TerminalSettings::CreateWithNewTerminalArgs(settings, appearance).DefaultSettings();
         const Windows::Foundation::Collections::ValueSet recipe;
         recipe.Insert(L"applicationOutputOnly", box_value(true));
         recipe.Insert(ColdBindPowerShell::Selector, box_value(true));

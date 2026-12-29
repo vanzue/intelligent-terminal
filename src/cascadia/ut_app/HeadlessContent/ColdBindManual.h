@@ -47,6 +47,9 @@ namespace winrt::TerminalApp::implementation
 
         static constexpr int columns = 88;
         static constexpr int rows = 24;
+        explicit Manual(Trace& observations = ColdBindObservations) :
+            host{ observations } {}
+
         ColdBindHost host;
         com_ptr<ContentManager> owner;
         std::array<Destination, 2> windows;
@@ -219,9 +222,9 @@ namespace winrt::TerminalApp::implementation
             THROW_IF_FAILED(owner->CommitIndependent(host.claim, staged, host.binding));
             // Different records can both be at generation 2. A late callback
             // from the first must never validate against the second one.
-            THROW_HR_IF(E_BOUNDS, host.trace.binding == UINT64_MAX);
+            THROW_HR_IF(E_BOUNDS, ColdBindObservations.lastCookie == UINT64_MAX);
             host.trace.presentingContent = host.binding.contentId;
-            ++host.trace.binding;
+            host.trace.binding = ++ColdBindObservations.lastCookie;
             THROW_IF_FAILED(validate(host.trace.binding));
             host.trace.beginRebind(prepared);
             host.view = Control{ host.original };
@@ -239,7 +242,7 @@ namespace winrt::TerminalApp::implementation
             {
                 Automation::SetName(host.view, title);
             }
-            host.leaf->Mount(host.view, [weak = owner->get_weak(), binding = host.binding] {
+            host.leaf->Mount(host.view, host.binding.generation, [weak = owner->get_weak(), binding = host.binding] {
                 if (const auto manager = weak.get())
                 {
                     manager->CloseIndependentView(binding);
@@ -570,7 +573,12 @@ namespace winrt::TerminalApp::implementation
             if (needsFocus && page._GetFocusedTabImpl() == host.tab && host.view.IsLoaded())
             {
                 needsFocus = false;
-                host.view.Focus(Windows::UI::Xaml::FocusState::Programmatic);
+                // A tab-level focus event can wake every retained sibling.
+                // Only the currently selected leaf may take keyboard/TSF focus.
+                if (!host.trace.measurePanel || host.tab->GetActivePane() == host.installedLeaf())
+                {
+                    host.view.Focus(Windows::UI::Xaml::FocusState::Programmatic);
+                }
             }
         }
 

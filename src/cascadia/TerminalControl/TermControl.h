@@ -358,6 +358,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         using ContentState = Control::ContentTransferState;
         ContentState _contentState{ ContentState::Owned };
 #ifdef WT_TEST_COLD_BIND
+        ColdBindTrace* _testTrace{}; // Pinned by this control's core.
         uint64_t _testBinding{}; // Captured once; never look up a successor's generation.
 #endif
         uint64_t _transferOwningHwnd{ 0 };

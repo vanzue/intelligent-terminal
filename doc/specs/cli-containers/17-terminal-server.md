@@ -220,7 +220,9 @@ can still have a pending resize. No window object crosses that boundary.
 [U4](08-system-architecture.md#foreground-entry-without-a-second-launch-path)
 lets native GUI actions ask for that same lifecycle from the start. An
 existing unmanaged connection does not acquire independent ownership merely
-because it sits next to a managed one.
+because it sits next to a managed one. [U5](08-system-architecture.md#concurrent-presentations)
+allows several independently owned terminals to share a layout. Each one
+retains a distinct connection, binding, input route and resize lease.
 
 ## Migration and exit tests
 

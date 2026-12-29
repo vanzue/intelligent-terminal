@@ -192,6 +192,31 @@ not the selection at delivery. Disarm the callback before teardown. Hide,
 Detach and Close remain three distinct actions. These commands do not adopt
 an arbitrary existing terminal or change a normal profile's close policy.
 
+### Concurrent presentations
+
+A session owns at most one presentation. A window or tab can contain several
+such sessions. The [owner](../../../src/cascadia/TerminalApp/ContentManager.cpp)
+requires a split target in the same window before reusing a tab ID. Checking
+a managed anchor uses its own session slot and binding generation, not the
+ordinary pane registration sequence. A managed anchor is a placement
+precondition, never a lifetime parent or an additional legacy writer.
+
+The [shell controller](../../../src/cascadia/ut_app/HeadlessContent/ColdBindBackground.h)
+keeps one optional display per receipt. A failed view, expired record or
+natural exit is reconciled locally. A window close first checks all of that
+window's text providers before detaching its visible, inactive and hidden
+leaves. A stop confirmation belongs to a window, session and binding interval.
+The **定位** action resolves the exact current tab and leaf, and cannot promote
+an unrelated leaf to input owner. Another window may list the binding but
+cannot attach, detach or stop it via its own row.
+
+Only in the instrumented DLLs, the launch reservation also pins a separate
+[observation block](../../../src/cascadia/ut_app/HeadlessContent/ColdBindTrace.h)
+for each shell. The connection, core, control and Atlas use that block, not
+the last session created or focused. A per-presentation cookie distinguishes
+callbacks even when two sessions are both at binding generation 2. The fixed
+single-client probes retain their existing instrumentation and assertions.
+
 ### Three different retention rules
 
 1. Ordinary terminals retain existing close, restore and assistant behavior.

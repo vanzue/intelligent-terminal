@@ -66,6 +66,7 @@ namespace TerminalAppUnitTests
         TEST_METHOD(OwnerClaimRetention);
         TEST_METHOD(OwnerClaimInvalidation);
         TEST_METHOD(OwnerClaimLayout);
+        TEST_METHOD(OwnerBoundPeerSplit);
         TEST_METHOD(OwnerSplitAnchorAndStaleClose);
         TEST_METHOD(OwnerBoundExit);
         TEST_METHOD(OwnerBoundResize);
@@ -1832,6 +1833,89 @@ namespace TerminalAppUnitTests
             VERIFY_IS_TRUE(record.released.wait(8000));
         }
         owner.run([&] { VERIFY_ARE_EQUAL(S_OK, owner.manager->TryCommitQuit()); });
+    }
+
+    void HeadlessContentTests::OwnerBoundPeerSplit()
+    {
+        Owner owner;
+        Manager::IndependentStart records[2];
+        auto cleanup = wil::scope_exit([&]() noexcept {
+            try
+            {
+                owner.run([&] {
+                    for (const auto& record : records)
+                    {
+                        if (record.contentId)
+                        {
+                            owner.manager->CloseIndependent(record.launch.sessionId);
+                        }
+                    }
+                });
+                for (const auto& record : records)
+                {
+                    if (record.contentId)
+                    {
+                        record.released.wait(8000);
+                    }
+                }
+            }
+            CATCH_LOG()
+        });
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            const auto manager = owner.manager;
+            for (auto& record : records)
+            {
+                record = manager->StartIndependent(*settings, recipe(L"silent close"), 80, 24);
+                VERIFY_ARE_EQUAL(S_OK, record.launch.result);
+            }
+            const auto a = records[0].launch.sessionId;
+            const auto b = records[1].launch.sessionId;
+            const auto window = manager->CreateIndependentWindow(3);
+            auto root = newTab(window);
+            Binding first, second;
+            Claim claim;
+            VERIFY_ARE_EQUAL(S_OK, manager->ClaimIndependent(a, root, claim));
+            VERIFY_ARE_EQUAL(S_OK, manager->CommitIndependent(claim, root, first));
+            auto split = newTab(window);
+            split.tabId = root.tabId;
+            split.anchor = Manager::SplitAnchor{ 9, first.contentId, a, first.generation, root.leafId };
+            constexpr auto retry = HRESULT_FROM_WIN32(ERROR_RETRY);
+            auto wrong = split;
+            wrong.tabId = ::Microsoft::Console::Utils::CreateGuid();
+            VERIFY_ARE_EQUAL(retry, manager->ClaimIndependent(b, wrong, claim));
+            wrong = split;
+            const auto foreign = manager->CreateIndependentWindow(3);
+            wrong.window = foreign;
+            wrong.revision = foreign->Revision();
+            VERIFY_ARE_EQUAL(retry, manager->ClaimIndependent(b, wrong, claim));
+            wrong = split;
+            wrong.anchor->leafId = split.leafId;
+            VERIFY_ARE_EQUAL(retry, manager->ClaimIndependent(b, wrong, claim));
+            VERIFY_ARE_EQUAL(S_OK, manager->ClaimIndependent(b, split, claim));
+            VERIFY_ARE_EQUAL(S_OK, manager->DetachIndependent(first));
+            VERIFY_ARE_EQUAL(retry, manager->CommitIndependent(claim, split, second));
+            root.revision = window->Revision();
+            VERIFY_ARE_EQUAL(S_OK, manager->ClaimIndependent(a, root, claim));
+            VERIFY_ARE_EQUAL(S_OK, manager->CommitIndependent(claim, root, first));
+            split.revision = window->Revision();
+            VERIFY_ARE_EQUAL(retry, manager->ClaimIndependent(b, split, claim)); // Same leaf, stale binding.
+            split.anchor->generation = first.generation;
+            VERIFY_ARE_EQUAL(S_OK, manager->ClaimIndependent(b, split, claim));
+            VERIFY_ARE_EQUAL(S_OK, manager->CommitIndependent(claim, split, second));
+            VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_ALREADY_ASSIGNED), manager->ClaimIndependent(b, newTab(window), claim));
+            VERIFY_IS_TRUE(manager->CloseIndependentView(first));
+            bool readOnly{};
+            VERIFY_ARE_EQUAL(records[1].contentId, manager->ResolveIndependentView(second, readOnly).Id());
+            VERIFY_IS_FALSE(readOnly);
+            VERIFY_IS_TRUE(manager->CloseIndependentView(second));
+        });
+        for (const auto& record : records)
+        {
+            VERIFY_IS_TRUE(record.released.wait(8000));
+        }
+        cleanup.release();
+        VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
     }
 
     void HeadlessContentTests::OwnerBoundResize()

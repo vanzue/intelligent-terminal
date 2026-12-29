@@ -289,32 +289,34 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
         _core = _interactivity.Core();
 #ifdef WT_TEST_COLD_BIND
-        // A shelf can own several live cores. Only borrow the exact content
-        // chosen at commit, never whichever client happened to start last.
-        if (coldTrace().manual ? _interactivity.Id() == coldTrace().presentingContent : get_self<ControlCore>(_core) == coldTrace().core.load())
+        // The reservation, not the last activated tab, identifies the core.
+        // Only borrow committed content; a failed view must never close it.
+        if (const auto trace = get_self<ControlCore>(_core)->Observations())
         {
-            // Borrowed by the single post-commit fixture. Close must detach,
-            // never close the owner's live connection on a failed presentation.
+            THROW_HR_IF(RO_E_CLOSED, !trace->binding || (trace->manual ? _interactivity.Id() != trace->presentingContent : get_self<ControlCore>(_core) != trace->core.load()));
+            _testTrace = trace;
             _contentState = ContentState::Prepared;
-            _testBinding = coldTrace().binding;
-            coldTrace().textInput = [](const Control::TermControl& control, const ColdBindTrace::TextAction action) noexcept -> HRESULT {
+            _testBinding = trace->binding;
+            trace->textInput = [](const Control::TermControl& control, const ColdBindTrace::TextAction action) noexcept -> HRESULT {
                 try
                 {
                     const auto self = get_self<TermControl>(control);
                     const auto& tsf = GetTSFHandle();
                     RETURN_HR_IF(E_NOTIMPL, !tsf);
-                    RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), tsf.HasActiveComposition());
+                    const auto busy = [&] { return tsf.IsProvider(&self->_tsfDataProvider) && tsf.HasActiveComposition(); };
+                    RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), busy());
                     if (action == ColdBindTrace::TextAction::PrepareDetach)
                     {
                         // A completed composition may still have a pending TSF edit.
                         // Flush only this provider and recheck after the callout.
-                        RETURN_IF_FAILED(coldTrace().validate(self->_testBinding));
+                        RETURN_HR_IF_NULL(RO_E_CLOSED, self->_testTrace);
+                        RETURN_IF_FAILED(self->_testTrace->validate(self->_testBinding));
                         if (tsf.IsProvider(&self->_tsfDataProvider))
                         {
                             tsf.FlushPendingComposition();
                         }
-                        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), tsf.HasActiveComposition());
-                        return coldTrace().validate(self->_testBinding);
+                        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), busy());
+                        return self->_testTrace->validate(self->_testBinding);
                     }
                     const auto expected = action != ColdBindTrace::TextAction::Inactive;
                     if (self->_focused != expected || tsf.IsProvider(&self->_tsfDataProvider) != expected)
@@ -324,14 +326,15 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                     if (action == ColdBindTrace::TextAction::FixedCommit)
                     {
                         // Test the committed-text callback, not a real IME candidate session.
-                        RETURN_IF_FAILED(coldTrace().validate(self->_testBinding));
+                        RETURN_HR_IF_NULL(RO_E_CLOSED, self->_testTrace);
+                        RETURN_IF_FAILED(self->_testTrace->validate(self->_testBinding));
                         self->_tsfDataProvider.HandleOutput(L"\u4e2d\u6587");
                     }
                     return S_OK;
                 }
                 CATCH_RETURN()
             };
-            ++coldTrace().controls;
+            ++trace->controls;
         }
 #endif
 
@@ -408,16 +411,19 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                 // and admission contract is in place. Never fall back to Create.
                 try
                 {
-                    THROW_IF_FAILED(coldTrace().validate(_testBinding));
-                    if (!_InitializeTerminal(coldTrace().returning ? InitializeReason::Rebind : InitializeReason::Cold))
+                    THROW_IF_FAILED(_testTrace->validate(_testBinding));
+                    if (!_InitializeTerminal(_testTrace->returning ? InitializeReason::Rebind : InitializeReason::Cold))
                     {
                         return; // Wait for a nonempty panel.
                     }
-                    coldTrace().layout = S_OK;
+                    _testTrace->layout = S_OK;
                 }
                 catch (...)
                 {
-                    coldTrace().layout = wil::ResultFromCaughtException();
+                    if (_testTrace->binding == _testBinding)
+                    {
+                        _testTrace->layout = wil::ResultFromCaughtException();
+                    }
                 }
                 _layoutUpdatedRevoker.revoke();
                 return;
@@ -435,14 +441,15 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         });
 
 #ifdef WT_TEST_COLD_BIND
-        if (_testBinding && coldTrace().measurePanel)
+        if (_testBinding && _testTrace->measurePanel)
         {
-            _beginMeasuring(coldTrace().returning);
-            coldTrace().fitPanel = [](const Control::TermControl& control, PanelMeasurement& measurement) noexcept -> HRESULT {
+            _beginMeasuring(_testTrace->returning);
+            _testTrace->fitPanel = [](const Control::TermControl& control, PanelMeasurement& measurement) noexcept -> HRESULT {
                 try
                 {
                     const auto self = get_self<TermControl>(control);
-                    RETURN_IF_FAILED(coldTrace().validate(self->_testBinding));
+                    RETURN_HR_IF_NULL(RO_E_CLOSED, self->_testTrace);
+                    RETURN_IF_FAILED(self->_testTrace->validate(self->_testBinding));
                     return self->_fitPanel(measurement);
                 }
                 CATCH_RETURN()
@@ -1564,9 +1571,13 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 #ifdef WT_TEST_COLD_BIND
         if (_testBinding)
         {
-            const auto current = coldTrace().validate(_testBinding);
-            ++coldTrace().panels;
-            coldTrace().panel = FAILED(current) ? current : nativePanel->SetSwapChainHandle(swapChainHandle);
+            if (_testTrace->binding != _testBinding)
+            {
+                return; // A late delivery cannot overwrite the successor's panel result.
+            }
+            const auto current = _testTrace->validate(_testBinding);
+            ++_testTrace->panels;
+            _testTrace->panel = FAILED(current) ? current : nativePanel->SetSwapChainHandle(swapChainHandle);
             return;
         }
 #endif

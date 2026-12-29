@@ -2625,9 +2625,20 @@ namespace winrt::TerminalApp::implementation
                 tab->_UpdateMenuItemStates();
                 tab->_UpdatePaneMenu();
 #ifdef WT_TEST_COLD_BIND
-                // A split leaf may become the sole root after its siblings
-                // close. Never offer tab-wide detach on a mixed tree.
-                if (!tab->_independentDetachItem && tab->_rootPane)
+                // The original tab leaf may now be a branch, or another
+                // terminal may have been promoted into its place. Retire the
+                // previous command and its stored enablement before opening.
+                if (const auto old = std::exchange(tab->_independentDetachItem, nullptr))
+                {
+                    const auto items = tab->_contextMenuFlyout.Items();
+                    uint32_t index{};
+                    if (items.IndexOf(old, index))
+                    {
+                        items.RemoveAt(index);
+                    }
+                    std::erase_if(tab->_contextMenuItemStates, [&](const auto& state) { return state.item == old; });
+                }
+                if (tab->_rootPane)
                 {
                     const auto content = tab->_rootPane->GetContent();
                     if (content && content.try_as<IIndependentPane>())

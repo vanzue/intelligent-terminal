@@ -24,6 +24,9 @@
 #include "../../cascadia/TerminalCore/Terminal.hpp"
 #include "HeadlessControl.h"
 #include "HeadlessResize.h"
+#ifdef WT_TEST_COLD_BIND
+#include "../ut_app/HeadlessContent/ColdBindTrace.h"
+#endif
 #include "../inc/HeadlessLifetime.h"
 #include "../../renderer/inc/FontInfoDesired.hpp"
 
@@ -104,8 +107,14 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     private:
         // Declared first: release the cell reservation after the grid and renderer.
         winrt::com_ptr<::IUnknown> _reservation;
+#ifdef WT_TEST_COLD_BIND
+        ColdBindTrace* _observations{};
+#endif
 
     public:
+#ifdef WT_TEST_COLD_BIND
+        ColdBindTrace* Observations() const noexcept { return _observations; }
+#endif
         ControlCore(Control::IControlSettings settings,
                     Control::IControlAppearance unfocusedAppearance,
                     TerminalConnection::ITerminalConnection connection);

@@ -27,6 +27,9 @@ namespace winrt::TerminalApp::implementation
         using Automation = Windows::UI::Xaml::Automation::AutomationProperties;
         using Leaf = IndependentPaneContent;
 
+        explicit ColdBindHost(Trace& observations = ColdBindObservations) :
+            trace{ observations } {}
+
         enum class Lifecycle
         {
             None,
@@ -215,8 +218,9 @@ namespace winrt::TerminalApp::implementation
             {
                 return nullptr;
             }
-            if (target.anchor)
+            if (layoutId)
             {
+                // An initially single-pane tab can subsequently be split.
                 return IndependentSplit::Find(tab, layoutId, leaf);
             }
             const auto current = tab->GetRootPane();
@@ -302,7 +306,7 @@ namespace winrt::TerminalApp::implementation
             }
             else if (tab && page._GetTabIndex(*tab))
             {
-                if (target.anchor)
+                if (layoutId)
                 {
                     IndependentSplit::Remove(page, tab, layoutId, leaf);
                 }
@@ -1014,7 +1018,7 @@ namespace winrt::TerminalApp::implementation
         bool raceStarted{};
         weak_ref<TerminalPage> pageRef, destination, survivor;
         Windows::UI::Xaml::Controls::TextBlock survivorStatus{ nullptr };
-        Trace& trace{ ColdBindObservations };
+        Trace& trace;
         const Queue dispatcher{ Queue::GetForCurrentThread() };
         Windows::System::DispatcherQueueTimer timer{ dispatcher.CreateTimer() };
         Windows::UI::Xaml::Controls::TextBlock status{ nullptr };

@@ -35,6 +35,9 @@ Abstract:
 #include "../TerminalConnection/SessionProcess.h"
 #include "../TerminalControl/HeadlessControl.h"
 #include "../TerminalControl/HeadlessResize.h"
+#ifdef WT_TEST_COLD_BIND
+#include "../ut_app/HeadlessContent/ColdBindTrace.h"
+#endif
 
 #include <inc/cppwinrt_utils.h>
 namespace winrt::TerminalApp::implementation
@@ -98,6 +101,9 @@ namespace winrt::TerminalApp::implementation
             uint64_t contentId{};
             Microsoft::Terminal::TerminalConnection::LaunchEvidence launch;
             wil::shared_event released;
+#ifdef WT_TEST_COLD_BIND
+            std::shared_ptr<ColdBindTrace> observations;
+#endif
         };
         struct IndependentUsage
         {
@@ -124,13 +130,15 @@ namespace winrt::TerminalApp::implementation
             uint64_t _number{};
             uint64_t _revision{}; // Zero after withdrawal.
         };
-        // A split is anchored to an existing ordinary terminal, not to
-        // whichever leaf happens to be active when the layout completes.
+        // A split is anchored to an exact ordinary connection or a live
+        // managed binding in this window and tab. Never infer it from focus.
         struct SplitAnchor
         {
             uint32_t paneContentId{};
             uint64_t contentId{};
             winrt::guid sessionId{};
+            uint64_t generation{}; // Zero for an ordinary connection.
+            winrt::guid leafId{};
             bool operator==(const SplitAnchor&) const = default;
         };
         struct IndependentTarget
@@ -487,7 +495,7 @@ namespace winrt::TerminalApp::implementation
             Sweep
         };
         bool _retireIndependent(const winrt::guid& sessionId, Retirement reason, uint64_t contentId = 0, const IndependentBinding* binding = nullptr);
-        uint64_t _anchorSequence(const SplitAnchor& anchor) const noexcept;
+        uint64_t _anchorSequence(const IndependentTarget& target) const noexcept;
         static void _FenceReplacedNativeAgentProgress(TerminalContent& content);
         static void _ConfirmNativeAgentOwner(TerminalContent& content, const winrt::hstring& providerId, const std::string& sessionId, const std::string& location);
         bool _UsesNativeAgentFallback(const TerminalContent& content) const noexcept;

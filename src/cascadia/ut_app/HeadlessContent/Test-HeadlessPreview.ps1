@@ -36,8 +36,8 @@ if ($shellLab) {
         throw 'Only a fresh, dedicated PowerShell smoke layout can be driven.'
     }
     . "$PSScriptRoot\ColdBindShellSmoke.ps1"
+    . "$PSScriptRoot\ColdBindConcurrentSmoke.ps1"
 }
-$borrowedControlId = if ($shellLab) { 'U2Shell' } else { 'B9Pad' }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 if (!('PreviewWindows' -as [type])) {
     Add-Type -TypeDefinition @'
@@ -726,7 +726,7 @@ function Wait-BackgroundList([int]$Count, [string]$Visible = '', [switch]$Hidden
         $heading = (Find-Preview 'B9Status').Current.Name
         if (!$heading) { return }
         if ($heading -match '失败|终端未就绪') { throw $heading }
-        if ($shellLab -and !$heading.StartsWith('U4')) { throw 'Expected the isolated PowerShell controller.' }
+        if ($shellLab -and !$heading.StartsWith('U5')) { throw 'Expected the isolated PowerShell controller.' }
         if (!$heading.Contains("$Count/3")) { return }
         $windows = [PreviewWindows]::Hosts($owner.Id)
         if ($windows.Count -ne 1) { return }
@@ -745,7 +745,8 @@ function Wait-BackgroundList([int]$Count, [string]$Visible = '', [switch]$Hidden
             $rows[$id] = [pscustomobject]@{ Client = [int]$Matches[2]; Tick = [int]$Matches[3]; Presentation = $label.Current.HelpText }
         }
         if ($rows.Count -ne $Count -or ($Visible -and !$rows.ContainsKey($Visible))) { return }
-        if ([bool](Find-Preview $borrowedControlId) -ne ([bool]$Visible -and !$Hidden)) { return }
+        $view = if ($shellLab) { Find-ShellControl $Visible } else { Find-Preview 'B9Pad' }
+        if ([bool]$view -ne ([bool]$Visible -and !$Hidden)) { return }
         if ($Visible) {
             $facts = $rows[$Visible].Presentation
             if ($facts -notmatch 'first=[0-9A-F]{8} visible=00000000 attempts=[1-9][0-9]*') { throw "No post-panel frame: $facts" }
@@ -842,8 +843,8 @@ function Assert-BackgroundBinding($List, [string]$Id) {
     Write-Host "B9 binding verified: $Id $expected (no input or presentation assertion)"
 }
 
-function Invoke-SplitHeader([ValidateSet('Hide','Close','Detach')][string]$Action, [IntPtr]$Window, [switch]$Guide) {
-    $title = if ($Guide) { 'B9 · 后台终端' } elseif ($shellLab) { 'U4 · PowerShell 1' } else { 'B9 · 练习 1' }
+function Invoke-SplitHeader([ValidateSet('Hide','Close','Detach','Activate')][string]$Action, [IntPtr]$Window, [switch]$Guide, [int]$Number = 1) {
+    $title = if ($Guide) { 'B9 · 后台终端' } elseif ($shellLab) { "U5 · PowerShell $Number" } else { 'B9 · 练习 1' }
     $button = Wait-Preview "$title $Action button" {
         if ($Window -notin [PreviewWindows]::Hosts($owner.Id)) { throw 'Lost split window.' }
         $root = [Windows.Automation.AutomationElement]::FromHandle($Window)
@@ -1043,7 +1044,8 @@ if ($ColdBind -and (Test-Path "$layout\.cold-bind-split-smoke")) {
     $scenarios = if (Test-Path "$layout\.cold-bind-mismatch") { 'SplitRollback' } else { 'SplitRoundTrip', 'SplitPromotion' }
 }
 if ($shellLab) {
-    $scenarios = 'PowerShellForeground', 'PowerShellReflow', 'PowerShellResizeClose', 'PowerShellResizeStop', 'PowerShellMultiTab',
+    $scenarios = 'PowerShellReflow', 'PowerShellPeerSplit', 'PowerShellParallelTabs', 'PowerShellParallelWindows',
+        'PowerShellForeground', 'PowerShellResizeClose', 'PowerShellResizeStop', 'PowerShellMultiTab',
         'PowerShellRoundTrip', 'PowerShellWindowlessExit', 'PowerShellStop'
 }
 if ($WaitForExpiry) { $scenarios += 'Expiry' }
@@ -1080,6 +1082,9 @@ foreach ($scenario in $scenarios) {
                     $passed.Dispose()
                 }
             }
+            elseif ($scenario -eq 'PowerShellPeerSplit') { Test-PeerShellSplit }
+            elseif ($scenario -eq 'PowerShellParallelTabs') { Test-ParallelShellTabs }
+            elseif ($scenario -eq 'PowerShellParallelWindows') { Test-ParallelShellWindows }
             elseif ($scenario -eq 'PowerShellForeground') { Test-ForegroundShell }
             elseif ($shellLab) { Test-PowerShellSession $scenario }
             elseif ($scenario -like 'Split*') { Test-BackgroundSplit $scenario }

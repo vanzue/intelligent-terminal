@@ -506,9 +506,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             _panelWidth = _panelHeight = _compositionScale = 0;
         }
 #ifdef WT_TEST_COLD_BIND
-        if (_reservation && coldTrace().atlas.exchange(nullptr))
+        if (_observations && _observations->atlas.exchange(nullptr))
         {
-            ++coldTrace().retired;
+            ++_observations->retired;
         }
 #endif
 
@@ -791,10 +791,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             _connection.Resize(cells.height, cells.width);
         }
 #ifdef WT_TEST_COLD_BIND
-        if (_reservation)
+        if (_observations)
         {
-            coldTrace().core = this;
-            ++coldTrace().grids;
+            _observations->core = this;
+            ++_observations->grids;
         }
 #endif
         _terminal->Create(cells, history, *_renderer);
@@ -807,6 +807,11 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         const auto lock = _terminal->LockForWriting();
         RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, _reservation || _closing.load() || _initializedTerminal.load());
         _reservation.copy_from(reservation);
+#ifdef WT_TEST_COLD_BIND
+        const auto probe = _reservation.try_as<::IColdBindObservation>();
+        RETURN_HR_IF(E_NOINTERFACE, !probe);
+        _observations = probe->Observation();
+#endif
         return S_OK;
     }
 
@@ -976,7 +981,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         RETURN_HR_IF(E_INVALIDARG, !columns || columns > SHRT_MAX || !rows || rows > SHRT_MAX);
         RETURN_HR_IF(RPC_E_WRONG_THREAD, ticket != winrt::guid{} && _dispatcher.HasThreadAccess());
 #ifdef WT_TEST_COLD_BIND
-        RETURN_HR_IF(RPC_E_WRONG_THREAD, GetCurrentThreadId() == coldTrace().ownerThread);
+        RETURN_HR_IF(RPC_E_WRONG_THREAD, _observations && GetCurrentThreadId() == _observations->ownerThread);
 #endif
         const til::size target{ gsl::narrow_cast<int>(columns), gsl::narrow_cast<int>(rows) };
         const auto lock = _terminal->LockForWriting();
@@ -1035,7 +1040,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 #ifdef WT_TEST_COLD_BIND
                     // B5 stops in the real unlocked handoff. Natural EOF or
                     // destination withdrawal must precede its completion.
-                    auto& trace = coldTrace();
+                    auto& trace = *_observations;
                     if (trace.resumeResize)
                     {
                         trace.resizePaused = true;
@@ -1281,6 +1286,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         _renderEngine = std::move(engine);
         auto discard = wil::scope_exit([&]() noexcept { _renderEngine.reset(); });
         _configureRenderEngine();
+#ifdef WT_TEST_COLD_BIND
+        _renderEngine->observations = _observations;
+#endif
         _renderer->AddRenderEngine(_renderEngine.get()); // Includes retained DRCS.
         discard.release();
         _actualFont = std::move(font);
@@ -1298,15 +1306,17 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         }
         _renderer->TriggerRedrawAll(true, true);
 #ifdef WT_TEST_COLD_BIND
-        ++coldTrace().engines;
-        coldTrace().atlas = _renderEngine.get();
-        coldTrace().redraw = [](const Control::ControlCore& control, uint64_t cookie) noexcept -> HRESULT {
+        ++_observations->engines;
+        _observations->atlas = _renderEngine.get();
+        _observations->redraw = [](const Control::ControlCore& control, uint64_t cookie) noexcept -> HRESULT {
             try
             {
-                auto& trace = coldTrace();
-                RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, !trace.manual || GetCurrentThreadId() != trace.ownerThread);
-                RETURN_IF_FAILED(trace.validate(cookie));
                 const auto self = get_self<ControlCore>(control);
+                RETURN_HR_IF_NULL(RO_E_CLOSED, self->_observations);
+                auto& trace = *self->_observations;
+                RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, !trace.manual || GetCurrentThreadId() != trace.ownerThread);
+                RETURN_HR_IF(RO_E_CLOSED, cookie != trace.binding);
+                RETURN_IF_FAILED(trace.validate(cookie));
                 const auto guard = self->_terminal->LockForWriting();
                 RETURN_HR_IF(RO_E_CLOSED, !self->_renderEngine || self->_renderEngine.get() != trace.atlas.load() || self->_closing.load());
                 self->_renderer->TriggerRedrawAll();
@@ -1351,7 +1361,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         if (_reservation)
         {
 #ifdef WT_TEST_COLD_BIND
-            ++coldTrace().inputs;
+            ++_observations->inputs;
 #endif
             const auto lock = _terminal->LockForWriting();
             THROW_HR_IF(RO_E_CLOSED, _closing.load() || _finalizedAtMs.load() || _drainStatus.load() != TerminalConnection::DrainStatus::Pending);
@@ -3901,7 +3911,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 #ifdef WT_TEST_COLD_BIND
         if (_reservation)
         {
-            ++coldTrace().focus;
+            ++_observations->focus;
         }
 #endif
         const auto shared = _shared.lock_shared();

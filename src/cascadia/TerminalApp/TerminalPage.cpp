@@ -18045,7 +18045,9 @@ namespace winrt::TerminalApp::implementation
         }
 
         // For now, prevent splitting the _settingsTab. We can always revisit this later.
-        if (*activeTab == _settingsTab || activeTab->HasIndependentPane())
+        // A retained tree may receive another explicitly staged retained
+        // leaf. Ordinary profile splits and transfers remain separate.
+        if (*activeTab == _settingsTab || (activeTab->HasIndependentPane() && !newPane->ContainsIndependentPane()))
         {
             return false;
         }

@@ -9,6 +9,10 @@
 
 #include "common.h"
 
+#ifdef WT_TEST_COLD_BIND
+struct ColdBindTrace;
+#endif
+
 namespace Microsoft::Console::Render::Atlas
 {
     struct TextAnalysisSinkResult;
@@ -17,6 +21,11 @@ namespace Microsoft::Console::Render::Atlas
     {
     public:
         explicit AtlasEngine();
+#ifdef WT_TEST_COLD_BIND
+        // Installed before AddRenderEngine; the core joins us before dropping
+        // the reservation which pins these observations.
+        ColdBindTrace* observations{};
+#endif
 
         AtlasEngine(const AtlasEngine&) = delete;
         AtlasEngine& operator=(const AtlasEngine&) = delete;

@@ -505,33 +505,32 @@ void AtlasEngine::_present()
     }
 
 #ifdef WT_TEST_COLD_BIND
-    auto& trace = coldTrace();
-    const auto observed = trace.atlas.load() == this;
-    const auto first = observed && ++trace.attempts == 1;
+    const auto observed = observations && observations->atlas.load() == this;
+    const auto first = observed && ++observations->attempts == 1;
     // A composition swap chain can present before XAML has installed it.
     // Only a submission begun after panel assignment qualifies a manual view.
-    const auto installed = observed && trace.manual && trace.panel == S_OK;
-    const auto afterPanel = installed && (trace.afterPanel == E_PENDING || trace.afterPanel == DXGI_STATUS_OCCLUDED);
+    const auto installed = observed && observations->manual && observations->panel == S_OK;
+    const auto afterPanel = installed && (observations->afterPanel == E_PENDING || observations->afterPanel == DXGI_STATUS_OCCLUDED);
     if (first)
     {
-        trace.readback = checkColdFrame(_p, trace);
+        observations->readback = checkColdFrame(_p, *observations);
     }
 #endif
     auto hr = _p.swapChain.swapChain->Present1(1, 0, &params);
 #ifdef WT_TEST_COLD_BIND
     if (first)
     {
-        trace.presented.store(hr);
+        observations->presented.store(hr);
     }
     if (installed && hr == S_OK)
     {
         const auto& size = _p.s->targetSize;
         const auto& cells = _p.s->viewportCellCount;
-        trace.visibleGeometry.store(ColdBindTrace::Geometry(size.x, size.y, cells.x, cells.y));
+        observations->visibleGeometry.store(ColdBindTrace::Geometry(size.x, size.y, cells.x, cells.y));
     }
     if (afterPanel)
     {
-        trace.afterPanel.store(hr);
+        observations->afterPanel.store(hr);
     }
 #endif
     if constexpr (Feature_AtlasEnginePresentFallback::IsEnabled())

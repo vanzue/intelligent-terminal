@@ -39,9 +39,10 @@ namespace winrt::TerminalApp::implementation
         Windows::Foundation::IReference<Windows::UI::Color> TabColor() const { return nullptr; }
         Windows::UI::Xaml::Media::Brush BackgroundBrush() const { return nullptr; }
 
-        void Mount(const Control& view, std::function<void()> closeBinding)
+        void Mount(const Control& view, const uint64_t generation, std::function<void()> closeBinding)
         {
-            THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _closed || _closeBinding || !view || !closeBinding);
+            THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _closed || _closeBinding || !view || !generation || !closeBinding);
+            _generation = generation;
             _view = make_weak(view);
             _closeBinding = std::move(closeBinding);
             root.Children().Append(view);
@@ -56,6 +57,15 @@ namespace winrt::TerminalApp::implementation
         }
 
         bool Closed() const noexcept { return _closed; }
+
+        // Only the layout adapter borrows this control. It is deliberately
+        // not exposed through the legacy terminal/agent pane lookup.
+        Control SplitControl() const
+        {
+            const auto view = _view.get();
+            return requestDetach && !_closed && view && view.IsLoaded() && view.IsTabStop() ? view : nullptr;
+        }
+        uint64_t BindingGeneration() const noexcept { return _generation; }
 
         // These commands belong to this leaf, not to whichever pane obtains
         // focus before a queued click is delivered. No new terminal action is
@@ -115,6 +125,7 @@ namespace winrt::TerminalApp::implementation
         {
             _closeBinding = {};
             requestDetach = {};
+            _generation = 0;
             _view = {};
         }
 
@@ -148,6 +159,7 @@ namespace winrt::TerminalApp::implementation
 
     private:
         weak_ref<Control> _view;
+        uint64_t _generation{};
         std::function<void()> _closeBinding;
         bool _closed{};
     };

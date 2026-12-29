@@ -17,8 +17,9 @@ namespace winrt::Microsoft::Terminal::Control
     struct PanelMeasurement;
 }
 
-// One presentation at a time, no external transport. The probe DLL owns this
-// block for the process lifetime. Publish readback only after Present1 returns.
+// One observation block per retained shell. The launch reservation pins it
+// across the reader, control and renderer. Single-client frame probes keep
+// using the original process block. No current-view lookup on worker threads.
 struct ColdBindTrace
 {
     std::atomic<const void*> core{};
@@ -32,6 +33,7 @@ struct ColdBindTrace
     std::atomic<bool> resizePaused{};
     // UI-thread only. The owner must revalidate the destination after a
     // layout yield and again when the renderer posts the swap-chain handle.
+    uint64_t lastCookie{}; // Allocated only on the root block, on the owner dispatcher.
     uint64_t binding{}; // Per-presentation cookie, not a session identifier.
     uint64_t presentingContent{}; // B8/B9 can show a grid other than the newest.
     HRESULT (*validate)(uint64_t) noexcept {};
@@ -71,6 +73,13 @@ struct ColdBindTrace
         readback = E_PENDING;
         returning = previouslyPresented;
     }
+};
+
+// In-process test modules only. The pointer is borrowed for the lifetime of
+// the same reservation that the connection and control already retain.
+struct __declspec(uuid("a9ad176d-4a92-47f0-9f17-6d377dbd15bc")) IColdBindObservation : ::IUnknown
+{
+    virtual ColdBindTrace* STDMETHODCALLTYPE Observation() noexcept = 0;
 };
 
 inline ColdBindTrace& coldTrace() noexcept

@@ -155,8 +155,10 @@ Starting from an unbound slot, only a successful claim can consume it. Only
 its current holder can publish a view; commit consumes the claim and abort
 cannot affect a successor. Detach advances the generation before reuse. Close
 removes eligibility before releasing resources. By induction over these
-serialized transitions, at most one view can own input, and no old callback can
-acquire a new binding. This alone says nothing about **which** view won. Exact
+serialized transitions, at most one view **per terminal** can own input, and
+no old callback can acquire a new binding. Different sessions can each be
+bound in the same tab without sharing input, timers or resize operations.
+This alone says nothing about **which** view won. Exact
 placement follows from comparing the installed leaf to the original destination
 in the same non-reentrant commit. Reusing a window number cannot satisfy the
 incarnation check. No attach transition invokes application process creation.

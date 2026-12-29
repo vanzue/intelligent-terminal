@@ -530,7 +530,10 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         if (_applicationOutputOnly)
         {
 #ifdef WT_TEST_COLD_BIND
-            ++coldTrace().starts;
+            if (_observations)
+            {
+                ++_observations->starts;
+            }
 #endif
             THROW_HR_IF(E_ILLEGAL_METHOD_CALL, State() != ConnectionState::NotConnected || _nativeStartClaimed.exchange(true));
             const auto guard = _evidenceLock.lock_exclusive();
@@ -764,9 +767,9 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
     void ConptyConnection::WriteInput(const winrt::array_view<const char16_t> buffer)
     {
 #ifdef WT_TEST_COLD_BIND
-        if (_applicationOutputOnly)
+        if (_observations)
         {
-            ++coldTrace().writes;
+            ++_observations->writes;
         }
 #endif
         const auto data = winrt_array_to_wstring_view(buffer);
@@ -828,9 +831,9 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
     void ConptyConnection::Resize(uint32_t rows, uint32_t columns)
     {
 #ifdef WT_TEST_COLD_BIND
-        if (_applicationOutputOnly)
+        if (_observations)
         {
-            ++coldTrace().resizes;
+            ++_observations->resizes;
         }
 #endif
         if (_reservation && _nativeStartClaimed.load())
@@ -940,6 +943,11 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         RETURN_HR_IF_NULL(E_POINTER, reservation);
         RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, !_applicationOutputOnly || _reservation || _nativeStartClaimed.load());
         _reservation.copy_from(reservation);
+#ifdef WT_TEST_COLD_BIND
+        const auto probe = _reservation.try_as<::IColdBindObservation>();
+        RETURN_HR_IF(E_NOINTERFACE, !probe);
+        _observations = probe->Observation();
+#endif
         return S_OK;
     }
 

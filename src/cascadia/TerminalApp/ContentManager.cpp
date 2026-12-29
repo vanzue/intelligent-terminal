@@ -33,8 +33,16 @@ namespace winrt::TerminalApp::implementation
     // One charge follows the actual control, output observers and connection
     // across DLL boundaries. In particular Closed precedes ControlCore::Close,
     // and ConptyConnection::final_release can run on a different thread.
+#ifdef WT_TEST_COLD_BIND
+    struct ContentManager::IndependentReservation : winrt::implements<IndependentReservation, ::Microsoft::Terminal::IHeadlessBudget, ::IColdBindObservation>
+#else
     struct ContentManager::IndependentReservation : winrt::implements<IndependentReservation, ::Microsoft::Terminal::IHeadlessBudget>
+#endif
     {
+#ifdef WT_TEST_COLD_BIND
+        std::shared_ptr<ColdBindTrace> observations;
+        ColdBindTrace* STDMETHODCALLTYPE Observation() noexcept override { return observations ? observations.get() : &coldTrace(); }
+#endif
         winrt::weak_ref<ContentManager> owner;
         std::shared_ptr<IndependentLedger> ledger;
         wil::shared_event released;
@@ -399,6 +407,17 @@ namespace winrt::TerminalApp::implementation
         reservation->ledger = _independentLedger;
         reservation->released.create(wil::EventOptions::ManualReset);
         THROW_IF_FAILED(reservation->SetCellCharge(cells));
+#ifdef WT_TEST_COLD_BIND
+        if (const auto& root = coldTrace(); root.measurePanel)
+        {
+            reservation->observations = std::make_shared<ColdBindTrace>();
+            auto& trace = *reservation->observations;
+            trace.ownerThread = root.ownerThread;
+            trace.manual = root.manual;
+            trace.measurePanel = true;
+            trace.validate = root.validate;
+        }
+#endif
 
         const auto token = reservation.as<::IUnknown>();
         const ConptyConnection connection;
@@ -454,6 +473,9 @@ namespace winrt::TerminalApp::implementation
         }
 
         IndependentStart result{ 0, {}, reservation->released };
+#ifdef WT_TEST_COLD_BIND
+        result.observations = reservation->observations;
+#endif
         HRESULT startResult = S_OK;
         try
         {
@@ -2169,13 +2191,36 @@ namespace winrt::TerminalApp::implementation
         return S_OK;
     }
 
-    uint64_t ContentManager::_anchorSequence(const SplitAnchor& anchor) const noexcept
+    uint64_t ContentManager::_anchorSequence(const IndependentTarget& target) const noexcept
     {
         // Called with _mutex held. Restart can reuse both the content ID and
         // a profile-supplied session GUID but always changes this registration.
+        const auto& anchor = *target.anchor;
         const auto it = _content.find(anchor.contentId);
-        if (!anchor.paneContentId || it == _content.end() || it->second.independent || it->second.agentHelper ||
+        if (!anchor.paneContentId || it == _content.end() || it->second.agentHelper ||
             anchor.sessionId == winrt::guid{} || it->second.sessionId != anchor.sessionId)
+        {
+            return 0;
+        }
+        if (it->second.independent)
+        {
+            // A managed leaf can leave and reappear without replacing its
+            // connection. Require its actual placement interval as well.
+            const auto peer = _independent.find(anchor.sessionId);
+            if (peer == _independent.end() || peer->second.finalizedAtMs || !peer->second.Matches(IndependentBinding{ anchor.sessionId, anchor.contentId, anchor.generation }))
+            {
+                return 0;
+            }
+            const auto& installed = peer->second.view.target;
+            if (installed.window.lock() != target.window.lock() || installed.tabId != target.tabId || installed.leafId != anchor.leafId || installed.leafId == target.leafId)
+            {
+                return 0;
+            }
+            // Managed content has no ordinary pane registration sequence.
+            // Its lifetime is indexed by content ID and the binding interval.
+            return peer->second.view.generation;
+        }
+        if (anchor.generation || anchor.leafId != winrt::guid{})
         {
             return 0;
         }
@@ -2213,7 +2258,7 @@ namespace winrt::TerminalApp::implementation
         RETURN_HR_IF(RO_E_CLOSED, _admission != Admission::Open);
         RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_RETRY), window->_revision != target.revision || (!readOnly && slot.finalizedAtMs));
         RETURN_HR_IF(E_BOUNDS, _lastClaim == UINT64_MAX || view.generation >= UINT64_MAX - 1 || window->_revision == UINT64_MAX);
-        const auto anchorSequence = target.anchor ? _anchorSequence(*target.anchor) : 0;
+        const auto anchorSequence = target.anchor ? _anchorSequence(target) : 0;
         RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_RETRY), target.anchor && !anchorSequence);
         view.phase = Presentation::Claimed;
         view.anchorSequence = anchorSequence;
@@ -2273,15 +2318,16 @@ namespace winrt::TerminalApp::implementation
         constexpr auto retry = HRESULT_FROM_WIN32(ERROR_RETRY);
         RETURN_HR_IF(retry, !window || window != expected.window.lock() || window->_revision != expected.revision);
         RETURN_HR_IF(retry, staged.revision != expected.revision || staged.tabId != expected.tabId || staged.leafId != expected.leafId);
-        RETURN_HR_IF(retry, staged.anchor != expected.anchor || (staged.anchor && _anchorSequence(*staged.anchor) != view.anchorSequence));
+        RETURN_HR_IF(retry, staged.anchor != expected.anchor || (staged.anchor && _anchorSequence(staged) != view.anchorSequence));
         RETURN_HR_IF(retry, readOnly != view.finalAtClaim || (!readOnly && slot.finalizedAtMs));
-        // New tabs and splits share one exclusive slot per terminal. This
-        // profile also limits each tab to one independently owned leaf.
+        // Exclusivity is per terminal and per leaf. Reusing a tab requires
+        // an explicitly staged split on the same window incarnation.
         for (const auto& [id, other] : _independent)
         {
             const auto& bound = other.view;
             if (bound.phase == Presentation::Bound && bound.Pinned(now) &&
-                (bound.target.tabId == staged.tabId || bound.target.leafId == staged.leafId))
+                (bound.target.leafId == staged.leafId ||
+                 (bound.target.tabId == staged.tabId && (!staged.anchor || bound.target.window.lock() != window))))
             {
                 return HRESULT_FROM_WIN32(ERROR_ALREADY_ASSIGNED);
             }

@@ -45,7 +45,7 @@ function Test-ForegroundShell {
     $id = Wait-Preview 'a foreground shell without a list Start or Show click' {
         $heading = (Find-Preview 'B9Status').Current.Name
         if ($heading -match '失败|未就绪') { throw $heading }
-        if (!(Find-Preview 'U2Shell')) { return }
+        if (!(Find-ShellControl)) { return }
         $root = [Windows.Automation.AutomationElement]::FromHandle($list.Window)
         if ($root.Current.ProcessId -ne $owner.Id) { throw 'Wrong foreground owner.' }
         $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Button)
@@ -60,9 +60,6 @@ function Test-ForegroundShell {
     $identity = 'U2-READY-' + $child.Id + '-' + ([guid]$id).ToString('D') + '-Workspace-65001'
     $null = Wait-ShellText $identity -Prompt
     Write-Host "PowerShell owner=$($owner.Id) session=$id PID=$($child.Id)"
-    Invoke-ForegroundPlus $list.Window
-    Wait-Preview 'second foreground start rejected without a new guide' { (Find-Preview 'B9Status').Current.Name -match '请先把已打开的会话回到后台' } | Out-Null
-    $list = Wait-BackgroundList 1 $id
     Invoke-PadAction $list.Window "U4Menu-$id"
     Invoke-PadAction $list.Window 'TabDetach'
     $list = Wait-BackgroundList 1

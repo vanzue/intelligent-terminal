@@ -32,32 +32,47 @@ namespace winrt::TerminalApp::implementation
         Anchor anchor;
         std::vector<Node> layout;
 
-        static std::optional<Anchor> Identify(const std::shared_ptr<Pane>& pane)
+        static std::optional<Anchor> Identify(const std::shared_ptr<Pane>& pane, weak_ref<Connection>* original = nullptr)
         {
             if (!pane || !pane->ContentId() || pane->IsHidden() || pane->IsAgentPane())
             {
                 return std::nullopt;
             }
-            const auto control = pane->GetTerminalControl();
-            if (!control || control.TransferState() != Microsoft::Terminal::Control::ContentTransferState::Owned ||
+            using Transfer = Microsoft::Terminal::Control::ContentTransferState;
+            auto control = pane->GetTerminalControl();
+            uint64_t generation{};
+            guid leafId{};
+            if (const auto content = pane->GetContent(); content && content.try_as<IIndependentPane>())
+            {
+                const auto managed = get_self<IndependentPaneContent>(content);
+                control = managed->SplitControl();
+                generation = managed->BindingGeneration();
+                leafId = managed->id;
+            }
+            if (!control || control.TransferState() != (generation ? Transfer::Prepared : Transfer::Owned) ||
                 control.ConnectionState() != Microsoft::Terminal::TerminalConnection::ConnectionState::Connected)
             {
                 return std::nullopt;
             }
-            return Anchor{ *pane->ContentId(), control.ContentId(), control.Connection().SessionId() };
+            const auto connection = control.Connection();
+            if (original)
+            {
+                *original = make_weak(connection);
+            }
+            return Anchor{ *pane->ContentId(), control.ContentId(), connection.SessionId(), generation, leafId };
         }
 
         static bool Eligible(const TerminalPage& page, const com_ptr<Tab>& tab)
         {
             return tab && tab->GetRootPane() && !page._windowPanesShutdown && !page._windowCloseAccepted && !page._receivingContentTransfer &&
                    !tab->KeepRunning() && !tab->IsZoomed() && !tab->IsChangingPaneVisibility() && !tab->HasHiddenPane() &&
-                   !tab->HasIndependentPane() && !tab->HasStashedAgentPane() && !tab->GetRootPane()->ContainsAgentPane();
+                   !tab->HasStashedAgentPane() && !tab->GetRootPane()->ContainsAgentPane();
         }
 
         static std::optional<IndependentSplit> Capture(TerminalPage& page, const bool allowTree = false)
         {
             const auto tab = page._GetFocusedTabImpl();
-            if (!Eligible(page, tab) || (!allowTree && tab->GetLeafPaneCount() != 1))
+            if (!Eligible(page, tab) || (!allowTree && (tab->GetLeafPaneCount() != 1 || tab->HasIndependentPane())))
             {
                 return std::nullopt;
             }
@@ -73,12 +88,13 @@ namespace winrt::TerminalApp::implementation
                     result.layout.push_back({ node, node->_splitState, node->_desiredSplitPosition, {}, {} });
                     return false;
                 }
-                const auto terminal = Identify(node);
+                weak_ref<Connection> original;
+                const auto terminal = Identify(node, &original);
                 if (!terminal)
                 {
                     return true;
                 }
-                result.layout.push_back({ node, SplitState::None, 0, terminal, make_weak(node->GetTerminalControl().Connection()) });
+                result.layout.push_back({ node, SplitState::None, 0, terminal, std::move(original) });
                 return false;
             });
             if (invalid)
@@ -129,7 +145,8 @@ namespace winrt::TerminalApp::implementation
                         leaf = node->_firstChild;
                     }
                 }
-                return Identify(leaf) == expected.terminal && leaf->GetTerminalControl().Connection() == expected.connection.get();
+                weak_ref<Connection> current;
+                return Identify(leaf, &current) == expected.terminal && current.get() == expected.connection.get();
             };
             return matches(matches, tab->GetRootPane()) && found && index == layout.size();
         }

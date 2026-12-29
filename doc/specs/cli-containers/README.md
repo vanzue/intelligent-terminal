@@ -45,10 +45,11 @@ with no visible windows. [U1](12-validation-and-proof.md#u1-one-terminal-in-a-sp
 places one of those same pads in a real split or a new tab. [U2](12-validation-and-proof.md#u2-real-powershell-session)
 uses the same runtime and presentation path with a real local PowerShell 7.
 [U3](12-validation-and-proof.md#u3-measured-powershell-viewport) fits that shell
-to the available panel. [U4](#try-the-u4-powershell-session) starts a managed
-shell directly from the tab bar and places it beside a selected ordinary
-leaf. These tests do not enable a public Attach button, general launch or
-external input.
+to the available panel. [U4](12-validation-and-proof.md#u4-native-entry-and-detach)
+starts a managed shell directly from the tab bar. [U5](#try-the-u5-powershell-sessions)
+lets distinct shells occupy adjacent panes, separate tabs or different windows
+of the same owner. These tests do not enable a public Attach button, general
+launch or external input.
 Production resource limits remain open.
 
 **A terminal is independent of its presentation.** Start a shell, a build or
@@ -79,12 +80,13 @@ Start with [the terminal and its view](attachable-terminals.md) and
 [agent interaction and scheduling](00-agent-interaction.md). A user showing
 or hiding a worker must not change who receives its result or wake the model.
 
-## Try the U4 PowerShell session
+## Try the U5 PowerShell sessions
 
 **This is a real local shell, not the B9 text pad or a sandbox.** Use only
 short experiments. The lab stops each session after 15 minutes, allows up to
-three records and displays one view at a time. Each shell starts without a
-view at 88 × 24. Its first measured view and later resizes change that grid.
+three records and permits **one view per shell**, not one per application.
+Each shell starts without a view at 88 × 24. Its first measured view and
+later resizes change that grid.
 It requires PowerShell 7 and its bundled PSReadLine under the standard Program
 Files installation. No existing shell or installed Terminal is adopted.
 
@@ -96,13 +98,12 @@ $exe = & $probe -PowerShell -StageOnly # add -SkipBuild if binaries are current
 & $exe
 ```
 
-1. In the **PowerShell lab only**, click the native **+** for a new foreground
-   shell or **Alt + click** it for a split beside the selected ordinary pane.
-   Alternatively choose **新建 PowerShell** to start in `Workspace` without
-   opening a view. **打开** places a background shell in a new tab; **分屏打开**
-   uses the selected leaf of a visible, non-kept ordinary terminal tree.
-   If a different shell already has a view (even a hidden one), choose
-   **回到后台** on that row before switching. The + button will not replace it.
+1. In the **PowerShell lab only**, click the native **+** to open shell A.
+   Choose **新建 PowerShell** to start shell B in `Workspace` without a view.
+   With A selected, click **分屏打开** on B. Alternatively, **Alt + click** the
+   native **+** to start a new shell beside the selected terminal. Click **+**
+   again to open a third shell in another tab. Use **定位** on a row to select
+   its tab and pane without creating another binding. The + button will not replace it.
 2. Run `$x = 42; $PID`. Resize the window and compare the row's **columns × rows**
    with `"$([Console]::WindowWidth) × $([Console]::WindowHeight)"`. Leave
    `$s = '中文'` unsubmitted. Hide via the pane header, resize the window and
@@ -110,14 +111,20 @@ $exe = & $probe -PowerShell -StageOnly # add -SkipBuild if binaries are current
    single-pane tab's context menu or the session row. Open the same row in
    the other placement, then press Enter and run `$s; $PID; $x`. Hiding or
    detaching does not shrink the application to zero cells.
-3. Run `Start-Sleep 10; $x++; $x` and close the **window** with X. Reopen
-   **the same executable** with `& $exe`. Run `$PID; $x` in the same row:
-   expect the original PID and 43. Rerunning the staging script creates
-   another layout, not a connection to this one.
+3. Run `Start-Sleep 10; $x++; $x` and close the **window** with X. Its
+   attached sessions go back to the list, including hidden and inactive
+   leaves. Reopen **the same executable** with `& $exe`. Use **打开** to put
+   A in a tab, then run `$PID; $x`: expect its original PID and 43. Running
+   the staging script again creates another owner, not a connection to this one.
 4. Run `exit 37`. After finalization, the row shows the exit code. Choose
    **查看末屏** for a text-only view of the sealed screen and **移除记录** to
    release it. The screen is not a restart prompt or complete scrollback.
-   Closing the **pane or tab** or confirming **终止** requests close instead.
+   Closing a **pane** requests termination of that shell. Closing a **tab**
+   closes all of its attached shells. **终止** requires a second click on the
+   same row within five seconds in the same window.
+5. For two windows, run `& $exe -w new` while one window is open. A shell
+   bound elsewhere is labeled **另一窗口已打开**. Detach it there before
+   reopening it here. Closing one window leaves the other window's views alone.
 
 The foreground and background paths start the same fixed PowerShell. The
 ordinary profile menu, startup, shortcuts and command-line `new-tab` are not
@@ -125,7 +132,7 @@ alternate entry points for the lab; the default ordinary tab is a guide.
 The experiment skips user profiles and PSReadLine history saving. It does
 not persist live sessions across owner exit. Stop all sessions before
 removing the layout; keep any files you created in `Workspace`. The
-[automated smoke cases](12-validation-and-proof.md#u3-measured-powershell-viewport)
+[automated smoke cases](12-validation-and-proof.md#u5-concurrent-shell-views)
 use separate disposable directories, never the hands-on executable.
 
 ## Try the B9 background list
