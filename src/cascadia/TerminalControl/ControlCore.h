@@ -304,6 +304,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         void Connection(const TerminalConnection::ITerminalConnection& connection);
         void HardResetWithoutErase();
         hstring ProgramStatusJson();
+        uint64_t ProgramStatusRevision() const;
         void AcknowledgeProgramStatus(uint64_t revision);
         void AcknowledgeProgramStatusForUserInput();
 
