@@ -1,0 +1,200 @@
+# Terminal Server: one owner, multiple clients
+
+[Overview](README.md) · [Roadmap](07-technical-roadmap.md) · [wtcli reference](../../wtcli-commands.md)
+
+**Decision: separate responsibilities before processes.** The target is one
+Terminal Server per instance scope. It owns the WT Protocol endpoint and the
+managed terminal runtime. A GUI client owns windows and renders views. `wtcli`
+and WTA use the same protocol; the runtime must also work without WTA.
+
+**Status:** TS1 is a source inventory; TS2 is the proposed boundary. There is
+no `TerminalServer.exe` today. B9 demonstrates a living `WindowsTerminal.exe`
+with zero windows, not a surviving server after that process exits. The
+[existing release gates](12-validation-and-proof.md#evidence-required-to-advance)
+still apply. TS numbers distinguish this work from the S1–S10 scenarios.
+
+```text
+wtcli ────────────────┐
+WTA (via wtcli today) ├── WT Protocol ── Terminal Server
+other clients ────────┘                   ├─ compatibility and event delivery
+                                          ├─ managed session registry
+                                          │    └─ terminal core ↔ ConPTY ↔ app / TUI
+                                          └─ binding coordinator ↔ GUI client(s)
+                                                                   └─ window / tab / pane
+                                                                      input, IME, Atlas
+```
+
+The diagram shows ownership, not a requirement to serialize frames over COM.
+A request for a terminal's exit status must not need a window. A request to
+focus a pane must not succeed merely because a connection is alive.
+
+## TS1: Current protocol inventory
+
+The [client](../../../src/tools/wtcli/main.cpp#L88) discovers a per-brand CLSID
+through `WT_COM_CLSID`. [WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L2168)
+sets up the [classic COM factory](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L258)
+in `WindowsTerminal.exe`. The wire contract is [ITerminalProtocol.idl](../../../src/host/proxy/ITerminalProtocol.idl)
+with `OpenConsoleProxy.dll`, not the `IProtocolServer` declaration alongside the
+[WinRT result types](../../../src/cascadia/TerminalProtocol/TerminalProtocol.idl).
+The [package](../../../src/cascadia/CascadiaPackage/Package.appxmanifest#L199)
+registers the interfaces, proxy and executable. Moving just the class would
+not move activation or instance discovery.
+
+There are two different searches today. `GetWindows()` snapshots live hosts.
+[GetProtocolPages](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1313)
+also includes retained pages. On a page, [_RuntimeTabs](../../../src/cascadia/TerminalApp/TabManagement.cpp#L999)
+includes kept tabs. Neither search is the independent session registry.
+Preserve that distinction during extraction, including with zero visible windows.
+
+The table covers the 23 command registrations, the 21 `ITerminalProtocol`
+methods, three `ITerminalProtocolNativeAgent` methods and the client callback.
+It lists primary calls, not every handshake or helper lookup. **Today** refers
+to the [COM implementation](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L775)
+and [page operations](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L158).
+The last column is a target responsibility, not a change to old verbs.
+
+| wtcli command | COM method | Today | Target responsibility |
+| --- | --- | --- | --- |
+| `info` | `Authenticate`, `GetCapabilities` | Compatibility handshake and method list | Server advertises supported contracts; client formats diagnostics. |
+| `test-pipe` | `ListWindows`, `GetCapabilities` | Connection probe, not a second pipe protocol | Client composes server and GUI diagnostics. |
+| `set-env` | — | Formats the inherited CLSID locally | Client only. No registration, lookup or session variable mutation. |
+| `list-windows` | `ListWindows` | Live hosts and most recent activation | Server aggregates GUI snapshots. No synthetic window for a detached job. |
+| `list-tabs` | `ListTabs` | Protocol pages; client defaults to first window | GUI reports tabs, including existing kept-tab semantics. |
+| `list-panes` | `ListPanes` | Protocol pages and tab filter; client can resolve first tab | GUI reports layout. Window ID `0` and tab ID `UINT32_MAX` are filter sentinels. |
+| `active-pane` | `GetActivePane` | Most recent host, focused tab, effective source pane | GUI resolves the source, not necessarily the focused agent control. |
+| `list-profiles` | `ListProfiles` | Capability check, then effective profiles on most recent page | Settings adapter; keep dynamic profile resolution, not a settings-file parse. |
+| `get-settings` | `GetSettings` | Reads settings file without a page; custom ACP projection in client | Settings adapter plus existing client projection. Do not confuse file and effective settings. |
+| `capture-pane` | `ReadPaneOutput` | Page finds control; text tail or last marked prompt | Keep the pane projection. New managed capture reads the authoritative grid, not the last N lines. |
+| `get-pane-context` | `GetPaneContext` | Explicit source across pages or effective source on most recent host; bounded text and pane metadata | GUI resolves source and membership; read the matching connection only. No focus fallback on explicit miss. |
+| `pane-status` | `GetProcessStatus` | Page resolves pane and projects connection state and optional root evidence | Preserve legacy mapping. Runtime supplies managed process and drain evidence separately. |
+| `wait-for` | `GetProcessStatus` | Client resolves once and polls on one connection | Keep legacy polling. A future managed wait follows the original connection, not its view. |
+| `new-tab` | `CreateTab`, `CreateAgentCliTab` | Explicit or most recent host, profile selection, pane creation and layout | GUI owns placement; server coordinates managed launch. `--background` still creates a tab. |
+| `split-pane` | `SplitPane`, `SplitAgentCliPane` | Live host, anchor pane, directory and split layout | GUI owns split geometry and focus. Existing split may focus the anchor; it is not an inert attach. |
+| `native-profile-resume` | `CreateNativeProfileResumeTab` | Exact nonzero window; direct creation receipt | Native-agent adapter plus GUI. Never convert a request result to a broadcast. |
+| `kill-pane` | `ClosePane` | Page requests normal pane close | GUI applies close policy. Not detach, and not an arbitrary process kill. |
+| `focus-pane` | `FocusPane` | Live windows, most recent first; may restore a kept group and summon the window | Route to the GUI. Do not invent a view for an unbound session. |
+| `send-keys` | `SendInput` | Client translates tokens unless `--raw`; page normalizes LF to CR and calls `TermControl` | Preserve the pane path. Managed input is a separate operation, not a fallback writer. |
+| `publish` | `SendEvent` | Raw JSON, classified at server | Server routes by event kind; receiving GUI performs UI work. |
+| `send-event` | `SendEvent` | Builds the `agent_event` envelope | Keep legacy hook compatibility. Missing source stays unknown, never the active pane. |
+| `agent-hook` | `SendEvent`, sometimes `GetPaneContext` | Hook bridge with explicit origin; best-effort delivery | Client adapts hook data; server routes; WTA owns agent semantics. |
+| `listen` | `Subscribe`, `Unsubscribe`, `OnEvent` | Per-subscriber delivery, reverse callback into client, local filtering | Server owns bounded delivery; client owns filtering, readiness and stdout. |
+| No dedicated CLI verbs | `GetSessionVariable`, `SetSessionVariable` | [Stored on Pane](../../../src/cascadia/TerminalApp/Pane.cpp#L2882) | Keep pane-scoped. Do not silently create runtime metadata with different lifetime. |
+
+### Compatibility cases that cross components
+
+- Preserve normal COM activation and the distinct existing-factory-only mode.
+  `native-profile-resume`, `agent-hook`, `send-event` for `agent.*`, and
+  `publish`/`listen` with `--existing-only` must never start a replacement
+  owner. A child of a long-lived session must still find its original endpoint
+  after GUI replacement. A brand CLSID alone does not identify a session.
+- Preserve HRESULTs, JSON shapes, optional fields, CLI exit codes, aliases,
+  version/capability checks and interface IDs/order. `--raw` does not remove
+  [page-side normalization](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L924).
+  An empty `SendInput` with a valid nonzero target remains a no-op.
+- [SendEvent](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L1540)
+  is not just pub/sub. Preserve directed UI notifications, broadcasts and
+  request results as distinct paths. Do not block producers on a slow sink.
+  Disconnecting a subscriber ends its delivery, not its terminal.
+- WTA's [CLI channel](../../../tools/wta/src/shell/wt_channel/cli_channel.rs#L1065)
+  is not the only consumer. Both [shell waits](../../../tools/wta/src/shell/shell_manager.rs#L376)
+  and the [WTA CLI](../../../tools/wta/src/cli/wt.rs#L622) use `wtcli wait-for`;
+  [managed publishers](../../../tools/wta/src/wt_protocol_events.rs#L175) use
+  non-activating delivery. Preserve session MCP confirmations and per-tab event
+  routing. The server does not acquire ACP sessions, prompts or scheduling.
+
+## TS2: State and interface boundaries
+
+| Object | Authoritative owner | Stable across | Not interchangeable with |
+| --- | --- | --- | --- |
+| Runtime instance | Server host | GUI disconnect/reconnect after process split | A brand, PID or previous owner after restart |
+| CLI container | Runtime registry | Attach, detach and resize | A pane, shell command or agent conversation |
+| Connection | Runtime, via `ConptyConnection` | A view change | Root process lifetime or a replacement connection |
+| Screen and history | Terminal Core | No view and no renderer device | A replay log, scrolled viewport or GUI bitmap |
+| GUI registration | Connected GUI client, registered at server | Window changes within that registration | A later registration with a reused numeric window ID |
+| Window, tab, pane | GUI client | Only their actual incarnations | Tab index, current selection or terminal identity |
+| Binding | Server coordinates; GUI confirms the installed leaf | One committed placement until invalidation | A pending claim or permanent ownership of content |
+
+A container is the retained terminal record, not a second execution ID. In the
+first profile its public address is the connection's `session_id` scoped to the
+live owner. `ContentId` stays private. No respawn or transfer to a new owner is
+implied. Each record has zero or one current binding. The GUI owns focus, TSF,
+selection gestures and physical measurements. The server owns accepted cell
+size, the ordered writer, parser, replies and finalization. Keep these
+[identity rules](02-identity-and-lifecycle.md) separate from the [destination
+checks](03-layout.md#destination-identity).
+
+### Proposed internal interfaces
+
+Extract the managed part of [ContentManager](../../../src/cascadia/TerminalApp/ContentManager.h#L67),
+not the entire class. Kept tab trees, page references and agent UI metadata
+stay with the GUI. Keep a single authoritative record per managed connection;
+the GUI caches a binding, not a second lifecycle. Likewise, keep the logical
+renderer state required for [headless parsing](10-headless-rendering.md#what-survives-without-an-engine)
+with the core. Atlas, swap chains and display measurements stay in the GUI.
+
+These are responsibilities, not new COM methods. Use immutable request/result
+values. Do not pass `TerminalPage`, live controls, renderer pointers or process
+handles as portable identities.
+
+| Boundary | Operations | Failure rule |
+| --- | --- | --- |
+| Protocol adapter | Decode, negotiate, select a legacy or managed operation, encode result | Unsupported stays unsupported. Never retry as another verb. |
+| Runtime registry | Start, inspect, wait, read grid, close, retain result | No page search or dependency on GUI message pumping. A missing record is not an exit code. |
+| Presentation directory | Register GUI incarnation, enumerate snapshots, resolve source/destination, withdraw | No GUI means no active pane. A stale client cannot complete work for its successor. |
+| Binding coordinator | Claim, commit/abort, resize, detach, revoke on disconnect | Serialize per record. Do not hold a registry lock over I/O, client calls or a renderer join. |
+| GUI adapter | Prepare inert leaf, place, present, focus, remove, report layout changes | Do not start a second connection to satisfy a display request. |
+| Event delivery | Publish ordered state changes and deliver eligible subscriptions | Bound each listener queue; never publish private managed state through the legacy broadcast path. |
+
+For a legacy request, resolve a pane via the GUI adapter or return the existing
+error. For a future managed request, resolve the session at the runtime, and
+consult the GUI only for operations that require a destination or interaction.
+Never search both registries until something matches. For example, a detached
+terminal can have a readable grid but no valid `focus-pane` target.
+
+**Example: a GUI disappears during attach.** The server reserves a claim for
+one registration, window incarnation, layout revision, tab and leaf. The GUI
+stages the inert destination and confirms that exact placement. Before commit,
+client loss aborts only this claim. After commit, invalidate the binding and
+old input/resize callbacks; keep independently owned content unbound unless
+an explicit close already won. A late first frame cannot revive the route.
+A lost acknowledgement is reconciled against the original request, never by
+relaunching. An explicit tab/window close retains its existing policy; B9's
+pre-close detach is an opt-in lab behavior, not a new default.
+
+**Example: zero GUI clients.** A live runtime still drains ConPTY and answers
+VT queries. The presentation directory has no windows; this says nothing about
+how many terminals exist. A GUI reconnect first receives an eligible list,
+not automatic focus or a new process. Availability of an external operation
+still depends on the [M3 contract](11-protocol-and-authorization.md). Loss of
+the runtime itself ends the live scope. No recovery from a saved GUID.
+
+## Migration and exit tests
+
+| Step | Change | Evidence required to advance |
+| --- | --- | --- |
+| TS1 | Inventory the current WT Protocol surface above. | Compare the command table to the CLI registrations, both server interfaces and the event sink. |
+| TS2 | Define ownership and failure rules above. | Review the two disconnect cases against the [binding state machine](09-state-machines.md) and existing gates. |
+| TS3 | Extract the first legacy read path behind an adapter, still in `WindowsTerminal.exe`. | Same status results and errors with a fake source and with live/kept pages; no change to discovery. |
+| TS4 | Route the remaining legacy methods through the in-process services. | No direct `WindowEmperor`/`TerminalPage` dependency in COM dispatch. Run CLI, WTA, event, kept-tab and multi-window regressions. |
+| TS5 | Prototype renderer synchronization, separate from command RPC. | Compare a full snapshot plus revisioned changes against the in-process screen. Test a missed revision, late frame, reconnect, reflow, wide cells, cursor, alternate screen, device loss and a slow client. Measure latency, CPU, memory and bytes transferred before choosing IPC. |
+| TS6 | Move the runtime and endpoint to a user-session `TerminalServer.exe` only after TS5 and the relevant gates. | One registration owner per scope across package variants, no double launch or split registry, existing-only behavior preserved, explicit quit drains and releases. |
+| TS7 | Run the GUI as a replaceable client. | Terminate a test GUI unexpectedly; a second GUI must show the original application PID, session, grid and subsequent output. Server loss must not silently recreate work. |
+
+### TS3 first change: pane status
+
+Use `pane-status` and `wait-for` as one read-only slice. Both converge on
+[GetProcessStatus](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L1114).
+Introduce a narrow legacy status source. The Windows Terminal implementation
+keeps the existing page search, dispatcher transition and
+[status projection](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L604).
+COM keeps argument checking and [JSON encoding](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L559).
+The adapter returns values, not a page or control. Do not expose B9 through
+this change or add a fallback from pane lookup to independent lookup.
+
+Characterize no match (`E_FAIL`), a matching pane without a control (`unknown`),
+connected (`running`), missing or non-connected connection (`exited`), and
+exit code known versus absent. Preserve `has_exit_code` and omission of
+`exit_code` when unavailable. Test no live windows with a kept page separately
+from no pages. A legacy `exited` projection is **not** evidence of managed
+stream completion. A managed wait must use the separate [finalization
+barrier](10-headless-rendering.md#finalization-barrier).

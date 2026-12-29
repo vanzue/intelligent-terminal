@@ -121,6 +121,8 @@ namespace winrt::TerminalApp::implementation
         HRESULT AbortIndependent(const IndependentClaim& claim) noexcept;
         HRESULT CommitIndependent(const IndependentClaim& claim, const IndependentTarget& staged, IndependentBinding& binding) noexcept;
         HRESULT DetachIndependent(const IndependentBinding& binding) noexcept;
+        // Internal only. The result describes the signal, not a permission to paint.
+        [[nodiscard]] Windows::Foundation::IAsyncOperation<int32_t> ResizeIndependent(const IndependentBinding& binding, uint32_t columns, uint32_t rows);
         Microsoft::Terminal::Control::ControlInteractivity ResolveIndependentView(const IndependentBinding& binding, bool& readOnly) const;
         uint64_t IndependentViewGeneration(const winrt::guid& sessionId) const;
 
@@ -394,6 +396,7 @@ namespace winrt::TerminalApp::implementation
             bool Pinned(uint64_t now) const noexcept;
             void Unbind() noexcept;
         };
+        struct IndependentResize;
         struct IndependentSlot
         {
             uint64_t contentId;
@@ -401,6 +404,7 @@ namespace winrt::TerminalApp::implementation
             IndependentPhase phase{ IndependentPhase::Starting };
             uint64_t finalizedAtMs{};
             IndependentView view{};
+            std::weak_ptr<IndependentResize> resize{};
             bool Matches(const IndependentClaim& claim) const noexcept
             {
                 return phase == IndependentPhase::Available && contentId == claim.contentId &&

@@ -8,22 +8,59 @@
 #endif
 
 #include <atomic>
+#include <wil/resource.h>
 
-// One client, no external transport. The probe DLL owns this block for the
-// process lifetime. Publish the readback once, after Present1 returns.
+namespace winrt::Microsoft::Terminal::Control
+{
+    struct TermControl;
+    struct ControlCore;
+}
+
+// One presentation at a time, no external transport. The probe DLL owns this
+// block for the process lifetime. Publish readback only after Present1 returns.
 struct ColdBindTrace
 {
     std::atomic<const void*> core{};
     std::atomic<const void*> atlas{};
     std::atomic<unsigned> starts{}, grids{}, resizes{}, writes{}, inputs{}, focus{}, controls{}, panels{}, tabs{};
-    std::atomic<unsigned> attempts{};
+    std::atomic<unsigned> attempts{}, engines{}, retired{};
+    // One optional, bounded stop after signal submission, with no grid lock.
+    // The UI dispatcher observes the worker but never waits for it.
+    DWORD ownerThread{};
+    wil::unique_event resumeResize;
+    std::atomic<bool> resizePaused{};
     // UI-thread only. The owner must revalidate the destination after a
     // layout yield and again when the renderer posts the swap-chain handle.
-    HRESULT (*validate)() noexcept {};
+    uint64_t binding{}; // Per-presentation cookie, not a session identifier.
+    uint64_t presentingContent{}; // B8/B9 can show a grid other than the newest.
+    HRESULT (*validate)(uint64_t) noexcept {};
+    enum class TextAction
+    {
+        Inactive,
+        Active,
+        FixedCommit,
+        PrepareDetach
+    };
+    HRESULT (*textInput)(const winrt::Microsoft::Terminal::Control::TermControl&, TextAction) noexcept {};
+    bool manual{}; // Never read back a user's text or pixels in the hands-on fixture.
+    HRESULT (*redraw)(const winrt::Microsoft::Terminal::Control::ControlCore&, uint64_t) noexcept {};
+    std::atomic<HRESULT> afterPanel{ E_PENDING }; // Separate from the first-frame oracle.
+    bool returning{};
+    bool reflowed{}; // Set after the client's size and CPR acknowledgement, before Atlas starts.
     std::atomic<HRESULT> layout{ E_PENDING }, panel{ E_PENDING }, presented{ E_PENDING };
     HRESULT readback{ E_PENDING };
     unsigned width{}, height{}, ink{}, glyphs{};
     int cursorX{}, cursorY{};
+
+    // Only after the previous renderer has joined. Detach, not the test
+    // driver, must clear the engine pointer and balance lifetime counters.
+    void beginRebind(const bool previouslyPresented = true) noexcept
+    {
+        panels = attempts = 0;
+        layout = panel = presented = afterPanel = E_PENDING;
+        readback = E_PENDING;
+        returning = previouslyPresented;
+    }
 };
 
 inline ColdBindTrace& coldTrace() noexcept

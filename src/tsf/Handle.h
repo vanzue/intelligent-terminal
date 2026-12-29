@@ -48,6 +48,7 @@ namespace Microsoft::Console::TSF
         void AssociateFocus(IDataProvider* provider) const;
         void Focus(IDataProvider* provider) const;
         void Unfocus(IDataProvider* provider) const;
+        bool IsProvider(const IDataProvider* provider) const noexcept;
         bool HasActiveComposition() const noexcept;
         void FlushPendingComposition() const noexcept;
 

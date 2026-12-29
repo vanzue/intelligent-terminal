@@ -237,6 +237,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
     void TsfDataProvider::HandleOutput(std::wstring_view text)
     {
+        if (_termControl->_IsClosing())
+        {
+            return;
+        }
         const auto core = _getCore();
         if (!core)
         {
@@ -285,11 +289,48 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
         _core = _interactivity.Core();
 #ifdef WT_TEST_COLD_BIND
-        if (get_self<ControlCore>(_core) == coldTrace().core.load())
+        // A shelf can own several live cores. Only borrow the exact content
+        // chosen at commit, never whichever client happened to start last.
+        if (coldTrace().manual ? _interactivity.Id() == coldTrace().presentingContent : get_self<ControlCore>(_core) == coldTrace().core.load())
         {
             // Borrowed by the single post-commit fixture. Close must detach,
             // never close the owner's live connection on a failed presentation.
             _contentState = ContentState::Prepared;
+            _testBinding = coldTrace().binding;
+            coldTrace().textInput = [](const Control::TermControl& control, const ColdBindTrace::TextAction action) noexcept -> HRESULT {
+                try
+                {
+                    const auto self = get_self<TermControl>(control);
+                    const auto& tsf = GetTSFHandle();
+                    RETURN_HR_IF(E_NOTIMPL, !tsf);
+                    RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), tsf.HasActiveComposition());
+                    if (action == ColdBindTrace::TextAction::PrepareDetach)
+                    {
+                        // A completed composition may still have a pending TSF edit.
+                        // Flush only this provider and recheck after the callout.
+                        RETURN_IF_FAILED(coldTrace().validate(self->_testBinding));
+                        if (tsf.IsProvider(&self->_tsfDataProvider))
+                        {
+                            tsf.FlushPendingComposition();
+                        }
+                        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), tsf.HasActiveComposition());
+                        return coldTrace().validate(self->_testBinding);
+                    }
+                    const auto expected = action != ColdBindTrace::TextAction::Inactive;
+                    if (self->_focused != expected || tsf.IsProvider(&self->_tsfDataProvider) != expected)
+                    {
+                        return S_FALSE;
+                    }
+                    if (action == ColdBindTrace::TextAction::FixedCommit)
+                    {
+                        // Test the committed-text callback, not a real IME candidate session.
+                        RETURN_IF_FAILED(coldTrace().validate(self->_testBinding));
+                        self->_tsfDataProvider.HandleOutput(L"\u4e2d\u6587");
+                    }
+                    return S_OK;
+                }
+                CATCH_RETURN()
+            };
             ++coldTrace().controls;
         }
 #endif
@@ -356,15 +397,19 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         // Initialize the terminal only once the swapchainpanel is loaded - that
         //      way, we'll be able to query the real pixel size it got on layout
         _layoutUpdatedRevoker = SwapChainPanel().LayoutUpdated(winrt::auto_revoke, [this](auto /*s*/, auto /*e*/) {
+            if (_IsClosing())
+            {
+                return;
+            }
 #ifdef WT_TEST_COLD_BIND
-            if (get_self<ControlCore>(_core) == coldTrace().core.load())
+            if (_testBinding)
             {
                 // No production activation entry until the full view lifetime
                 // and admission contract is in place. Never fall back to Create.
                 try
                 {
-                    THROW_IF_FAILED(coldTrace().validate());
-                    if (!_InitializeTerminal(InitializeReason::Cold))
+                    THROW_IF_FAILED(coldTrace().validate(_testBinding));
+                    if (!_InitializeTerminal(coldTrace().returning ? InitializeReason::Rebind : InitializeReason::Cold))
                     {
                         return; // Wait for a nonempty panel.
                     }
@@ -567,6 +612,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _IsClosing() || _contentState != ContentState::Owned);
         _transferOwningHwnd = OwningHwnd();
         _contentState = ContentState::Suspended;
+        _StopAutoScroll();
         _interactivity.Detach();
     }
 
@@ -1044,6 +1090,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     // - <none>
     void TermControl::SendInput(const winrt::hstring& wstr)
     {
+        // A retired control can outlive the tab and still hold the live core.
+        // Reject before preview, broadcast or delivery to the next view.
+        THROW_HR_IF(RO_E_CLOSED, _contentState == ContentState::Detached);
         // Dismiss any previewed input.
         PreviewInput(hstring{});
 
@@ -1381,7 +1430,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         // MSFT 33353327: We're purposefully not using _initializedTerminal to ensure we're fully initialized.
         // Doing so makes us return nullptr when XAML requests an automation peer.
         // Instead, we need to give XAML an automation peer, then fix it later.
-        if (!_IsClosing() && _contentState != ContentState::Detached)
+        if (!_IsClosing())
         {
             // It's unexpected that interactivity is null even when we're not closing or in detached state.
             THROW_HR_IF_NULL(E_UNEXPECTED, _interactivity);
@@ -1423,7 +1472,11 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
     void TermControl::RenderEngineSwapChainChanged(IInspectable /*sender*/, IInspectable args)
     {
-        // This event comes in on the UI thread
+        // An event already in dispatch can outlive its revoker.
+        if (_IsClosing())
+        {
+            return;
+        }
         HANDLE h = reinterpret_cast<HANDLE>(winrt::unbox_value<uint64_t>(args));
         _AttachDxgiSwapChainToXaml(h);
     }
@@ -1494,9 +1547,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     {
         auto nativePanel = SwapChainPanel().as<ISwapChainPanelNative2>();
 #ifdef WT_TEST_COLD_BIND
-        if (get_self<ControlCore>(_core) == coldTrace().core.load())
+        if (_testBinding)
         {
-            const auto current = coldTrace().validate();
+            const auto current = coldTrace().validate(_testBinding);
             ++coldTrace().panels;
             coldTrace().panel = FAILED(current) ? current : nativePanel->SetSwapChainHandle(swapChainHandle);
             return;
@@ -1525,7 +1578,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             return false;
         }
 
-        // If we're re-attaching an existing content, then we want to proceed even though the Terminal was already initialized.
+        const auto retained = reason == InitializeReason::Cold || reason == InitializeReason::Rebind;
         if (reason == InitializeReason::Create)
         {
             const auto coreInitialized = _core.Initialize(panelWidth,
@@ -1547,10 +1600,18 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                 _core.Connection().Start();
             }
         }
-        else if (reason == InitializeReason::Cold)
+        else if (retained)
         {
             THROW_HR_IF(E_INVALIDARG, panelScaleX != panelScaleY);
-            THROW_IF_FAILED(get_self<ControlCore>(_core)->InitializeColdPresentation(panelWidth, panelHeight, panelScaleX));
+            const auto core = get_self<ControlCore>(_core);
+            if (reason == InitializeReason::Cold)
+            {
+                THROW_IF_FAILED(core->InitializeColdPresentation(panelWidth, panelHeight, panelScaleX));
+            }
+            else
+            {
+                THROW_IF_FAILED(core->ReattachPresentation(panelWidth, panelHeight, panelScaleX));
+            }
             _interactivity.Initialize();
             // Replaying terminal appearance here can overwrite VT palette and
             // cursor changes. Only initialize the destination's XAML brushes.
@@ -1562,7 +1623,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         }
 
         _core.EnablePainting();
-        if (reason != InitializeReason::Cold)
+        if (!retained)
         {
             _UpdateAppearanceFromUIThread(_core.FocusedAppearance());
         }
@@ -1675,7 +1736,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                                    const WORD scanCode,
                                    const winrt::Microsoft::Terminal::Core::ControlKeyStates modifiers)
     {
-        return _core.SendCharEvent(character, scanCode, modifiers);
+        return !_IsClosing() && _core.SendCharEvent(character, scanCode, modifiers);
     }
 
     void TermControl::_acknowledgeProgramStatusForUserInput(const bool requireFocus)
@@ -1704,6 +1765,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
     void TermControl::RawWriteString(const winrt::hstring& text)
     {
+        THROW_HR_IF(RO_E_CLOSED, _contentState == ContentState::Detached);
         _invalidateAgentContextMenu();
         _core.SendInput(text);
     }
@@ -2120,6 +2182,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                                        const winrt::Microsoft::Terminal::Core::ControlKeyStates modifiers,
                                        const bool keyDown)
     {
+        if (_IsClosing())
+        {
+            return false;
+        }
         if (keyDown)
         {
             _invalidateAgentContextMenu();
@@ -2397,6 +2463,11 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                                    const bool midButtonDown,
                                    const bool rightButtonDown)
     {
+        // Direct wheel delivery can outlive the XAML pointer handlers.
+        if (_IsClosing())
+        {
+            return false;
+        }
         const auto modifiers = _GetPressedModifierKeys();
 
         Control::MouseButtonState state{};
@@ -2541,15 +2612,18 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         if (_autoScrollingPointerPoint &&
             pointerId == _autoScrollingPointerPoint->PointerId())
         {
-            _autoScrollingPointerPoint = std::nullopt;
-            _autoScrollVelocity = 0;
-            _lastAutoScrollUpdateTime = std::nullopt;
+            _StopAutoScroll();
+        }
+    }
 
-            // Apparently this check is not necessary but greatly improves performance
-            if (_autoScrollTimer.IsEnabled())
-            {
-                _autoScrollTimer.Stop();
-            }
+    void TermControl::_StopAutoScroll()
+    {
+        _autoScrollingPointerPoint.reset();
+        _autoScrollVelocity = 0;
+        _lastAutoScrollUpdateTime.reset();
+        if (_autoScrollTimer.IsEnabled())
+        {
+            _autoScrollTimer.Stop();
         }
     }
 
@@ -2561,7 +2635,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     void TermControl::_UpdateAutoScroll(const Windows::Foundation::IInspectable& /* sender */,
                                         const Windows::Foundation::IInspectable& /* e */)
     {
-        if (_autoScrollVelocity != 0)
+        if (!_IsClosing() && _autoScrollVelocity != 0)
         {
             const auto timeNow = std::chrono::high_resolution_clock::now();
 
@@ -2715,9 +2789,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     void TermControl::_SwapChainScaleChanged(const Windows::UI::Xaml::Controls::SwapChainPanel& sender,
                                              const Windows::Foundation::IInspectable& /*args*/)
     {
-        const auto scaleX = sender.CompositionScaleX();
-
-        _core.ScaleChanged(scaleX);
+        if (!_IsClosing())
+        {
+            _core.ScaleChanged(sender.CompositionScaleX());
+        }
     }
 
     // Method Description:
@@ -2827,6 +2902,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     // - Initiate a paste operation.
     void TermControl::PasteTextFromClipboard()
     {
+        THROW_HR_IF(RO_E_CLOSED, _IsClosing());
         _acknowledgeProgramStatusForUserInput(false);
         _interactivity.RequestPasteTextFromClipboard();
     }
@@ -2992,7 +3068,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             // On Win10 we don't destroy window threads due to bugs in DesktopWindowXamlSource.
             // In turn, we leak TermControl instances. This results in constant HWND messages
             // while the thread is supposed to be idle. Stop these timers avoids this.
-            _autoScrollTimer.Stop();
+            _StopAutoScroll();
             _bellLightTimer.Stop();
 
             // This is absolutely crucial, as the TSF code tries to hold a strong reference to _tsfDataProvider,
@@ -3020,19 +3096,19 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         {
             return;
         }
-#ifdef WT_TEST_COLD_BIND
-        if (get_self<ControlCore>(_core) == coldTrace().core.load())
-        {
-            _layoutUpdatedRevoker.revoke();
-        }
-#endif
+        // Block reentrant calls before revoking handlers or releasing the view.
+        _contentState = ContentState::Detached;
+        // A detached control may stay alive past the next attach. Its later
+        // LostFocus event is ignored, so release only its own TSF provider now.
+        _focused = false;
+        GetTSFHandle().Unfocus(&_tsfDataProvider);
+        _StopAutoScroll();
+        _layoutUpdatedRevoker.revoke();
         _revokers = {};
 
         Control::ControlInteractivity old{ nullptr };
         std::swap(old, _interactivity);
         old.Detach();
-
-        _contentState = ContentState::Detached;
     }
 
     // Method Description:
@@ -3041,7 +3117,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     // - viewTop: the viewTop to scroll to
     void TermControl::ScrollViewport(int viewTop)
     {
-        ScrollBar().Value(viewTop);
+        if (!_IsClosing())
+        {
+            ScrollBar().Value(viewTop);
+        }
     }
 
     int TermControl::ScrollOffset() const
@@ -3599,12 +3678,21 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     //   broadcast as well.
     void TermControl::_pasteTextWithBroadcast(const winrt::hstring& text)
     {
+        // The drag data was fetched asynchronously. Its source view may have
+        // detached during that wait or may detach inside the broadcast.
+        if (_IsClosing())
+        {
+            return;
+        }
         // only broadcast if there's an actual listener. Saves the overhead of some object creation.
         if (StringSent)
         {
             StringSent.raise(*this, winrt::make<StringSentEventArgs>(text));
         }
-        _core.PasteText(text);
+        if (!_IsClosing())
+        {
+            _core.PasteText(text);
+        }
     }
 
     // Method Description:
@@ -4274,12 +4362,17 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
     void TermControl::_coreOutputIdle(const IInspectable& /*sender*/, const IInspectable& /*args*/)
     {
+        if (_IsClosing())
+        {
+            return;
+        }
         get_self<ControlCore>(_core)->RefreshHoveredCell();
         _refreshSearch();
     }
 
     void TermControl::OwningHwnd(uint64_t owner)
     {
+        THROW_HR_IF(RO_E_CLOSED, _contentState == ContentState::Detached);
         _core.OwningHwnd(owner);
     }
 
@@ -4305,6 +4398,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
     void TermControl::PreviewInput(const winrt::hstring& text)
     {
+        THROW_HR_IF(RO_E_CLOSED, _contentState == ContentState::Detached);
         get_self<ControlCore>(_core)->PreviewInput(text);
 
         if (!text.empty())
@@ -4561,9 +4655,12 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     void TermControl::_PasteCommandHandler(const IInspectable& /*sender*/,
                                            const IInspectable& /*args*/)
     {
+        if (_IsClosing())
+        {
+            return;
+        }
         _agentContextMenuAction(L"dismiss");
-        _acknowledgeProgramStatusForUserInput(false);
-        _interactivity.RequestPasteTextFromClipboard();
+        PasteTextFromClipboard();
         ContextMenu().Hide();
         SelectionContextMenu().Hide();
     }
@@ -4616,6 +4713,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
     void TermControl::CursorVisibility(Control::CursorDisplayState cursorVisibility)
     {
+        if (_contentState == ContentState::Detached)
+        {
+            return;
+        }
         _cursorVisibility = cursorVisibility;
 
         // NOTE: This code is specific to broadcast input. It's never been well integrated.

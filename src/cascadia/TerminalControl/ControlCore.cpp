@@ -352,21 +352,29 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             _dispatcher = controller.DispatcherQueue();
         }
 
-        const auto shared = _shared.lock();
+        _installDispatcherCallbacks();
+    }
+
+    void ControlCore::_installDispatcherCallbacks()
+    {
+        // Timer cancellation cannot recall an already enqueued dispatcher item.
+        // Capture the publication at installation, not when the timer fires.
+        const auto publication = ++_callbackGeneration;
+        SharedState next;
         // Raises an OutputIdle event once there hasn't been any output for at least 100ms.
         // It also updates all regex patterns in the viewport.
         //
         // NOTE: Calling UpdatePatternLocations from a background
         // thread is a workaround for us to hit GH#12607 less often.
-        shared->outputIdle = std::make_unique<til::throttled_func<>>(
+        next.outputIdle = std::make_unique<til::throttled_func<>>(
             til::throttled_func_options{
                 .delay = std::chrono::milliseconds{ 100 },
                 .debounce = true,
                 .trailing = true,
             },
-            [this, weakThis = get_weak(), dispatcher = _dispatcher]() {
-                dispatcher.TryEnqueue(DispatcherQueuePriority::Normal, [weakThis]() {
-                    if (const auto self = weakThis.get(); self && !self->_IsClosing())
+            [this, weakThis = get_weak(), dispatcher = _dispatcher, publication]() {
+                dispatcher.TryEnqueue(DispatcherQueuePriority::Normal, [weakThis, publication]() {
+                    if (const auto self = weakThis.get(); self && self->_callbackGeneration.load() == publication && !self->_IsClosing())
                     {
                         self->OutputIdle.raise(*self, nullptr);
                     }
@@ -378,39 +386,42 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                 // Theoretically `debounced_func_trailing` should call `WaitForThreadpoolTimerCallbacks()`
                 // with cancel=true on destruction, which should ensure that our use of `this` here is safe.
                 const auto lock = _terminal->LockForWriting();
-                _terminal->UpdatePatternsUnderLock();
+                if (_callbackGeneration.load() == publication)
+                {
+                    _terminal->UpdatePatternsUnderLock();
+                }
             });
 
         // If you rapidly show/hide Windows Terminal, something about GotFocus()/LostFocus() gets broken.
         // We'll then receive easily 10+ such calls from WinUI the next time the application is shown.
-        shared->focusChanged = std::make_unique<til::throttled_func<bool>>(
+        next.focusChanged = std::make_unique<til::throttled_func<bool>>(
             til::throttled_func_options{
                 .delay = std::chrono::milliseconds{ 25 },
                 .debounce = true,
                 .trailing = true,
             },
-            [this](const bool focused) {
-                // Theoretically `debounced_func_trailing` should call `WaitForThreadpoolTimerCallbacks()`
-                // with cancel=true on destruction, which should ensure that our use of `this` here is safe.
-                _focusChanged(focused);
+            [this, publication](const bool focused) {
+                if (!_reservation || _callbackGeneration.load() == publication)
+                {
+                    _focusChanged(focused);
+                }
             });
 
         // Scrollbar updates are also expensive (XAML), so we'll throttle them as well.
-        shared->updateScrollBar = std::make_shared<ThrottledFunc<Control::ScrollPositionChangedArgs>>(
+        next.updateScrollBar = std::make_shared<ThrottledFunc<Control::ScrollPositionChangedArgs>>(
             _dispatcher,
             til::throttled_func_options{
                 .delay = std::chrono::milliseconds{ 8 },
                 .trailing = true,
             },
-            [weakThis = get_weak()](const auto& update) {
-                if (auto core{ weakThis.get() }; core && !core->_IsClosing())
+            [weakThis = get_weak(), publication](const auto& update) {
+                if (auto core{ weakThis.get() }; core && core->_callbackGeneration.load() == publication && !core->_IsClosing())
                 {
                     // GH#20219: re-evaluate if we're hovering over a hyperlink after scrolling
                     core->_refreshHoveredCell();
                     core->ScrollPositionChanged.raise(*core, update);
                 }
             });
-        const auto publication = ++_programStatusPublication;
         auto notification = std::make_shared<ProgramStatusNotification>();
         notification->callback = std::make_shared<ThrottledFunc<uint64_t>>(
             _dispatcher,
@@ -420,7 +431,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             },
             [weakThis = get_weak(), publication, weakNotification = std::weak_ptr{ notification }](const uint64_t generation) {
                 const auto notification = weakNotification.lock();
-                if (const auto self = weakThis.get(); notification && self && self->_programStatusPublication.load() == publication && !self->_closing.load())
+                if (const auto self = weakThis.get(); notification && self && self->_callbackGeneration.load() == publication && !self->_closing.load())
                 {
                     notification->pending = false;
                     if (self->_connectionGeneration.load() != generation)
@@ -429,7 +440,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                         return;
                     }
                     self->ProgramStatusChanged.raise(*self, nullptr);
-                    if (self->_programStatusPublication.load() == publication &&
+                    if (self->_callbackGeneration.load() == publication &&
                         self->_connectionGeneration.load() == generation && !self->_closing.load())
                     {
                         // Redraw ordinary consumers, but do not manufacture a parsed OSC 9;4 receipt.
@@ -437,6 +448,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                     }
                 }
             });
+        {
+            const auto shared = _shared.lock();
+            std::swap(*shared, next);
+        }
         _programStatusNotification.store(std::move(notification));
     }
 
@@ -483,6 +498,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
     void ControlCore::Detach()
     {
+        // Retire queued work before waiting for any in-flight rendering.
+        ++_callbackGeneration;
+        _programStatusNotification.store(nullptr);
+
         // Disable the renderer, so that it doesn't try to start any new frames
         // for our engines while we're not attached to anything.
         _renderer->TriggerTeardown();
@@ -501,15 +520,36 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             }
             _panelWidth = _panelHeight = _compositionScale = 0;
         }
+#ifdef WT_TEST_COLD_BIND
+        if (_reservation && coldTrace().atlas.exchange(nullptr))
+        {
+            ++coldTrace().retired;
+        }
+#endif
 
-        // Clear out any throttled funcs that we had wired up to run on this UI
-        // thread. These will be recreated in _setupDispatcherAndCallbacks, when
-        // we're re-attached to a new control (on a possibly new UI thread).
-        const auto shared = _shared.lock();
-        shared->outputIdle.reset();
-        shared->updateScrollBar.reset();
-        ++_programStatusPublication;
-        _programStatusNotification.store(nullptr);
+        // Timer destruction can wait for a callback that needs the grid lock.
+        // Never join it while holding _shared (output takes those locks in reverse).
+        SharedState retiredCallbacks;
+        {
+            const auto shared = _shared.lock();
+            retiredCallbacks.outputIdle = std::move(shared->outputIdle);
+            retiredCallbacks.updateScrollBar = std::move(shared->updateScrollBar);
+            if (_reservation)
+            {
+                retiredCallbacks.focusChanged = std::move(shared->focusChanged);
+            }
+        }
+        if (_reservation)
+        {
+            // XAML may lose focus only after the view is removed. Join any
+            // in-flight gain before balancing it; Terminal::FocusChanged
+            // suppresses a duplicate loss. Managed connections queue writes.
+            retiredCallbacks.focusChanged.reset();
+            if (!_closing.load() && !_finalizedAtMs.load())
+            {
+                _focusChanged(false);
+            }
+        }
     }
 
     void ControlCore::AttachToNewControl()
@@ -654,8 +694,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         {
             return;
         }
-        // Dispatcher rebinding may wait for callbacks while holding _shared.
-        // Do not acquire that lock from a callback holding the parser lock.
+        // No dispatcher setup or callback joins on the parser path.
         const auto notification = _programStatusNotification.load();
         if (notification && !notification->pending.exchange(true))
         {
@@ -845,6 +884,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     try
     {
         RETURN_HR_IF(E_INVALIDARG, !columns || columns > SHRT_MAX || !rows || rows > SHRT_MAX);
+#ifdef WT_TEST_COLD_BIND
+        RETURN_HR_IF(RPC_E_WRONG_THREAD, GetCurrentThreadId() == coldTrace().ownerThread);
+#endif
         const til::size target{ gsl::narrow_cast<int>(columns), gsl::narrow_cast<int>(rows) };
         const auto lock = _terminal->LockForWriting();
         RETURN_HR_IF(RO_E_CLOSED, _closing.load() || _finalizedAtMs.load());
@@ -881,6 +923,18 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                 if (SUCCEEDED(result))
                 {
                     source.Resize(rows, columns);
+#ifdef WT_TEST_COLD_BIND
+                    // B5 stops in the real unlocked handoff. Natural EOF or
+                    // destination withdrawal must precede its completion.
+                    auto& trace = coldTrace();
+                    if (trace.resumeResize)
+                    {
+                        trace.resizePaused = true;
+                        const auto resumed = trace.resumeResize.wait(12000);
+                        trace.resizePaused = false;
+                        THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_TIMEOUT), !resumed);
+                    }
+#endif
                 }
             }
             catch (...)
@@ -1069,6 +1123,16 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     }
 
     HRESULT ControlCore::InitializeColdPresentation(const float width, const float height, const float scale) noexcept
+    {
+        return _initializeRetainedPresentation(width, height, scale, false);
+    }
+
+    HRESULT ControlCore::ReattachPresentation(const float width, const float height, const float scale) noexcept
+    {
+        return _initializeRetainedPresentation(width, height, scale, true);
+    }
+
+    HRESULT ControlCore::_initializeRetainedPresentation(const float width, const float height, const float scale, const bool returning) noexcept
     try
     {
         RETURN_HR_IF(RPC_E_WRONG_THREAD, !_dispatcher.HasThreadAccess());
@@ -1082,8 +1146,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         RETURN_HR_IF(RO_E_CLOSED, _closing.load() || _finalizedAtMs.load() || _drainStatus.load() != Status::Pending);
         RETURN_HR_IF(RO_E_CLOSED, !_connection || _responseState != TerminalConnection::ConnectionState::Connected);
         RETURN_HR_IF(RO_E_CLOSED, _connection.as<TerminalConnection::IConptyDrain>()->TransportEnd() != Status::Pending);
-        // Reattachment needs new dispatcher callbacks, not just a new engine.
-        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, _presentationGeneration != 0);
+        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, returning != (_presentationGeneration != 0));
 
         // No grid creation, settings replay, resize or connection start. Reject
         // a mismatched measurement before publishing an engine or a font.
@@ -1107,9 +1170,30 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         _panelWidth = width;
         _panelHeight = height;
         _compositionScale = scale;
+        if (returning)
+        {
+            // Same owner dispatcher, different window. Detach already joined
+            // the retired timers. No AttachToNewControl or old swap chain.
+            _installDispatcherCallbacks();
+        }
         _renderer->TriggerRedrawAll(true, true);
 #ifdef WT_TEST_COLD_BIND
+        ++coldTrace().engines;
         coldTrace().atlas = _renderEngine.get();
+        coldTrace().redraw = [](const Control::ControlCore& control, uint64_t cookie) noexcept -> HRESULT {
+            try
+            {
+                auto& trace = coldTrace();
+                RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, !trace.manual || GetCurrentThreadId() != trace.ownerThread);
+                RETURN_IF_FAILED(trace.validate(cookie));
+                const auto self = get_self<ControlCore>(control);
+                const auto guard = self->_terminal->LockForWriting();
+                RETURN_HR_IF(RO_E_CLOSED, !self->_renderEngine || self->_renderEngine.get() != trace.atlas.load() || self->_closing.load());
+                self->_renderer->TriggerRedrawAll();
+                return S_OK;
+            }
+            CATCH_RETURN()
+        };
 #endif
         const auto size = _actualFont.GetSize();
         FontSizeChanged.raise(*this, winrt::make<FontSizeChangedArgs>(size.width, size.height));
@@ -1142,7 +1226,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     // - wstr: the string of characters to write to the terminal connection.
     // Return Value:
     // - <none>
-    void ControlCore::_sendInputToConnection(std::wstring_view wstr)
+    void ControlCore::_sendInputToConnection(std::wstring_view wstr, const TerminalConnection::ITerminalConnection& connection)
     {
         if (_reservation)
         {
@@ -1153,9 +1237,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             THROW_HR_IF(RO_E_CLOSED, _closing.load() || _finalizedAtMs.load() || _drainStatus.load() != TerminalConnection::DrainStatus::Pending);
             THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), _resizingGrid);
         }
-        if (_connection)
+        if (connection)
         {
-            _connection.WriteInput(winrt_wstring_to_array_view(wstr));
+            connection.WriteInput(winrt_wstring_to_array_view(wstr));
         }
     }
 
@@ -1166,6 +1250,11 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     // Return Value:
     // - <none>
     void ControlCore::SendInput(const std::wstring_view wstr)
+    {
+        _sendInput(wstr, _connection);
+    }
+
+    void ControlCore::_sendInput(const std::wstring_view wstr, const TerminalConnection::ITerminalConnection& connection)
     {
         if (wstr.empty())
         {
@@ -1182,7 +1271,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         }
         else
         {
-            _sendInputToConnection(wstr);
+            _sendInputToConnection(wstr, connection);
         }
     }
 
@@ -2161,24 +2250,45 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         return false;
     }
 
-    // Method Description:
-    // - Pre-process text pasted (presumably from the clipboard)
-    //   before sending it over the terminal's connection.
+    Control::PasteFromClipboardEventArgs ControlCore::CreatePasteRequest()
+    {
+        // Clipboard reads and confirmation dialogs can outlive the requesting
+        // view. Completion runs on a worker; never consult a XAML control there.
+        return winrt::make<PasteFromClipboardEventArgs>(
+            [weakThis = get_weak(), connection = _connection, publication = _callbackGeneration.load(), generation = _connectionGeneration.load()](const winrt::hstring& text) {
+                const auto core = weakThis.get();
+                THROW_HR_IF_NULL(RO_E_CLOSED, core);
+                core->_pasteText(text, connection, publication, generation);
+            },
+            BracketedPasteEnabled());
+    }
+
     void ControlCore::PasteText(const winrt::hstring& hstr)
+    {
+        _pasteText(hstr, _connection, _callbackGeneration.load(), _connectionGeneration.load());
+    }
+
+    void ControlCore::_pasteText(const winrt::hstring& text, const TerminalConnection::ITerminalConnection& connection, const uint64_t publication, const uint64_t generation)
     {
         using namespace ::Microsoft::Console::Utils;
 
-        auto filtered = FilterStringForPaste(hstr, CarriageReturnNewline | ControlCodes);
+        const auto expired = [&] { return _closing.load() || _callbackGeneration.load() != publication || _connectionGeneration.load() != generation; };
+        THROW_HR_IF(RO_E_CLOSED, expired());
+        auto filtered = FilterStringForPaste(text, CarriageReturnNewline | ControlCodes);
         if (BracketedPasteEnabled())
         {
             filtered.insert(0, L"\x1b[200~");
             filtered.append(L"\x1b[201~");
         }
 
-        // It's important to not hold the terminal lock while calling this function as sending the data may take a long time.
-        SendInput(filtered);
+        // Admit against the original view and write only to its connection.
+        // Never hold the grid lock across a potentially blocking write.
+        THROW_HR_IF(RO_E_CLOSED, expired());
+        _sendInput(filtered, connection);
 
         const auto lock = _terminal->LockForWriting();
+        // Don't change the successor's selection or continue to broadcast.
+        THROW_HR_IF(RO_E_CLOSED, expired());
         _terminal->ClearSelection();
         _updateSelectionUI();
         _terminal->TrySnapOnInput();
@@ -2762,12 +2872,20 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         // which blocks until this call returns. _dispatcher will only be changed afterwards.
         co_await wil::resume_foreground(_dispatcher);
 
-        if (const auto core = weakThis.get(); core && presentation == core->_presentationGeneration)
+        if (const auto core = weakThis.get())
         {
-            _lastSwapChainHandle = std::move(duplicatedHandle);
-            // Now bubble the event up to the control.
-            SwapChainChanged.raise(*this, winrt::box_value<uint64_t>(reinterpret_cast<uint64_t>(_lastSwapChainHandle.get())));
+            core->_publishSwapChain(presentation, std::move(duplicatedHandle));
         }
+    }
+
+    void ControlCore::_publishSwapChain(const uint64_t presentation, winrt::handle handle)
+    {
+        if (presentation != _presentationGeneration || _closing.load())
+        {
+            return;
+        }
+        _lastSwapChainHandle = std::move(handle);
+        SwapChainChanged.raise(*this, winrt::box_value<uint64_t>(reinterpret_cast<uint64_t>(_lastSwapChainHandle.get())));
     }
 
     void ControlCore::_rendererBackgroundColorChanged()
@@ -3650,6 +3768,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     }
 
     void ControlCore::_focusChanged(bool focused)
+    try
     {
         TerminalInput::OutputType out;
         {
@@ -3659,9 +3778,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         }
         if (out && !out->empty())
         {
-            _sendInputToConnection(*out);
+            _sendInputToConnection(*out, _connection);
         }
     }
+    CATCH_LOG() // EOF can race a timer or the final focus loss during detach.
 
     bool ControlCore::_isBackgroundTransparent()
     {

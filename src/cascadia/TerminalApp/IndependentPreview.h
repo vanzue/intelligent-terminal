@@ -184,7 +184,7 @@ namespace winrt::TerminalApp::implementation::IndependentPreview
         AutomationProperties::SetAutomationId(heading, L"HeadlessRecovery");
         panel.Children().Append(heading);
         const TextBlock status;
-        status.Text(L"This preview cannot be reopened. Close a counter below, or restore access to the original preview. Closing this window only minimizes it.");
+        status.Text(L"This preview cannot be reopened. Close a session below, or restore access to the original preview. Closing this window only minimizes it.");
         status.TextWrapping(TextWrapping::Wrap);
         panel.Children().Append(status);
         InstallList(panel, manager, nullptr);
@@ -242,7 +242,13 @@ namespace winrt::TerminalApp::implementation::IndependentPreview
                     if (const auto content = owner->TryLookupIndependent(id))
                     {
                         const auto text = line.Children().GetAt(0).as<TextBlock>();
+#ifdef WT_TEST_COLD_BIND
+                        // The emergency panel can close a pad, but must not
+                        // display its input line in place of a counter.
+                        const auto value = fmt::format(L"Background session {}", to_hstring(id).c_str());
+#else
                         const auto value = fmt::format(L"{}\nSession {}", ReadCounter(content.Core()), to_hstring(id).c_str());
+#endif
                         if (text.Text() != value)
                         {
                             text.Text(value);

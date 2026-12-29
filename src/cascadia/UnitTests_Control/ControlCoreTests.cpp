@@ -213,6 +213,8 @@ namespace ControlUnitTests
         TEST_METHOD(VisibleGridBeforePaint);
         TEST_METHOD(HeadlessGridBeforePaint);
         TEST_METHOD(HeadlessColdPresentation);
+        TEST_METHOD(HeadlessReflowPresentation);
+        TEST_METHOD(HeadlessFocusHandoff);
         TEST_METHOD(HeadlessGridRejectsInvalidSizes);
         TEST_METHOD(HeadlessAlternateScreenAndScroll);
         TEST_METHOD(HeadlessReplyOrder);
@@ -749,6 +751,25 @@ namespace ControlUnitTests
         VERIFY_IS_FALSE(core->InitializeHeadless({ 120, 40 }));
     }
 
+    static auto presentationDispatcher(const winrt::Windows::System::DispatcherQueue& dispatcher)
+    {
+        return [dispatcher](auto action) {
+            if (dispatcher.HasThreadAccess())
+            {
+                return action();
+            }
+            auto result = std::make_shared<HRESULT>(E_PENDING);
+            wil::shared_event done;
+            done.create();
+            VERIFY_IS_TRUE(dispatcher.TryEnqueue([action, result, done] {
+                *result = action();
+                done.SetEvent();
+            }));
+            VERIFY_IS_TRUE(done.wait(5000));
+            return *result;
+        };
+    }
+
     void ControlCoreTests::HeadlessColdPresentation()
     {
         using State = TerminalConnection::ConnectionState;
@@ -768,25 +789,15 @@ namespace ControlUnitTests
             return &core->_terminal->GetTextBuffer();
         };
         const auto original = grid();
-        const auto onDispatcher = [core](auto action) {
-            if (core->_dispatcher.HasThreadAccess())
-            {
-                return action();
-            }
-            auto result = std::make_shared<HRESULT>(E_PENDING);
-            wil::shared_event done;
-            done.create();
-            VERIFY_IS_TRUE(core->_dispatcher.TryEnqueue([action, result, done] {
-                *result = action();
-                done.SetEvent();
-            }));
-            VERIFY_IS_TRUE(done.wait(5000));
-            return *result;
-        };
+        const auto onDispatcher = presentationDispatcher(core->_dispatcher);
         const auto bind = [&](float width) {
             return onDispatcher([core, width] { return core->InitializeColdPresentation(width, 760, 1.0f); });
         };
+        const auto rebind = [&](float width) {
+            return onDispatcher([core, width] { return core->ReattachPresentation(width, 760, 1.0f); });
+        };
         // Same 9 x 19 font as VisibleGridBeforePaint. No fallback resize.
+        VERIFY_ARE_EQUAL(E_ILLEGAL_METHOD_CALL, rebind(1080));
         VERIFY_ARE_EQUAL(E_INVALIDARG, bind(0));
         VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_BAD_LENGTH), bind(1079));
         VERIFY_IS_FALSE(static_cast<bool>(core->_renderEngine));
@@ -805,23 +816,173 @@ namespace ControlUnitTests
             VERIFY_IS_TRUE(original->GetRowByOffset(2).GetText(4, 9) == L"ABxyE");
             VERIFY_IS_TRUE((original->GetCursor().GetPosition() == til::point{ 8, 2 }));
         }
-        VERIFY_SUCCEEDED(onDispatcher([core] {
+        // Force the old timer to enqueue on this very dispatcher before
+        // detaching. A new listener must not inherit the old notification.
+        const auto firstEpoch = core->_presentationGeneration;
+        const auto idle = std::make_shared<std::atomic<unsigned>>();
+        VERIFY_SUCCEEDED(onDispatcher([core, idle] {
             core->SizeChanged(270, 380); // No legacy UI resize while presenting a retained grid.
+            auto& pending = *core->_shared.lock_shared()->outputIdle;
+            pending();
+            pending.flush();
             core->Detach();
+            core->OutputIdle([idle](auto&&, auto&&) { ++*idle; });
             return S_OK;
         }));
+        VERIFY_SUCCEEDED(onDispatcher([] { return S_OK; })); // Drain earlier dispatcher work.
+        VERIFY_ARE_EQUAL(0u, idle->load());
         VERIFY_ARE_EQUAL(1, conn->resizes);
         VERIFY_ARE_EQUAL(120, core->ViewWidth());
         VERIFY_ARE_EQUAL(E_ILLEGAL_METHOD_CALL, bind(1080)); // No reattach through the first-bind entry.
         VERIFY_IS_FALSE(static_cast<bool>(core->_renderEngine));
         VERIFY_IS_TRUE(grid() == original);
         VERIFY_ARE_EQUAL(0, conn->closes);
-        conn->Emit(L"\x1b[4;10H\x1b[6n");
+        conn->Emit(L"\x1b[4;6HNEW42\x1b[4;10H\x1b[6n");
         VERIFY_ARE_EQUAL(std::wstring{ L"\x1b[3;9R\x1b[4;10R" }, conn->input);
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_BAD_LENGTH), rebind(1079));
+        VERIFY_IS_FALSE(static_cast<bool>(core->_renderEngine));
+        VERIFY_IS_FALSE(static_cast<bool>(core->_shared.lock_shared()->outputIdle));
+        VERIFY_ARE_EQUAL(S_OK, rebind(1080));
+        VERIFY_ARE_EQUAL(E_ILLEGAL_METHOD_CALL, rebind(1080));
+        VERIFY_IS_TRUE(grid() == original);
+        {
+            const auto lock = core->_terminal->LockForReading();
+            VERIFY_IS_TRUE(original->GetRowByOffset(2).GetText(4, 9) == L"ABxyE");
+            VERIFY_IS_TRUE(original->GetRowByOffset(3).GetText(5, 10) == L"NEW42");
+        }
+        const auto swaps = std::make_shared<std::atomic<unsigned>>();
+        VERIFY_SUCCEEDED(onDispatcher([core, firstEpoch, swaps] {
+            // Exercise the delivery half of a posted handoff without a device.
+            core->SwapChainChanged([swaps](auto&&, auto&&) { ++*swaps; });
+            winrt::handle live{ CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+            winrt::handle stale{ CreateEventW(nullptr, TRUE, FALSE, nullptr) };
+            RETURN_HR_IF(E_FAIL, !live || !stale);
+            const auto expected = reinterpret_cast<uint64_t>(live.get());
+            core->_publishSwapChain(core->_presentationGeneration, std::move(live));
+            core->_publishSwapChain(firstEpoch, std::move(stale));
+            RETURN_HR_IF(E_FAIL, core->SwapChainHandle() != expected);
+            auto& pending = *core->_shared.lock_shared()->outputIdle;
+            pending();
+            pending.flush();
+            return S_OK;
+        }));
+        VERIFY_SUCCEEDED(onDispatcher([core] {
+            core->Detach();
+            return S_OK;
+        }));
+        VERIFY_ARE_EQUAL(1u, swaps->load());
+        VERIFY_ARE_EQUAL(1u, idle->load());
+        VERIFY_ARE_EQUAL(0ull, core->SwapChainHandle());
+        VERIFY_ARE_EQUAL(1, conn->resizes);
+        VERIFY_ARE_EQUAL(1, conn->starts);
+        VERIFY_ARE_EQUAL(0, conn->closes);
         conn->transportEnd = TerminalConnection::DrainStatus::TransportEof;
+        VERIFY_ARE_EQUAL(RO_E_CLOSED, rebind(1080));
         VERIFY_ARE_EQUAL(RO_E_CLOSED, bind(1080));
         core->Close();
         VERIFY_ARE_EQUAL(1, conn->closes);
+    }
+
+    void ControlCoreTests::HeadlessReflowPresentation()
+    {
+        using State = TerminalConnection::ConnectionState;
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(20);
+        const auto conn = winrt::make_self<RecordingConnection>(State::NotConnected);
+        const auto core = winrt::make_self<Control::implementation::ControlCore>(*settings, *settings, *conn);
+        const auto budget = winrt::make_self<RecordingBudget>();
+        VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+        conn->Start();
+        conn->transportEnd = TerminalConnection::DrainStatus::Pending;
+        conn->SetState(State::Connected);
+        conn->Emit(L"\x1b[3;5HABxyE");
+        const auto onDispatcher = presentationDispatcher(core->_dispatcher);
+        const auto detach = [core] {
+            core->Detach();
+            return S_OK;
+        };
+        const auto present = [core] { return core->ReattachPresentation(720, 475, 1.0f); }; // 80 x 25, 9 x 19 font
+        VERIFY_SUCCEEDED(onDispatcher([core] { return core->InitializeColdPresentation(1080, 760, 1.0f); }));
+        VERIFY_ARE_EQUAL(E_ILLEGAL_METHOD_CALL, core->ResizeGrid(80, 25));
+        VERIFY_SUCCEEDED(onDispatcher(detach));
+        conn->Emit(L"\x1b[6;1H" + std::wstring(80, L'x') + L"     WRAP5\x1b[6;90H\x1b[6n");
+        VERIFY_ARE_EQUAL(std::wstring{ L"\x1b[6;90R" }, conn->input);
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_BAD_LENGTH), onDispatcher(present));
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA), core->ResizeGrid(80, 25));
+        VERIFY_ARE_EQUAL(1, conn->resizes);
+        budget->limit = 12800;
+        HRESULT premature = E_PENDING;
+        conn->onResize = [&] {
+            // Local reflow is visible but transport handoff is still pending.
+            // No engine may start yet, and the CPR must wait for submission.
+            premature = onDispatcher(present);
+            conn->Emit(L"\x1b[6n");
+            VERIFY_ARE_EQUAL(std::wstring{ L"\x1b[6;90R" }, conn->input);
+        };
+        VERIFY_ARE_EQUAL(S_OK, core->ResizeGrid(80, 25));
+        VERIFY_ARE_EQUAL(E_ILLEGAL_METHOD_CALL, premature);
+        VERIFY_ARE_EQUAL(std::wstring{ L"\x1b[6;90R\x1b[7;10R" }, conn->input);
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_BAD_LENGTH), onDispatcher([core] { return core->ReattachPresentation(711, 475, 1.0f); }));
+        VERIFY_IS_FALSE(static_cast<bool>(core->_renderEngine));
+        VERIFY_ARE_EQUAL(S_OK, onDispatcher(present));
+        {
+            const auto lock = core->_terminal->LockForReading();
+            const auto& grid = core->_terminal->GetTextBuffer();
+            VERIFY_IS_TRUE(grid.GetRowByOffset(2).GetText(4, 9) == L"ABxyE");
+            VERIFY_IS_TRUE(grid.GetRowByOffset(5).WasWrapForced());
+            VERIFY_IS_TRUE(grid.GetRowByOffset(6).GetText(5, 10) == L"WRAP5");
+        }
+        VERIFY_SUCCEEDED(onDispatcher(detach));
+        VERIFY_ARE_EQUAL(5600ull, budget->cells);
+        VERIFY_ARE_EQUAL(12800ull, budget->peak);
+        VERIFY_ARE_EQUAL(2, conn->resizes);
+        VERIFY_ARE_EQUAL(1, conn->starts);
+        VERIFY_ARE_EQUAL(0, conn->closes);
+        core->Close();
+    }
+
+    void ControlCoreTests::HeadlessFocusHandoff()
+    {
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(20);
+        const auto conn = winrt::make_self<RecordingConnection>();
+        conn->transportEnd = TerminalConnection::DrainStatus::Pending;
+        const auto core = winrt::make_self<Control::implementation::ControlCore>(*settings, *settings, *conn);
+        const auto budget = winrt::make_self<RecordingBudget>();
+        VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+        conn->Emit(L"\x1b[?1004h");
+        const auto onDispatcher = presentationDispatcher(core->_dispatcher);
+        std::wstring expected;
+        for (int pass = 0; pass < 3; ++pass)
+        {
+            VERIFY_SUCCEEDED(onDispatcher([core, pass] {
+                RETURN_IF_FAILED(pass ? core->ReattachPresentation(1080, 760, 1.0f) : core->InitializeColdPresentation(1080, 760, 1.0f));
+                core->GotFocus();
+                auto& pending = *core->_shared.lock_shared()->focusChanged;
+                pending.flush();
+                if (pass != 0)
+                {
+                    core->LostFocus();
+                    if (pass == 2)
+                    {
+                        pending.flush();
+                    }
+                }
+                // Detach can precede XAML LostFocus, race its timer, or
+                // follow the delivered event. All three must end unfocused.
+                core->Detach();
+                return S_OK;
+            }));
+            expected.append(L"\x1b[I\x1b[O");
+            VERIFY_ARE_EQUAL(expected, conn->input);
+            const auto lock = core->_terminal->LockForReading();
+            VERIFY_IS_FALSE(core->_terminal->IsFocused());
+        }
+        VERIFY_ARE_EQUAL(1, conn->resizes);
+        VERIFY_ARE_EQUAL(0, conn->closes);
+        core->Close();
     }
 
     void ControlCoreTests::HeadlessGridRejectsInvalidSizes()

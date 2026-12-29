@@ -3,7 +3,10 @@
 `wtcli` is the CLI client for the Windows Terminal Protocol. It looks up the
 running Terminal via the `WT_COM_CLSID` environment variable, calls
 `CoCreateInstance(CLSCTX_LOCAL_SERVER)` to obtain `ITerminalProtocol`, and
-exposes a tmux-style command surface over its IDL methods.
+exposes a tmux-style command surface over its IDL methods. The
+[Terminal Server inventory](specs/cli-containers/17-terminal-server.md#ts1-current-protocol-inventory)
+maps each command to its COM calls and distinguishes the proposed architecture
+from the current implementation.
 
 `agent-hook` and `send-event` with an `agent.` topic instead use `GetActiveObject`
 with the same fixed `WT_COM_CLSID`, then call the existing factory's
@@ -12,8 +15,9 @@ with the same fixed `WT_COM_CLSID`, then call the existing factory's
 silent and exit successfully when disconnected; `send-event` reports the
 connection failure, which cached hook wrappers already suppress. External
 `agent.*` publishers still need only `WT_COM_CLSID`, but Terminal must be running.
-Other commands and non-agent `send-event` topics retain normal COM activation.
-`publish --existing-only` and `listen --existing-only` also avoid activation.
+`native-profile-resume`, `publish --existing-only` and `listen --existing-only`
+also require a running factory. `set-env` is local; it does not connect.
+Non-agent `send-event` topics retain normal COM activation.
 WTA uses these opt-in modes for passive notifications and subscriptions so late
 shutdown messages or listener retries cannot recreate Terminal. Explicit public
 publication and listening retain their existing activation behavior by default.
@@ -43,42 +47,48 @@ retains its activating behavior for both positional JSON and `--stdin`.
 
 - Source: `src/tools/wtcli/main.cpp`
 - Classic COM IDL: `src/host/proxy/ITerminalProtocol.idl`
-- Primary in-tree caller: `tools/wta/src/shell/wt_channel/cli_channel.rs` (and
-  `tools/wta/src/app.rs` for `publish`).
+- Primary in-tree caller: [WTA CLI channel](../tools/wta/src/shell/wt_channel/cli_channel.rs#L1065).
+  See also [managed notifications](../tools/wta/src/wt_protocol_events.rs#L175).
 
 ## Global flags
 
 | Flag | Effect |
 |------|--------|
 | `--json` | Emit machine-readable JSON. Required for any caller that parses output. |
+| `--skip-authenticate` | Testing only: skip the compatibility handshake. Not supported by `get-pane-context`. |
 
 ## Commands
 
-The "Used in repo" column reflects whether some other component in this
-repository actually shells out to that subcommand today (not whether the
-subcommand is reachable). External callers (third-party agents, ad-hoc
-scripts) are not counted.
+Examples use PowerShell. `$sid` stands for the `session_id` GUID returned by
+`list-panes`, **not** the numeric tab index. For `list-panes` itself, `-t`
+selects a tab. The last column describes production callers and integration
+points, not test invocations.
 
 | Command | Alias | What it does | Example | Used in repo |
 |---------|-------|--------------|---------|--------------|
 | `list-windows` | `lsw` | List all Terminal windows. | `wtcli --json list-windows` | ✅ `cli_channel.rs` (`list_windows`) |
 | `list-tabs` | `lst` | List tabs in a window. `-w` defaults to the first window. | `wtcli --json list-tabs -w 1` | ✅ `cli_channel.rs` (`list_tabs`) |
-| `list-panes` | `lsp` | List panes in a tab. `-t`/`-w` default to the first tab of the first window. | `wtcli --json list-panes -t 2` | ✅ `cli_channel.rs` (`list_panes`) |
+| `list-panes` | `lsp` | List panes in a tab. With no filters, defaults to the first tab of the first window. `-t` alone passes the tab index across windows. | `wtcli --json list-panes -t 2` | ✅ `cli_channel.rs` (`list_panes`) |
 | `list-profiles` | — | List effective active profiles, including dynamically generated agent profiles. Hidden and orphaned profiles are excluded. | `wtcli --json list-profiles` | Agent profile discovery via `terminal-agent.md` |
-| `active-pane` | — | Return metadata for the currently focused pane. Used by other subcommands as the default `-t` target. | `wtcli --json active-pane` | ✅ `cli_channel.rs` (`get_active_pane`) |
-| `capture-pane` | `capturep` | Read pane scrollback as text. `-l` caps line count. `--last-prompt` returns only the most recent completed shell prompt (requires OSC 133 shell integration). | `wtcli --json capture-pane -t 3 --last-prompt` | ✅ `cli_channel.rs` (`read_pane_output`) |
-| `pane-status` | — | Report pane process state: `pid`, `state` (`running`/`exited`), and `exit_code` when applicable. | `wtcli --json pane-status -t 3` | ✅ `cli_channel.rs` (`get_process_status`) |
-| `new-tab` | `neww` | Create a new tab. `-c` command, `-n` title, `-d` cwd. | `wtcli --json new-tab -c "pwsh" -n "build" -d C:\src` | ✅ `cli_channel.rs` (`create_tab`) |
-| `split-pane` | `splitw` | Split a pane. `-d right\|left\|up\|down\|auto` (default `automatic`). `-H`/`-v` are legacy aliases for `down`/`right`. `-s` is size fraction; `-c` is the command to run. | `wtcli --json split-pane -t 3 -d right -s 0.4 -c "tail -f log"` | ✅ `cli_channel.rs` (`split_pane`) |
-| `kill-pane` | `killp` | Close a pane. | `wtcli kill-pane -t 4` | ✅ `cli_channel.rs` (`close_pane`) |
-| `focus-pane` | `focusp` | Move focus to the given pane. | `wtcli focus-pane -t 3` | ✅ `cli_channel.rs` (`focus_pane`) |
-| `wait-for` | — | Block (poll `pane-status`) until the pane process exits. `--interval` is poll period in ms; `--timeout` is seconds (`0` = forever). | `wtcli wait-for -t 3 --timeout 60` | ❌ Not called. (`wta` exposes its own `wait-for` subcommand at `tools/wta/src/main.rs:209`, but its handler polls by shelling out to `wtcli pane-status` in a Rust loop — it does **not** invoke `wtcli wait-for`.) |
-| `listen` | — | Long-running. Subscribe to `IProtocolServer` and stream every event JSON line to stdout until Ctrl-C. `-t` filters by pane id; `--event` filters ordinary protocol events by top-level `method`, and filters `agent_event` by either that envelope name or its string `params.event` subtype. A trailing `*` wildcard is supported. `--existing-only` never activates Terminal. Internal callers use `--parent-pid` to terminate the listener if its owner crashes. | `wtcli --json listen --event "agent.*"` | ✅ `cli_channel.rs` (non-activating background listener task) |
-| `send-event` | `se` | Publish an event using the `agent_event` envelope: sets `type=event`, `method=agent_event`, fills `params.event` from `-e` and `params.pane_id` from `-p`. Omitting `-p` publishes an empty `pane_id` meaning "source pane unknown" — it is **not** attributed to the focused pane, because guessing a pane corrupts session-to-pane binding, while an unattributed event is routed by `cli_source` instead. Extra params come from the trailing JSON object. | `wtcli send-event -p 3 -e agent.task.completed '{"exit_code":0}'` | ❌ Not called from in-tree code. Kept as the transport for legacy PowerShell hook bundles (guarded by `Feature.LegacyHookBundle.Tests.ps1`) and as the public CLI surface for external agents in `doc/specs/llm-agent-event-integration.md`. |
-| `publish` | — | Low-level escape hatch: forwards raw JSON straight to `IProtocolServer::SendEvent` with no envelope. Pass JSON as a positional argument for compatibility, or use `--stdin` for payloads that may exceed the Windows command-line limit. The two input forms are mutually exclusive. `--existing-only` prevents COM activation. | `Get-Content event.json -Raw \| wtcli publish --stdin` | ✅ `tools/wta/src/wt_protocol_events.rs` (non-activating managed notifications) |
+| `get-settings` | — | Read settings JSON. `--custom-acp-commands` projects the policy-allowed custom command catalog. | `wtcli --json get-settings` | ✅ `cli_channel.rs` (`get_settings`, `get_custom_acp_commands`) |
+| `active-pane` | — | Return the effective source pane of the most recently active window. Used by commands with an optional pane target. | `wtcli --json active-pane` | ✅ `cli_channel.rs` (`get_active_pane`) |
+| `capture-pane` | `capturep` | Read pane scrollback as text. `-l` caps line count. `--last-prompt` returns only the most recent completed shell prompt (requires OSC 133 shell integration). | `wtcli --json capture-pane -t $sid --last-prompt` | ✅ `cli_channel.rs` (`read_pane_output`) |
+| `get-pane-context` | — | Resolve an explicit or effective source pane and return bounded context. Requires protocol 2.3 and `get_pane_context`. | `wtcli --json get-pane-context -t $sid --max-lines 30 --max-chars 4000` | ✅ `cli_channel.rs` (`get_pane_context`) |
+| `pane-status` | — | Report `pid`, `state` (`running`, `exited` or `unknown`) and `has_exit_code`. `exit_code` is omitted when unavailable. | `wtcli --json pane-status -t $sid` | ✅ `cli_channel.rs` (`get_process_status`) |
+| `new-tab` | `neww` | Create a new tab. `-c` command, `-n` title, `-d` cwd. `--background` leaves the new tab unselected; it does not launch a headless terminal. | `wtcli --json new-tab -c "pwsh" -n "build" -d C:\src` | ✅ `cli_channel.rs` (`create_tab`) |
+| `native-profile-resume` | — | Internal: request a native profile resume tab in an exact window and return a creation receipt. | `wtcli native-profile-resume --help` | ✅ `cli_channel.rs` (`create_tab` resume branch) |
+| `split-pane` | `splitw` | Split a pane. `-d right\|left\|up\|down\|auto` (default `automatic`). `-H`/`-v` are legacy aliases for `down`/`right`. `-s` is size fraction; `-c` is the command to run. | `wtcli --json split-pane -t $sid -d right -s 0.4` | ✅ `cli_channel.rs` (`split_pane`) |
+| `kill-pane` | `killp` | Close a pane. | `wtcli kill-pane -t $sid` | ✅ `cli_channel.rs` (`close_pane`) |
+| `send-keys` | `send` | Send keys to a pane. `--raw` skips key-token translation; the page still converts LF to CR. | `wtcli send-keys -t $sid --raw -- "Enter"` | ✅ `cli_channel.rs` (`send_input`) |
+| `focus-pane` | `focusp` | Move focus to the given pane. Can restore a kept tab. | `wtcli focus-pane -t $sid` | ✅ `cli_channel.rs` (`focus_pane`) |
+| `wait-for` | — | Poll `GetProcessStatus` on one COM connection until `exited`. `--interval` is in ms; `--timeout` is in seconds (`0` = forever). | `wtcli wait-for -t $sid --timeout 60` | ✅ [WTA CLI](../tools/wta/src/cli/wt.rs#L622) and [shell manager](../tools/wta/src/shell/shell_manager.rs#L376) |
+| `listen` | — | Long-running. Subscribe to `ITerminalProtocol` and stream every event JSON line to stdout until Ctrl-C. `-t` filters by pane id; `--event` filters ordinary protocol events by top-level `method`, and filters `agent_event` by either that envelope name or its string `params.event` subtype. A trailing `*` wildcard is supported. `--existing-only` never activates Terminal. Internal callers use `--parent-pid` to terminate the listener if its owner crashes. | `wtcli --json listen --event "agent.*"` | ✅ `cli_channel.rs` (non-activating background listener task) |
+| `send-event` | `se` | Publish an event using the `agent_event` envelope: sets `type=event`, `method=agent_event`, fills `params.event` from `-e` and `params.pane_id` from `-p`. Omitting `-p` publishes an empty `pane_id` meaning "source pane unknown" — it is **not** attributed to the focused pane, because guessing a pane corrupts session-to-pane binding, while an unattributed event is routed by `cli_source` instead. Extra params come from the trailing JSON object. | `wtcli send-event -p $sid -e agent.task.completed '{"exit_code":0}'` | [Hook debugger](../tools/wta/wt-agent-hooks/hook-debug/state-logger.ps1#L134), legacy PowerShell hook bundles and external agents. |
+| `agent-hook` | — | Internal: forward a supported lifecycle event from stdin without activating Terminal. Silent, best-effort delivery. | `wtcli agent-hook --help` | ✅ [Native hook bundles](../tools/wta/wt-agent-hooks/README.md) |
+| `publish` | — | Low-level escape hatch: forwards raw JSON straight to `ITerminalProtocol::SendEvent` with no envelope. Pass JSON as a positional argument for compatibility, or use `--stdin` for payloads that may exceed the Windows command-line limit. The two input forms are mutually exclusive. `--existing-only` prevents COM activation. | `Get-Content event.json -Raw \| wtcli publish --stdin` | ✅ `tools/wta/src/wt_protocol_events.rs` (non-activating managed notifications) |
 | `info` | — | Print `WT_COM_CLSID`, connection status, protocol version, and the server's `GetCapabilities()` method list. | `wtcli --json info` | ✅ `cli_channel.rs` maps `get_capabilities` → `wtcli info` |
 | `test-pipe` | — | Smoke test: connect, run `list-windows` + `get_capabilities`, print results. Diagnostic only. | `wtcli test-pipe` | ❌ Not called. Manual diagnostic. |
-| `set-env` | `setenv` | Print shell-specific export statements for `WT_COM_CLSID` (`-s powershell\|bash\|cmd`). Output is meant to be `eval`'d / `Invoke-Expression`'d by the caller; it does not modify the current process. | `wtcli set-env -s powershell \| Invoke-Expression` | ❌ Not called. Manual recovery for child shells that didn't inherit `WT_COM_CLSID`. |
+| `set-env` | `setenv` | Print the inherited `WT_COM_CLSID` as a shell-specific assignment (`-s powershell\|bash\|cmd`). No output if unset. | `wtcli set-env -s powershell` | Manual diagnostic; does not discover an absent CLSID. |
 
 ## Profile discovery
 
@@ -103,14 +113,13 @@ the default profile.
 
 ## Summary
 
-- **Wired into `wta` runtime (13):** `list-windows`, `list-tabs`,
-  `list-panes`, `active-pane`, `capture-pane`, `pane-status`,
-  `new-tab`, `split-pane`, `kill-pane`, `focus-pane`,
-  `listen`, `info`, `publish`.
-- **Defined but not invoked from in-tree code (4):** `wait-for`,
-  `send-event`, `test-pipe`, `set-env`. These remain as public surface for
-  external agents / shell scripts and for manual debugging.
-- **Advertised to agents for read-only discovery:** `list-profiles`.
+- WTA uses the CLI channel, dedicated wait calls and managed publishers.
+  `new-tab` and `split-pane` can also select the native-agent COM extension
+  with `--agent-provider`.
+- `agent-hook` and legacy `send-event` serve hook integrations; `list-profiles`
+  supports agent-driven profile discovery. `test-pipe` and `set-env` are diagnostics.
+- `GetSessionVariable` and `SetSessionVariable` are COM methods, not `wtcli`
+  subcommands. The CLI does not expose independent container verbs yet.
 
 ## Native CLI regression tests
 

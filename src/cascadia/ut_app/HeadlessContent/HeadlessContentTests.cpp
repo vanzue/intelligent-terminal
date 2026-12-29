@@ -66,6 +66,7 @@ namespace TerminalAppUnitTests
         TEST_METHOD(OwnerClaimInvalidation);
         TEST_METHOD(OwnerClaimLayout);
         TEST_METHOD(OwnerBoundExit);
+        TEST_METHOD(OwnerBoundResize);
         void _claimCompetition(bool bindBeforeExit);
         void _resourceStress(int cycles);
 
@@ -1683,6 +1684,78 @@ namespace TerminalAppUnitTests
             VERIFY_IS_TRUE(record.released.wait(8000));
         }
         owner.run([&] { VERIFY_ARE_EQUAL(S_OK, owner.manager->TryCommitQuit()); });
+    }
+
+    void HeadlessContentTests::OwnerBoundResize()
+    {
+        Owner owner;
+        const auto nonce = ::Microsoft::Console::Utils::GuidToPlainString(::Microsoft::Console::Utils::CreateGuid());
+        const auto prefix = L"Local\\WT.Grid." + nonce;
+        wil::unique_event ack, resume;
+        ack.create(wil::EventOptions::None, (prefix + L".ack").c_str());
+        resume.create(wil::EventOptions::None, (prefix + L".resume").c_str());
+        const auto release = wil::scope_exit([&]() noexcept { resume.SetEvent(); });
+        Manager::IndependentStart receipt;
+        wil::shared_event ready;
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            settings->HistorySize(20);
+            const auto launch = recipe(L"owner fixture");
+            const winrt::hstring environment[]{ L"GRID_PROBE=120x40", L"GRID_LITERAL=%SystemRoot%", L"GRID_EMPTY=", L"tmp", winrt::hstring{ L"GRID_OWNER_BARRIER=" + nonce } };
+            launch.Insert(L"nativeEnvironment", winrt::Windows::Foundation::PropertyValue::CreateStringArray(environment));
+            receipt = owner.manager->StartIndependent(*settings, launch, 120, 40);
+            VERIFY_ARE_EQUAL(S_OK, receipt.launch.result);
+            ready = finalized(owner.manager->TryLookupIndependent(receipt.launch.sessionId));
+        });
+        VERIFY_IS_TRUE(ack.wait(8000));
+        const auto id = receipt.launch.sessionId;
+        std::shared_ptr<Window> window;
+        const auto bind = [&] {
+            Claim claim;
+            Binding binding;
+            const auto target = newTab(window);
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, target, claim));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->CommitIndependent(claim, target, binding));
+            return binding;
+        };
+        Binding first, second;
+        winrt::Windows::Foundation::IAsyncOperation<int32_t> refused{ nullptr }, resized{ nullptr };
+        owner.run([&] {
+            window = owner.manager->CreateIndependentWindow(1);
+            first = bind();
+            refused = owner.manager->ResizeIndependent(first, 0, 25);
+        });
+        // Only the MTA test thread waits. Keep both result objects alive
+        // across detach and Close: completed work must not retain the lease.
+        VERIFY_ARE_EQUAL(E_INVALIDARG, static_cast<HRESULT>(refused.get()));
+        VERIFY_THROWS_SPECIFIC((void)owner.manager->ResizeIndependent(first, 80, 25), wil::ResultException, [](const auto& e) { return e.GetErrorCode() == RPC_E_WRONG_THREAD; });
+        const auto closed = [](const wil::ResultException& e) { return e.GetErrorCode() == RO_E_CLOSED; };
+        owner.run([&] {
+            VERIFY_ARE_EQUAL(12000ull, owner.manager->IndependentCharges().cells);
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->DetachIndependent(first));
+            second = bind();
+            VERIFY_THROWS_SPECIFIC((void)owner.manager->ResizeIndependent(first, 80, 25), wil::ResultException, closed);
+            resized = owner.manager->ResizeIndependent(second, 80, 25);
+        });
+        VERIFY_ARE_EQUAL(S_OK, static_cast<HRESULT>(resized.get()));
+        owner.run([&] {
+            bool readOnly{};
+            const auto content = owner.manager->ResolveIndependentView(second, readOnly);
+            VERIFY_IS_FALSE(readOnly);
+            VERIFY_ARE_EQUAL(receipt.contentId, content.Id());
+            VERIFY_ARE_EQUAL(80, content.Core().ViewWidth());
+            VERIFY_ARE_EQUAL(25, content.Core().ViewHeight());
+            VERIFY_ARE_EQUAL(5600ull, owner.manager->IndependentCharges().cells);
+        });
+        resume.SetEvent();
+        VERIFY_IS_TRUE(ready.wait(8000));
+        owner.run([&] {
+            VERIFY_THROWS_SPECIFIC((void)owner.manager->ResizeIndependent(second, 120, 40), wil::ResultException, closed);
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->DetachIndependent(second));
+            VERIFY_IS_TRUE(owner.manager->CloseIndependent(id));
+        });
+        VERIFY_IS_TRUE(receipt.released.wait(8000));
+        VERIFY_ARE_EQUAL(0u, owner.manager->IndependentCharges().records);
     }
 
     void HeadlessContentTests::OwnerRejectsBeforeLaunch()

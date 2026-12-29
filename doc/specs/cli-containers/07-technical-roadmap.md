@@ -26,6 +26,15 @@ agent plugin or a new transport. Resolve the applicable [decision gates](06-revi
 before implementing each part. The milestones below describe the evidence
 needed to advance, not a percentage complete or a schedule.
 
+### Terminal Server track
+
+[TS1–TS7](17-terminal-server.md#migration-and-exit-tests) describe how to move
+responsibilities, not when to expose capabilities. Start with the existing
+`wtcli` and COM contracts and extract a [read-only adapter](17-terminal-server.md#ts3-first-change-pane-status)
+inside `WindowsTerminal.exe`. The process split depends on a rendering
+prototype and compatibility evidence. It is neither required for M1 nor a
+substitute for the M2/M3 gates.
+
 ## M0 — Architecture and feasibility
 
 M0 is a design review, not a requirement to build the entire platform before
@@ -127,16 +136,32 @@ as feasibility evidence, not M1 exit or a partial G3 pass.
 | --- | --- | --- |
 | [B1: owner-only claim tests](12-validation-and-proof.md#b1-owner-only-binding) | Fixed native fixture, same dispatcher and owner, existing admission and cleanup paths, no UI or external control | Stop if a stale claim can release another claim, if expiry can retire a pinned record, or if abort affects the running client. |
 | [B2: first frame in a disposable Debug host](12-validation-and-proof.md#b2-silent-first-frame) | Claim tests pass. One ordinary test window, one destination, same dimensions, [silent oracle](10-headless-rendering.md#deterministic-oracle), separate explicit Close. Instrument start, grid initialization, resize, focus, input and presentation. | Stop on a second start, replacement grid, premature side effect, missing original output or inability to detach and clean up. No live-shell, DPI, split or agent claims follow from this test. |
+| [B3: cross-window reattachment](12-validation-and-proof.md#b3-cross-window-reattachment) | B2 plus a second disposable window on the same dispatcher. Let the fixed client advance only while detached. Check both rows on B's first frame, then close A. | Stop on stale input or callbacks, changed client identity, missing output or a resize. Reject a mismatched B explicitly. |
+| [B4: measured reflow](12-validation-and-proof.md#b4-measured-reflow) | B3 plus an 80 × 25 destination. After commit, measure the empty leaf and resize off the dispatcher. Require the original client to confirm its dimensions and the wrapped cursor before painting. | Stop on early paint, clipped text, a second resize signal, or replacing the client. Refusing a deliberately smaller panel must not undo the reflow. |
+| [B5: resize lifecycle](12-validation-and-proof.md#b5-resize-lifecycle) | Hold the resize after submission. Explicitly close B or let the native client exit. Separately retry the failed B4 presentation six times on the same client. | Stop on a late frame, a hanging dispatcher, a false complete screen, extra launch or resize, or outstanding engine or owner charges. |
+| [B6: fixed interaction round trip](12-validation-and-proof.md#b6-fixed-interaction-round-trip) | B3 or B4 with a fixed VT client. After each first-frame check, exercise local scrollback and a specific character, arrow, click and wheel sequence. Require client receipts in both windows. | Stop on an early, stale, missing or duplicated event, local scrolling that writes to the program, or a focus change. No desktop input or arbitrary shell. |
+| [B7: focus and selection](12-validation-and-proof.md#b7-focus-and-selection) | B6 plus explicit XAML focus after the silent first frame. Verify local drag selection, switch to the shell and back, then detach the focused control. | Stop on the wrong focus or text provider, active composition, extra input, missing focus reports or incorrect shell restoration. No global keys, language switching or real IME automation. |
+| [B8: hands-on input pad](12-validation-and-proof.md#b8-hands-on-input-pad) | Dedicated instrumented Debug layout, one fixed line editor, two windows, same 88 × 24 size, 15 minutes. Check unfinished input, explicit detach, new window and return. | Stop on a second pad, stale input, a queued detach during composition, changed PID, lost line or orphaned work. Manual candidate checks are not automated evidence. |
+| [B9: background list](12-validation-and-proof.md#b9-background-list) | Separate instrumented layout, up to three fixed pads and one borrowed view. Window X explicitly detaches the B9 view first. Reopen through the original executable with no auto-attach. | Stop on a new owner, extra pad, lost unfinished line, stale view, incorrect clock or termination of another row. No recovery across owner death. |
 | Local interactive preview | G2 reviewed and passed for the intended workload. Verify claim, first frame, input revocation, local recovery, close and postcommit failure handling on that exact path. | Keep the entry hidden if any required path is missing. A fixed counter is not qualification for user-selected executables. |
 | General command admission | Qualify actual whole-process costs and pressure policy for the broader workload. Public control also requires G3 and G4. | Do not treat test budgets, a GUID or a successful preview as permission to launch. |
 
 B1 exercises the owner slot against synthetic destinations. B2 checks the
 [actual test window and staged leaf](10-headless-rendering.md#b2-a-same-size-first-presentation)
-and samples the first Atlas submission, not just the binding. Before adding
-interactive input, exercise output while detached and a new attachment in a
-second disposable window. Require fresh callbacks, rejection of delayed work
-from the old view and preservation of the new output. Do not reuse the
-first-bind initializer as a reattach shortcut.
+and samples the first Atlas submission, not just the binding. B3 exercises
+[reattachment](10-headless-rendering.md#b3-same-size-reattachment-in-another-window)
+with fresh callbacks, not a second call to the first-bind initializer.
+[B4](10-headless-rendering.md#b4-resize-before-reattachment) separates the
+resize signal from confirmation and the first frame. [B5](08-system-architecture.md#resize-lifetime)
+checks the lifetime of that operation when the target closes or the client exits.
+A failed presentation gets a fresh binding, not another client. B6 tests
+control-level input only in the instrumented host. B7 separates [XAML focus,
+text services and terminal reports](10-headless-rendering.md#b7-focus-across-tab-switches-and-detach).
+B8 is a separate [manual test](README.md#try-the-b8-input-pad). B9 adds an
+[owner-backed list](README.md#try-the-b9-background-list) to a separate layout,
+not an interactive counter preview. Keep Attach disabled in the normal preview.
+Physical keyboard and pointer routing, real IME composition and the resource
+gate still need separate qualification.
 
 ### Binding and detach
 

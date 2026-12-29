@@ -13,9 +13,9 @@ exercises a narrow case of the following contract, not the full interactive path
 | Source and internal experiment | Consequence for the design |
 | --- | --- |
 | [Terminal::Create](../../../src/cascadia/TerminalCore/Terminal.cpp#L43) takes cells, history and a `Renderer&` and creates the buffer and VT state machine. | Reuse that path. Headless means no presentation requirement, **not** a null renderer. A logical renderer may still receive invalidations. |
-| [ControlCore construction](../../../src/cascadia/TerminalControl/ControlCore.cpp#L233) sets up a dispatcher, connection, callbacks and renderer. [Initialize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L976) creates the Atlas engine and derives cells from pixels. [InitializeHeadless](../../../src/cascadia/TerminalControl/ControlCore.cpp#L792) takes cells directly. | Separate grid readiness from engine readiness. Audit [settings updates](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1610), DPI, appearance, timers and error recovery for a missing engine. A true `_initializedTerminal` alone is not sufficient. |
-| [TermControl startup](../../../src/cascadia/TerminalControl/TermControl.cpp#L1508) waits for layout. [Reattach](../../../src/cascadia/TerminalControl/TermControl.cpp#L626) tries to use a previous swap chain. | Neither path is a cold first attach. Prepare presentation without creating a second grid or starting another connection. |
-| [Core output handling](../../../src/cascadia/TerminalControl/ControlCore.cpp#L3093) parses and collects replies. [Conhost](../../../src/host/outputStream.cpp#L50) explicitly leaves replies to the terminal in VT I/O mode. | Application queries must work without a page, view event handler, user input grant or paint. |
+| [ControlCore construction](../../../src/cascadia/TerminalControl/ControlCore.cpp#L203) sets up a dispatcher, connection, callbacks and renderer. [Initialize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1030) creates the Atlas engine and derives cells from pixels. [InitializeHeadless](../../../src/cascadia/TerminalControl/ControlCore.cpp#L831) takes cells directly. | Separate grid readiness from engine readiness. Audit [settings updates](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1699), DPI, appearance, timers and error recovery for a missing engine. A true `_initializedTerminal` alone is not sufficient. |
+| [TermControl startup](../../../src/cascadia/TerminalControl/TermControl.cpp#L1561) waits for layout. [Reattach](../../../src/cascadia/TerminalControl/TermControl.cpp#L672) tries to use a previous swap chain. | Neither path is a cold first attach. Prepare presentation without creating a second grid or starting another connection. |
+| [Core output handling](../../../src/cascadia/TerminalControl/ControlCore.cpp#L3211) parses and collects replies. [Conhost](../../../src/host/outputStream.cpp#L50) explicitly leaves replies to the terminal in VT I/O mode. | Application queries must work without a page, view event handler, user input grant or paint. |
 
 ## What survives without an engine
 
@@ -91,7 +91,7 @@ callback before start is necessary but not sufficient.
 
 Give each connection incarnation one ordered writer. ControlCore extracts the
 replies under the grid lock and submits them after unlocking, before dispatching
-optional notifications. The [internal reply path](../../../src/cascadia/TerminalControl/ControlCore.cpp#L3032)
+optional notifications. The [internal reply path](../../../src/cascadia/TerminalControl/ControlCore.cpp#L3150)
 orders handoffs and flushes on readiness. The application-only connection's
 [writer](../../../src/cascadia/TerminalConnection/ConptyInput.h) charges queued
 and in-flight UTF-8 bytes against a 256 KiB experimental limit. A thread-pool
@@ -109,7 +109,7 @@ optional stream for that connection. Replacement invalidates old batches.
 This queue protects `VtSequenceReceived`, not arbitrary raw `TerminalOutput`
 subscribers. Keep those on the trusted parser path, not the external observer
 path. While unbound, suppress presentation-only effects such as
-[blocking MIDI playback](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2434);
+[blocking MIDI playback](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2544);
 do not stall parsing or play them later on attach.
 
 The writer owns readiness, buffered replies and retirement. Opening the pipe is
@@ -170,7 +170,7 @@ last read settles → stop new reads and external input → consume staged data
   the immutable final revision. Do not put host banners in that grid. [Managed exit policy](02-identity-and-lifecycle.md#final-content-is-not-a-restart-prompt)
   applies whether a view existed at disconnect or was attached later.
 
-In the M1.2b experiment, [sealing](../../../src/cascadia/TerminalControl/ControlCore.cpp#L904)
+In the M1.2b experiment, [sealing](../../../src/cascadia/TerminalControl/ControlCore.cpp#L958)
 happens under the same lock as parsing, before the owner receives the final
 notification. Clean EOF or a coherent prefix with truncated UTF-8/VT can yield
 a [read-only copy](04-observation.md#internal-final-screen-copy). Cancellation,
@@ -221,7 +221,7 @@ until both sides agree. A retained final screen has no application to redraw
 it: present its original cells with scrolling or clipping, not a destructive
 resize of the saved grid.
 
-In M1.2d the [private grid resize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L837)
+In M1.2d the [private grid resize](../../../src/cascadia/TerminalControl/ControlCore.cpp#L876)
 is a qualification path, not a view binding. The test owner serializes it
 with startup and close; never run the synchronous signal write on a UI thread.
 Check `TransportEnd` as well as connection state: a reader can already have
@@ -247,17 +247,17 @@ metrics or a documented unsupported response. Do not invent DPI.
 The emergency list is a reader of terminal state, **not** the first interactive
 view. Keep these source-level constraints in the first silent-grid experiment:
 
-1. A candidate must not even construct a [TermControl over live content](../../../src/cascadia/TerminalControl/TermControl.cpp#L276)
+1. A candidate must not even construct a [TermControl over live content](../../../src/cascadia/TerminalControl/TermControl.cpp#L280)
    before commit. That constructor changes contrast, subscribes to live events
    and wires ordinary layout initialization. Calling `Prepare` and suppressing
    the last paint would still have observable effects. A failed candidate must
-   never run the [owned close path](../../../src/cascadia/TerminalControl/TermControl.cpp#L2973).
-2. Neither ordinary branch of [layout initialization](../../../src/cascadia/TerminalControl/TermControl.cpp#L1508)
+   never run the [owned close path](../../../src/cascadia/TerminalControl/TermControl.cpp#L3049).
+2. Neither ordinary branch of [layout initialization](../../../src/cascadia/TerminalControl/TermControl.cpp#L1561)
    is a cold bind. Creation initializes the grid and can call `Start`; reattach
    expects existing presentation resources. After commit initialize graphics
-   and [interactivity](../../../src/cascadia/TerminalControl/ControlInteractivity.cpp#L118)
+   and [interactivity](../../../src/cascadia/TerminalControl/ControlInteractivity.cpp#L130)
    for the retained core without either creating the grid or starting a client.
-   [Enabling paint](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1121)
+   [Enabling paint](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1205)
    alone does nothing without a render engine.
 3. Instrument the [tab insertion path](../../../src/cascadia/TerminalApp/TabManagement.cpp#L484)
    for work queued before publication. Revalidate the exact destination and
@@ -279,9 +279,9 @@ not a general layout revision tracker or a promise that tab-strip observers
 cannot see a staged tab.
 
 Only after commit and generation resolution may the test construct a borrowed
-`TermControl`, assign the owner HWND and select the tab. The [cold branch](../../../src/cascadia/TerminalControl/TermControl.cpp#L1550)
+`TermControl`, assign the owner HWND and select the tab. The [cold branch](../../../src/cascadia/TerminalControl/TermControl.cpp#L1603)
 initializes interactivity and XAML appearance without reapplying the profile
-to the live terminal. The [presentation initializer](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1064)
+to the live terminal. The [presentation initializer](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1118)
 requires the original dispatcher, a live managed grid and a measured viewport
 with the **same cell count in each dimension**. Resolve the font and validate
 size before registering Atlas with the logical renderer. Registration restores
@@ -297,6 +297,98 @@ queued swap-chain handoff must not republish the old handle after detach.
 Reattachment needs new dispatcher callbacks and is deliberately not admitted
 through the first-bind initializer. A different-size or interactive view
 needs its own resize, input, focus, automation and teardown qualification.
+
+### B3: same-size reattachment in another window
+
+The [two-window test](12-validation-and-proof.md#b3-cross-window-reattachment)
+separates the lifetime of the client from three shorter lifetimes:
+
+- The owner invalidates A's binding before detaching its control. B claims a
+  new destination on the same dispatcher. Each control captures its own
+  binding, not the latest value in the test host.
+- [Detach](../../../src/cascadia/TerminalControl/ControlCore.cpp#L499) invalidates
+  dispatcher callbacks before teardown. Release the shared callback lock
+  before joining timers: an output callback may already hold the grid lock.
+  A queued idle notification or a delayed [paste](../../../src/cascadia/TerminalControl/ControlCore.cpp#L2246)
+  must not follow the retained core to B. Paste also captures the original
+  connection and its generation. This does not cancel an admitted pipe write.
+- After joining A's renderer, retire its swap-chain generation. The separate
+  [reattach entry](../../../src/cascadia/TerminalControl/ControlCore.cpp#L1123)
+  validates the measured cell count, installs a new engine and fresh callbacks,
+  then invalidates the whole frame. Never copy A's panel handle or ask the
+  client to redraw.
+
+### B4: resize before reattachment
+
+The [reflow probe](12-validation-and-proof.md#b4-measured-reflow) uses the
+same two destinations as B3 but separates three events:
+
+1. **Measurement.** After committing B, select its empty leaf. Measure its
+   actual XAML size in physical pixels using the destination DPI and a 1 × 1
+   cell measurement. The fixed profile has no padding or scrollbar. Require
+   80 × 25 whole cells. No borrowed control or live Atlas engine exists yet.
+2. **Resize and confirmation.** Ask the [owner](08-system-architecture.md#resize-lifetime)
+   to run `ResizeGrid` on a worker, keeping the binding pinned. Its return
+   value describes submission, not delivery. The
+   test client checks its own console window and sends a cursor query without
+   moving the cursor or printing the marker again. Only a reply describing
+   the wrapped position opens the next barrier.
+3. **Presentation.** Recheck B's binding and layout. Use the same strict
+   reattachment path as B3 on the now-resized grid. A changed panel can still
+   fail presentation. Detach explicitly at the **new** size; never try to
+   restore a previous layout by issuing a compensating resize.
+
+The client acknowledgement is a test oracle, not a requirement that arbitrary
+applications implement a handshake. The probe does not enable live resizing
+or input in the normal application.
+
+### B6: gestures belong to a view
+
+Keep the grid's actual scroll position and VT mouse modes across detach, but
+not an unfinished drag, touch anchor, click sequence or fractional wheel
+movement. [Detach](../../../src/cascadia/TerminalControl/ControlInteractivity.cpp#L78)
+clears that transient state. Stop selection auto-scroll before giving up the
+control. A queued timer tick or [direct wheel callback](../../../src/cascadia/TerminalControl/TermControl.cpp#L2460)
+can outlive its XAML subscriptions and must not act on the successor.
+
+The [fixed round trip](12-validation-and-proof.md#b6-fixed-interaction-round-trip)
+checks two distinct destinations for a wheel event. Shift+wheel scrolls the
+view locally. With mouse reporting enabled, an unmodified wheel instead sends
+the event to the application at the measured cell. Verify both the viewport
+and the native client's receipt, not just the return value of an event handler.
+
+### B7: focus across tab switches and detach
+
+Tab selection, XAML keyboard focus, the Text Services Framework (TSF) provider
+and VT focus reporting are distinct. The [focus probe](12-validation-and-proof.md#b7-focus-and-selection)
+checks each one. The XAML island can switch tabs before the terminal's
+25 ms debounced focus callback runs. Cancelling a queued loss without
+balancing an already delivered gain leaves the core focused while unbound:
+the next gain can then be suppressed as a duplicate.
+
+On managed [core detach](../../../src/cascadia/TerminalControl/ControlCore.cpp#L499),
+retire the old callback generation and join its focus timer outside the grid
+and shared-state locks. Report loss through the existing focus transition;
+`Terminal::FocusChanged` suppresses redundant reports. On [view detach](../../../src/cascadia/TerminalControl/TermControl.cpp#L3093),
+release the old TSF provider before the control can outlive its binding.
+`Unfocus` compares the provider, so late cleanup cannot clear its successor.
+An unresolved composition is not a successful handoff. In the [B8 pad](12-validation-and-proof.md#b8-hands-on-input-pad)
+the action buttons do not request focus. Refuse a busy detach both on click
+and on delivery. Flush an already completed TSF edit only for the current
+provider and revalidate the binding before removal. Never save a pending
+request to detach after the user finishes composing.
+
+### Manual presentation after reopening
+
+The B8 and [B9](12-validation-and-proof.md#b9-background-list) pads do not use
+the B2 glyph probe on user input. They require a successful `Present1` begun
+**after** XAML installed the panel handle. The first submission can precede
+that assignment or return `DXGI_STATUS_OCCLUDED`. Preserve that first result;
+while the exact view is selected, visible and not minimized, request a full
+redraw of the same engine on a later dispatcher tick. Validate the presentation
+cookie and renderer identity again before redrawing. Do not retry an actual
+failure or wait indefinitely. The fixed B2–B7 probes still check their first
+submission, not a later redraw.
 
 ## Deterministic oracle
 

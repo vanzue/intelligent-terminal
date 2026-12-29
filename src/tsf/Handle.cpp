@@ -86,6 +86,11 @@ void Handle::Unfocus(IDataProvider* provider) const
     }
 }
 
+bool Handle::IsProvider(const IDataProvider* provider) const noexcept
+{
+    return _impl && _impl->IsProvider(provider);
+}
+
 bool Handle::HasActiveComposition() const noexcept
 {
     return _impl ? _impl->HasActiveComposition() : false;

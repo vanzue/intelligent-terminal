@@ -356,6 +356,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         bool _isBackgroundLight{ false };
         using ContentState = Control::ContentTransferState;
         ContentState _contentState{ ContentState::Owned };
+#ifdef WT_TEST_COLD_BIND
+        uint64_t _testBinding{}; // Captured once; never look up a successor's generation.
+#endif
         uint64_t _transferOwningHwnd{ 0 };
         til::CoordType _searchScrollOffset = 0;
 
@@ -377,7 +380,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
                 assert(dispatcher.HasThreadAccess());
             }
 #endif
-            return _closing || _contentState == ContentState::Suspended;
+            return _closing || _contentState == ContentState::Suspended || _contentState == ContentState::Detached;
         }
 
         void _initializeForAttach();
@@ -399,6 +402,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         {
             Create,
             Cold,
+            Rebind,
             Reattach
         };
         bool _InitializeTerminal(const InitializeReason reason);
@@ -439,6 +443,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
         void _TryStartAutoScroll(const Windows::UI::Input::PointerPoint& pointerPoint, const double scrollVelocity);
         void _TryStopAutoScroll(const uint32_t pointerId);
+        void _StopAutoScroll();
         void _UpdateAutoScroll(const Windows::Foundation::IInspectable& sender, const Windows::Foundation::IInspectable& e);
 
         void _KeyHandler(const Windows::UI::Xaml::Input::KeyRoutedEventArgs& e, const bool keyDown);

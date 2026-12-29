@@ -42,6 +42,33 @@ static bool readReply(HANDLE input, std::string_view expected)
     return true;
 }
 
+// A signal write is not evidence that OpenConsole applied the new size.
+// Wait for console input events, then check the application's actual grid.
+static bool sizeReached(HANDLE input, HANDLE output, int width, int height)
+{
+    const auto start = GetTickCount64();
+    for (;;)
+    {
+        CONSOLE_SCREEN_BUFFER_INFO info{};
+        if (!GetConsoleScreenBufferInfo(output, &info))
+        {
+            return false;
+        }
+        if (info.srWindow.Right - info.srWindow.Left + 1 == width && info.srWindow.Bottom - info.srWindow.Top + 1 == height)
+        {
+            return true;
+        }
+        const auto elapsed = GetTickCount64() - start;
+        INPUT_RECORD record{};
+        DWORD read{};
+        if (elapsed >= 5000 || WaitForSingleObject(input, static_cast<DWORD>(5000 - elapsed)) != WAIT_OBJECT_0 ||
+            !ReadConsoleInputW(input, &record, 1, &read) || !read)
+        {
+            return false;
+        }
+    }
+}
+
 static int resizeFixture()
 {
     wchar_t barrier[37]{};
@@ -59,34 +86,9 @@ static int resizeFixture()
     {
         return 31;
     }
-    // A signal write is not evidence that OpenConsole applied the new size.
-    // Wait for console input events, then check the application's actual grid.
-    const auto sizeReached = [&](const int width) {
-        const auto start = GetTickCount64();
-        for (;;)
-        {
-            CONSOLE_SCREEN_BUFFER_INFO info{};
-            if (!GetConsoleScreenBufferInfo(output, &info))
-            {
-                return false;
-            }
-            if (info.srWindow.Right - info.srWindow.Left + 1 == width && info.srWindow.Bottom - info.srWindow.Top + 1 == 40)
-            {
-                return true;
-            }
-            const auto elapsed = GetTickCount64() - start;
-            INPUT_RECORD record{};
-            DWORD read{};
-            if (elapsed >= 5000 || WaitForSingleObject(input, static_cast<DWORD>(5000 - elapsed)) != WAIT_OBJECT_0 ||
-                !ReadConsoleInputW(input, &record, 1, &read) || !read)
-            {
-                return false;
-            }
-        }
-    };
     const auto park = [&] { return SetEvent(ack) && WaitForSingleObject(resume, 30000) == WAIT_OBJECT_0; };
     const auto roundTrip = [&] { return writeAll(output, "\x1b[3;9H\x1b[6n") && readReply(input, "\x1b[3;9R"); };
-    if (!sizeReached(1000))
+    if (!sizeReached(input, output, 1000, 40))
     {
         return 32;
     }
@@ -117,7 +119,7 @@ static int resizeFixture()
     }
     for (const int width : { 100, 500, 600, 100 })
     {
-        if (!sizeReached(width) || !roundTrip() || !park())
+        if (!sizeReached(input, output, width, 40) || !roundTrip() || !park())
         {
             return 35;
         }
@@ -126,11 +128,55 @@ static int resizeFixture()
     {
         return 36;
     }
-    if (!sizeReached(1000) || !roundTrip() || !writeAll(output, "\x1b[2J\x1b[HRESIZED-42"))
+    if (!sizeReached(input, output, 1000, 40) || !roundTrip() || !writeAll(output, "\x1b[2J\x1b[HRESIZED-42"))
     {
         return 37;
     }
     return 0;
+}
+
+static bool isFocusProbe(std::wstring_view role) noexcept
+{
+    return role == L"focus fixture" || role == L"focus reflow";
+}
+
+static bool isInteraction(std::wstring_view role) noexcept
+{
+    return role == L"interaction fixture" || role == L"interaction reflow" || isFocusProbe(role);
+}
+
+// The only B6/B7 input oracle is the fixed client's console handle. Validate the
+// stream across arbitrary ReadFile boundaries and never echo unverified data.
+static int receiveInteraction(HANDLE input, HANDLE output, HANDLE ack, HANDLE resume, bool returning, bool reflow, bool focus)
+{
+    // Gain, switch to the original tab, return. Local selection must send
+    // nothing. The last event is the fixed committed text U+4E2D U+6587.
+    std::string events{ focus ? "\x1b[I\x1b[O\x1b[I" : "" };
+    events.append(returning ? "b\x1b[B\x1b[<0;6;4M\x1b[<0;6;4m\x1b[<65;6;4M" :
+                              "a\x1b[A\x1b[<0;5;3M\x1b[<0;5;3m\x1b[<64;5;3M");
+    if (focus)
+    {
+        events.append("\xe4\xb8\xad\xe6\x96\x87");
+    }
+    if (!readReply(input, events))
+    {
+        return returning ? 61 : 60;
+    }
+    // Keep the original markers and cursor intact for the next handoff. A
+    // trailing duplicate input event would corrupt this separate reply.
+    const auto receipt = !returning ? "\x1b[8;2HACK-A\x1b[3;9H\x1b[6n" :
+                         reflow ? "\x1b[11;2HACK-B\x1b[7;10H\x1b[6n" : "\x1b[11;2HACK-B\x1b[4;10H\x1b[6n";
+    if (!writeAll(output, receipt) || !readReply(input, !returning ? "\x1b[3;9R" : reflow ? "\x1b[7;10R" : "\x1b[4;10R"))
+    {
+        return returning ? 63 : 62;
+    }
+    if (!SetEvent(ack) || WaitForSingleObject(resume, 15000) != WAIT_OBJECT_0)
+    {
+        return 64;
+    }
+    // The view has been detached. Its last focus-out must precede further
+    // detached output, not arrive on the next binding.
+    return !focus || readReply(input, "\x1b[O") ? 0 : 66;
 }
 
 static int run(const std::filesystem::path& self, std::wstring_view role)
@@ -160,11 +206,17 @@ static int run(const std::filesystem::path& self, std::wstring_view role)
     // A registry owner allocates WT_SESSION internally. Let the test create
     // its independent barrier before launch without choosing that session ID.
     wchar_t barrier[37]{};
-    if (role == L"owner fixture" && GetEnvironmentVariableW(L"GRID_OWNER_BARRIER", barrier, ARRAYSIZE(barrier)) != 36)
+    const auto exitDuringResize = role == L"resize exit";
+    const auto interaction = isInteraction(role);
+    const auto focus = isFocusProbe(role);
+    const auto reflow = role == L"reflow fixture" || exitDuringResize || role == L"interaction reflow" || role == L"focus reflow";
+    const auto rebound = role == L"rebind fixture" || reflow || interaction;
+    const auto owner = role == L"owner fixture" || rebound;
+    if (owner && GetEnvironmentVariableW(L"GRID_OWNER_BARRIER", barrier, ARRAYSIZE(barrier)) != 36)
     {
         return 17;
     }
-    const auto prefix = std::wstring{ L"Local\\WT.Grid." } + (role == L"owner fixture" ? barrier : session);
+    const auto prefix = std::wstring{ L"Local\\WT.Grid." } + (owner ? barrier : session);
     const auto acknowledged = OpenEventW(EVENT_MODIFY_STATE, FALSE, (prefix + L".ack").c_str());
     const auto resume = OpenEventW(SYNCHRONIZE, FALSE, (prefix + L".resume").c_str());
     if (!acknowledged || !resume)
@@ -177,12 +229,30 @@ static int run(const std::filesystem::path& self, std::wstring_view role)
     CONSOLE_SCREEN_BUFFER_INFO info{};
     if (!GetConsoleScreenBufferInfo(output, &info) || info.srWindow.Right - info.srWindow.Left + 1 != 120 ||
         info.srWindow.Bottom - info.srWindow.Top + 1 != 40 || !SetConsoleOutputCP(CP_UTF8) ||
-        !SetConsoleMode(input, ENABLE_VIRTUAL_TERMINAL_INPUT) ||
+        !SetConsoleMode(input, ENABLE_VIRTUAL_TERMINAL_INPUT | (reflow ? ENABLE_WINDOW_INPUT : 0)) ||
         !SetConsoleMode(output, ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING))
     {
         return 3;
     }
 
+    if (interaction)
+    {
+        // Real scrollback and SGR button reporting. The existing first CPR
+        // acts as a barrier for these modes; do not reapply them in window B.
+        std::string history;
+        for (int i = 0; i < 45; ++i)
+        {
+            history.append("history\r\n");
+        }
+        if (focus && (!SetConsoleCP(CP_UTF8) || !writeAll(output, "\x1b[?1004h")))
+        {
+            return 67;
+        }
+        if (!writeAll(output, history.append("\x1b[?1l\x1b[?1000h\x1b[?1006h")))
+        {
+            return 65;
+        }
+    }
     if (role != L"last client")
     {
         if (!writeAll(output, "\x1b]2;fixture\x07\x1b[2J\x1b[3;5HABCDE\x1b[3;7Hxy\x1b[6n"))
@@ -199,6 +269,72 @@ static int run(const std::filesystem::path& self, std::wstring_view role)
     if (!SetEvent(acknowledged) || WaitForSingleObject(resume, 10000) != WAIT_OBJECT_0)
     {
         return 6;
+    }
+    if (interaction)
+    {
+        if (const auto result = receiveInteraction(input, output, acknowledged, resume, false, false, focus))
+        {
+            return result;
+        }
+    }
+    if (rebound)
+    {
+        // A is detached. The reflow marker and cursor start beyond B's
+        // right margin. Never reposition or repaint them after the resize.
+        std::string update{ "\x1b[4;6HNEW42" };
+        if (reflow)
+        {
+            update.append("\x1b[6;1H").append(80, 'x').append("     WRAP5\x1b[6;90H");
+        }
+        else
+        {
+            update.append("\x1b[4;10H");
+        }
+        if (!writeAll(output, update.append("\x1b[6n")) || !readReply(input, reflow ? "\x1b[6;90R" : "\x1b[4;10R"))
+        {
+            return 40;
+        }
+        if (!SetEvent(acknowledged) || WaitForSingleObject(resume, 15000) != WAIT_OBJECT_0)
+        {
+            return 41;
+        }
+        if (exitDuringResize)
+        {
+            // The terminal has submitted the resize, but has not completed
+            // the handoff. Do not request a reply that must wait for it.
+            CloseHandle(acknowledged);
+            CloseHandle(resume);
+            return writeAll(output, "\x1b[9;1HEXIT-42") ? 0 : 54;
+        }
+        if (reflow)
+        {
+            if (!sizeReached(input, output, 80, 25))
+            {
+                return 50;
+            }
+            // GetConsoleScreenBufferInfo can trigger ConPTY's own cursor
+            // synchronization. Keep it separate from the client's query.
+            if (!SetEvent(acknowledged) || WaitForSingleObject(resume, 15000) != WAIT_OBJECT_0)
+            {
+                return 53;
+            }
+            if (!writeAll(output, "\x1b[6n") || !readReply(input, "\x1b[7;10R"))
+            {
+                return 51;
+            }
+            // Allow several independent presentations of the same silent grid.
+            if (!SetEvent(acknowledged) || WaitForSingleObject(resume, 30000) != WAIT_OBJECT_0)
+            {
+                return 52;
+            }
+        }
+    }
+    if (interaction)
+    {
+        if (const auto result = receiveInteraction(input, output, acknowledged, resume, true, reflow, focus))
+        {
+            return result;
+        }
     }
     CloseHandle(acknowledged);
     CloseHandle(resume);
@@ -220,8 +356,8 @@ static int run(const std::filesystem::path& self, std::wstring_view role)
         return 0;
     }
 
-    // A duplicate of the first reply cannot satisfy the next query.
-    if (!writeAll(output, "\x1b[4;10H\x1b[6n") || !readReply(input, "\x1b[4;10R"))
+    // A duplicate of any previous reply cannot satisfy the final query.
+    if (!writeAll(output, rebound ? "\x1b[5;11H\x1b[6n" : "\x1b[4;10H\x1b[6n") || !readReply(input, rebound ? "\x1b[5;11R" : "\x1b[4;10R"))
     {
         return 7;
     }
@@ -404,7 +540,8 @@ int wmain(int argc, wchar_t** argv)
         }
         return writeAll(output, "\x1b[2J\x1b[3;5HABCDE\x1b[3;7Hxy") ? 0 : 19;
     }
-    if (role != L"native fixture" && role != L"root fixture" && role != L"last client" && role != L"owner fixture")
+    const auto owner = role == L"owner fixture" || role == L"rebind fixture" || role == L"reflow fixture" || role == L"resize exit" || isInteraction(role);
+    if (role != L"native fixture" && role != L"root fixture" && role != L"last client" && !owner)
     {
         return 11;
     }
@@ -420,7 +557,7 @@ int wmain(int argc, wchar_t** argv)
     {
         return 15;
     }
-    if (role != L"last client" && role != L"owner fixture")
+    if (role != L"last client" && !owner)
     {
         // The CRT's argv, not a reparse of GetCommandLineW, is the oracle.
         constexpr std::wstring_view expected[]{ L"", L"a b", L"\u4e2d\u6587", L"a\"b", LR"(C:\dir with space\)", LR"(slash\\\"quote)", L"%SystemRoot%", L"one;two", L"\t" };

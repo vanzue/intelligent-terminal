@@ -26,9 +26,24 @@ heap-backed row text and attributes. [B1](12-validation-and-proof.md#b1-owner-on
 exercises exclusive claims, generation changes and retention in the real
 owner with synthetic layout targets. [B2](12-validation-and-proof.md#b2-silent-first-frame)
 uses a separate instrumented Debug build to show a silent retained grid in a
-real tab and detach it without restarting the client. There is no input grant,
-preview Attach button, general launch command or public protocol. Production
-resource limits remain open.
+real tab and detach it without restarting the client. [B3](12-validation-and-proof.md#b3-cross-window-reattachment)
+shows the same client in a second, same-size window, including output received
+while detached. Closing the first window leaves the second one intact.
+[B4](12-validation-and-proof.md#b4-measured-reflow) shrinks the destination
+from 120 × 40 to 80 × 25 and verifies the wrapped text and cursor in the
+first frame. [B5](12-validation-and-proof.md#b5-resize-lifecycle) checks
+window close and client exit during resize, then separately retries a failed
+presentation six times without restarting the client. [B6](12-validation-and-proof.md#b6-fixed-interaction-round-trip)
+checks fixed keyboard and mouse events against the native client's own input
+handle in both windows, and checks that local scrollback stays local.
+[B7](12-validation-and-proof.md#b7-focus-and-selection) checks XAML focus,
+selection and text services across tab switches and focused detach. It exercises
+a fixed Chinese text commit, not a real IME candidate session. [B8](#try-the-b8-input-pad)
+provides a separate hands-on Debug fixture for that manual check.
+[B9](#try-the-b9-background-list) keeps several fixed pads in the same owner
+with no visible windows. These tests do not enable a public Attach button,
+general launch or external input.
+Production resource limits remain open.
 
 **A terminal is independent of its presentation.** Start a shell, a build or
 an agent once. Show it in a pane now, later, or never. Detach the view and
@@ -45,9 +60,69 @@ second execution engine. The initial scope is one Terminal process and at most
 one attached view per terminal. No new daemon is required. A live terminal
 does not survive the exit of the Terminal process.
 
+The [Terminal Server design](17-terminal-server.md) describes the next
+architectural step: give `wtcli`, GUI clients and WTA a common logical owner,
+then evaluate a separate runtime process. It maps today's COM calls to their
+owners without changing the first profile or advertising new commands.
+
 Start with [the terminal and its view](attachable-terminals.md) and
 [agent interaction and scheduling](00-agent-interaction.md). A user showing
 or hiding a worker must not change who receives its result or wake the model.
+
+## Try the B9 background list
+
+Use the same native VS developer PowerShell 7 as B8. Keep the path printed
+by this command; running the script again creates a **different** owner.
+
+```powershell
+$probe = '.\src\cascadia\ut_app\HeadlessContent\Test-ColdBind.ps1'
+$exe = & $probe -Background  # add -SkipBuild if the instrumented DLLs are current
+```
+
+1. Choose **新建后台终端** twice. Each new row is a separate fixed line editor,
+   not a shell. Starting a pad does not select a tab or attach a view.
+2. Choose **打开** on the first row. Note the PID and clock. Type sample text
+   without Enter. Close the **window** with X, not the exercise tab. In this
+   opt-in lab, window close requests detach first. Finish IME composition if
+   prompted and click X again.
+3. Wait a few seconds, then run `& $exe` or double-click that same executable.
+   The list should show both original PIDs and higher clocks. Nothing opens
+   automatically. Choose **打开** on the same row and finish the line.
+4. Use **回到后台** before opening another row. **终止** then **确认终止** within
+   five seconds stops only the chosen pad. Closing a practice **tab** also
+   ends that pad. Stop all pads before deleting the disposable layout.
+
+The [B9 experiment](12-validation-and-proof.md#b9-background-list) allows three
+88 × 24 pads, one visible at a time, for up to 15 minutes per pad. No text is
+saved for restart. Killing the owner or rebooting loses the sessions. The
+installed Terminal, B8 and the ordinary counter preview keep their own rules.
+
+## Try the B8 input pad
+
+From a restored native ARM64 or x64 VS developer PowerShell 7 at the repo root:
+
+```powershell
+$probe = '.\src\cascadia\ut_app\HeadlessContent\Test-ColdBind.ps1'
+$exe = & $probe -Manual  # add -SkipBuild if the instrumented DLLs are current
+```
+
+The script opens one disposable portable Debug layout. The first tab is a
+static guide. **输入练习** is a fixed line editor, not a shell. Use only sample
+text. There is no command execution in the pad, file save or session recovery.
+
+1. Type `你好` in window A without pressing Enter. Note the PID and `T+…s`.
+2. Choose **解绑**. Wait for the client's clock to advance, then choose
+   **新窗口继续**. The same unfinished line and PID should appear in B.
+3. Continue typing, use Backspace, press Enter and check the next numbered
+   prompt. To return, detach in B, switch to A and choose **在此继续**.
+4. Follow the [manual IME checks](12-validation-and-proof.md#b8-hands-on-input-pad).
+   **结束实验** stops the pad. Closing its attached tab/window or the last
+   window also stops it. The experiment ends after 15 minutes.
+
+Close **all** lab windows before relaunching with `& $exe` or deleting its
+portable directory. The installed app and the counter preview below are
+separate. `-ManualSmoke` instead drives fresh test copies with fixed text and
+removes them; it never drives the operator's `-Manual` layout.
 
 ## Try the local preview
 

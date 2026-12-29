@@ -1,7 +1,7 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-# UIA only. Use a fresh New-HeadlessPreview.ps1 layout; never drive an existing
+# UIA and fixture-local barriers only. Use a fresh New-HeadlessPreview.ps1 layout; never drive an existing
 # Terminal, inject global keystrokes or interact with the notification area.
 [CmdletBinding()]
 param(
@@ -10,6 +10,7 @@ param(
     [switch] $Recovery,
     [switch] $RecoverySoak,
     [switch] $Capacity,
+    [switch] $LifetimeOnly,
     [switch] $ColdBind
 )
 $ErrorActionPreference = 'Stop'
@@ -23,6 +24,9 @@ if ($Executable -notmatch '\\HeadlessPreview-[0-9a-f]{12}\\WindowsTerminal\.exe$
     !(Test-Path "$layout\HeadlessCounter.exe")) { throw 'Expected a disposable portable preview layout.' }
 if ($ColdBind -and ($Recovery -or $RecoverySoak -or $Capacity -or $WaitForExpiry -or !(Test-Path "$layout\.cold-bind-test"))) {
     throw 'Use Test-ColdBind.ps1 to stage a dedicated instrumented host.'
+}
+if ($LifetimeOnly -and (!$ColdBind -or !(Test-Path "$layout\.cold-bind-background-smoke"))) {
+    throw 'Lifetime-only checks require the isolated B9 smoke layout.'
 }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 if (!('PreviewWindows' -as [type])) {
@@ -41,6 +45,12 @@ public static class PreviewWindows {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern uint RegisterWindowMessage(string name);
     [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
+    [DllImport("user32.dll")] private static extern bool PostMessageW(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
+    public static bool CloseHost(int owner, IntPtr h) {
+        int pid;
+        return Array.IndexOf(Hosts(owner), h) >= 0 && GetWindowThreadProcessId(h, out pid) != 0 && pid == owner &&
+               PostMessageW(h, 0x0010, IntPtr.Zero, IntPtr.Zero); // WM_CLOSE, never broadcast
+    }
     [DllImport("user32.dll")] private static extern bool ShowWindowAsync(IntPtr h, int command);
     public static bool Restore(int owner) {
         var hosts = Hosts(owner);
@@ -104,20 +114,25 @@ function Wait-Preview([string]$Reason, [scriptblock]$Condition) {
     } while ($watch.Elapsed.TotalSeconds -lt 25)
     throw "Timed out waiting for $Reason (owner $($owner.Id))."
 }
-function Find-Preview([string]$Id, [switch]$Name) {
+function Find-Preview([string]$Id, [switch]$Name, [IntPtr]$Window = [IntPtr]::Zero) {
     Assert-Owner
     $hosts = [PreviewWindows]::Hosts($owner.Id)
-    if ($hosts.Count -gt 1) { throw 'Unexpected extra Terminal window.' }
-    if (!$hosts.Count) { return }
-    $root = [Windows.Automation.AutomationElement]::FromHandle($hosts[0])
+    if ($Window -ne [IntPtr]::Zero) {
+        if (!$ColdBind -or $hosts.Count -gt 2 -or $Window -notin $hosts) { throw 'Wrong cold-bind window.' }
+    } else {
+        if ($hosts.Count -gt 1) { throw 'Unexpected extra Terminal window.' }
+        if (!$hosts.Count) { return }
+        $Window = $hosts[0]
+    }
+    $root = [Windows.Automation.AutomationElement]::FromHandle($Window)
     if (!$root -or $root.Current.ProcessId -ne $owner.Id) { return }
     $property = if ($Name) { [Windows.Automation.AutomationElement]::NameProperty } else { [Windows.Automation.AutomationElement]::AutomationIdProperty }
     $condition = [Windows.Automation.PropertyCondition]::new($property, $Id)
     $found = $root.FindFirst([Windows.Automation.TreeScope]::Descendants, $condition)
     if ($found -and $found.Current.ProcessId -eq $owner.Id -and !$found.Current.IsOffscreen) { $found }
 }
-function Invoke-Preview([string]$Id, [switch]$Name) {
-    $control = Wait-Preview $Id { Find-Preview $Id -Name:$Name }
+function Invoke-Preview([string]$Id, [switch]$Name, [IntPtr]$Window = [IntPtr]::Zero) {
+    $control = Wait-Preview $Id { Find-Preview $Id -Name:$Name -Window $Window }
     Assert-Owner
     $control.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
@@ -386,8 +401,200 @@ function Test-Capacity {
     }
 }
 
+function Read-ColdFrame([IntPtr]$Window, [bool]$Returning, [long]$Binding = 0, [switch]$Receipt, [switch]$Selection) {
+    $prefix = if ($Selection) { 'SELECTED ' } elseif ($Receipt) { 'RECEIVED ' } else { 'FRAME ' }
+    $frame = Wait-Preview "$prefix(binding $Binding)" {
+        $text = (Find-Preview 'ColdResult' -Window $Window).Current.Name
+        if ($text -like 'FAIL*' -or $text -like 'PASS*') { throw $text }
+        if ($text -and $text.StartsWith($prefix) -and (!$Binding -or $text.Contains(" binding=$Binding "))) { $text }
+    }
+    Write-Host $frame
+    $terminal = Wait-Preview 'visible terminal control in the selected tab' { Find-Preview 'ColdTerminal' -Window $Window }
+    if ($terminal.Current.ClassName -ne 'TermControl') { throw 'Expected the real terminal automation peer.' }
+    $pattern = $terminal.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
+    $text = $pattern.DocumentRange.GetText(4096)
+    $wrapped = $Returning -and (Test-Path "$layout\.cold-bind-reflow")
+    if (!$text.Contains('ABxyE') -or $text.Contains('NEW42') -ne $Returning -or $text.Contains('WRAP5') -ne $wrapped) {
+        throw 'Unexpected UIA text at the silent barrier.'
+    }
+    if (Test-Path "$layout\.cold-bind-interaction") {
+        $ackA = $Returning -or $Receipt
+        $ackB = $Returning -and $Receipt
+        $inputs = if ($ackB) { 10 } elseif ($ackA) { 5 } else { 0 }
+        $gains = 0
+        if (Test-Path "$layout\.cold-bind-focus") {
+            $restored = [int]$Returning
+            $reports = 4 * $restored + $(if ($Selection) { 1 } elseif ($Receipt) { 3 } else { 0 })
+            $gains = [math]::Ceiling($reports / 2)
+            $inputs = 6 * ([int]$ackA + [int]$ackB) + $reports
+            if (!$frame.Contains(" reports=$reports restored=$restored ")) { throw "Unexpected focus sequence: $frame" }
+            if ($Selection) {
+                $expected = if ($wrapped) { 'WRAP5' } elseif ($Returning) { 'NEW42' } else { 'ABxyE' }
+                $ranges = $pattern.GetSelection()
+                if ($ranges.Count -ne 1 -or $ranges[0].GetText(16) -cne $expected) { throw "Expected one selected marker: $expected" }
+                Write-Host "UIA selection: $expected"
+            }
+        }
+        if ($text.Contains('ACK-A') -ne $ackA -or $text.Contains('ACK-B') -ne $ackB -or !$frame.Contains(" input=$inputs focus=$gains ")) {
+            throw "Unexpected input count or native receipt: $frame"
+        }
+        Write-Host "Visible native receipts: ACK-A=$ackA ACK-B=$ackB"
+    }
+    $cursor = if ($wrapped) { '9,6' } elseif ($Returning) { '9,3' } else { '8,2' }
+    if (!$frame.EndsWith("glyphs=1F ink=3E cursor=$cursor")) { throw "Wrong first-frame glyphs, pixels or cursor: $frame" }
+    Write-Host "Visible TermControl UIA marker ABxyE; NEW42=$Returning WRAP5=$wrapped while the client is parked."
+    return $frame
+}
+
+function Confirm-FocusSample([guid]$Session, [long]$Binding, [ValidateSet('selection','receipt')][string]$Phase) {
+    # Invoking the release button here would itself disturb the focus under test.
+    Assert-Owner
+    $sample = [Threading.EventWaitHandle]::OpenExisting("Local\WT.ColdBind.$($Session.ToString('B')).$Binding.$Phase")
+    try {
+        if (!$sample.Set()) { throw "Could not acknowledge $Phase." }
+    } finally { $sample.Dispose() }
+}
+
+function Confirm-ColdInteraction([IntPtr]$Window, [bool]$Returning, [long]$Binding, $Client, [string]$Session) {
+    Invoke-Preview 'ColdRelease' -Window $Window
+    $focusTest = Test-Path "$layout\.cold-bind-focus"
+    if ($focusTest) {
+        $selection = Read-ColdFrame $Window $Returning $Binding -Selection
+        if ($Client.HasExited -or !$selection.Contains("pid=$($Client.Id) id=$Session ")) { throw "Wrong client for selection: $selection" }
+        Confirm-FocusSample $Session $Binding 'selection'
+    }
+    $receipt = Read-ColdFrame $Window $Returning $Binding -Receipt
+    if ($Client.HasExited -or !$receipt.Contains("pid=$($Client.Id) id=$Session ")) { throw "Wrong client for receipt: $receipt" }
+    if ($focusTest) { Confirm-FocusSample $Session $Binding 'receipt' }
+}
+
+function Test-InterruptedResize([IntPtr]$First, [IntPtr]$Second, [bool]$CloseWindow, $Client, [string]$Session, [long]$Binding) {
+    $remaining = $Second
+    if ($CloseWindow) {
+        $paused = Wait-Preview 'B in the unlocked resize handoff' {
+            $text = (Find-Preview 'ColdResult' -Window $Second).Current.Name
+            if ($text -match '^(FAIL|FRAME|PASS)') { throw $text }
+            if ($text -like 'RESIZING *') { $text }
+        }
+        if ($Client.HasExited -or !$paused.Contains("pid=$($Client.Id) id=$Session ") -or !$paused.Contains(" binding=$Binding ") -or
+            (Find-Preview 'ColdTerminal' -Window $Second)) { throw "Unexpected resize destination: $paused" }
+        Assert-Owner
+        if (![PreviewWindows]::CloseHost($owner.Id, $Second)) { throw 'Could not close the pending destination.' }
+        $remaining = $First
+    }
+    $result = Wait-Preview 'withdrawn resize and released reservation' {
+        $text = (Find-Preview 'ColdResult' -Window $remaining).Current.Name
+        if ($text -match '^(FAIL|FRAME)') { throw $text }
+        if ($text -like 'PASS *') { $text }
+    }
+    Write-Host $result
+    $prefix = if ($CloseWindow) { 'PASS window closed ' } else { 'PASS exit incomplete ' }
+    if (!$result.StartsWith($prefix) -or !$result.Contains("pid=$($Client.Id) id=$Session ") -or
+        !$result.Contains(" binding=$Binding start=1 grid=1 resize=2 input=0 focus=0 tabs=4 views=1 ") -or
+        !$result.Contains('engines=1 retired=1 retries=0 layout=8000000A panel=8000000A present=8000000A ') -or
+        !$Client.WaitForExit(5000) -or (!$CloseWindow -and $Client.ExitCode) -or (Find-Preview 'ColdTerminal' -Window $remaining)) {
+        throw "Unexpected interrupted resize result: $result"
+    }
+    Assert-Owner
+    if (!$CloseWindow -and ![PreviewWindows]::CloseHost($owner.Id, $First)) { throw 'Could not close A after client exit.' }
+    Wait-Preview 'the one surviving test window' {
+        $hosts = [PreviewWindows]::Hosts($owner.Id)
+        $hosts.Count -eq 1 -and $hosts[0] -eq $remaining
+    } | Out-Null
+    if (![PreviewWindows]::CloseHost($owner.Id, $remaining)) { throw 'Could not close the surviving test window.' }
+}
+
+function Wait-Pad([IntPtr]$Window, [string]$State, [int]$After = -1) {
+    Wait-Preview "B8 $State" {
+        $status = (Find-Preview 'B8Status' -Window $Window).Current.Name
+        if (!$status) { return }
+        if ($status -match '失败|实验停止|未完全释放|未就绪') { throw $status }
+        if (!$status.Contains($State)) { return }
+        if ($State -eq '已结束') { return $status }
+        if ($status -match 'PID (\d+)\s+T\+(\d+)s' -and [int]$Matches[2] -gt $After) {
+            [pscustomobject]@{ Client = [int]$Matches[1]; Tick = [int]$Matches[2] }
+        }
+    }
+}
+
+function Invoke-PadAction([IntPtr]$Window, [string]$Id) {
+    Wait-Preview "enabled $Id in $Window" { (Find-Preview $Id -Window $Window).Current.IsEnabled } | Out-Null
+    Invoke-Preview $Id -Window $Window
+}
+
+function Assert-PadText([IntPtr]$Window, [string]$Expected) {
+    Write-Host "B8 checking fixed prompt $Expected in $Window"
+    Wait-Preview "the fixed prompt $Expected in $Window" {
+        $status = (Find-Preview 'B8Status' -Window $Window).Current.Name
+        if ($status -match '失败|实验停止|未完全释放|未就绪|已结束') { throw $status }
+        $element = Find-Preview 'B8Pad' -Window $Window
+        if (!$element -or $element.Current.ClassName -ne 'TermControl') { return }
+        $pattern = $element.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
+        $pattern.DocumentRange.GetText(4096).Contains($Expected)
+    } | Out-Null
+}
+
+function Test-ManualPad([string]$Scenario) {
+    if (!(Test-Path "$layout\.cold-bind-manual-smoke") -or !(Test-Path "$layout\ColdBindPad.exe")) { throw 'Not a B8 smoke layout.' }
+    $first = Wait-Preview 'window A' {
+        $hosts = [PreviewWindows]::Hosts($owner.Id)
+        if ($hosts.Count -eq 1) { $hosts[0] }
+    }
+    $initial = Wait-Pad $first '已连接'
+    $client = Get-Process -Id $initial.Client
+    if ($client.Path -ne "$layout\ColdBindPad.exe" -or $client.StartTime -lt $owner.StartTime) { throw 'Unexpected B8 client.' }
+    Assert-PadText $first '1  >'
+    if ($Scenario -eq 'PadCloseAttached') {
+        Assert-Owner
+        if (![PreviewWindows]::CloseHost($owner.Id, $first) -or !$client.WaitForExit(15000)) { throw 'Closing the attached window left the pad running.' }
+        return
+    }
+    Invoke-PadAction $first 'B8Sample'
+    Assert-PadText $first '1  > 中文'
+    Invoke-PadAction $first 'B8Detach'
+    $before = Wait-Pad $first '已解绑'
+    $after = Wait-Pad $first '已解绑' $before.Tick
+    if ($client.HasExited -or $after.Client -ne $client.Id -or (Find-Preview 'B8Pad' -Window $first)) { throw 'Client or view changed while detached.' }
+    Write-Host "B8 detached PID $($client.Id), heartbeat $($before.Tick) -> $($after.Tick)"
+    if ($Scenario -eq 'PadCloseDetached') {
+        Assert-Owner
+        if (![PreviewWindows]::CloseHost($owner.Id, $first) -or !$client.WaitForExit(15000)) { throw 'Closing the last detached window left the pad running.' }
+        return
+    }
+    Invoke-PadAction $first 'B8New'
+    $second = Wait-Preview 'window B' {
+        $hosts = [PreviewWindows]::Hosts($owner.Id)
+        if ($hosts.Count -eq 2 -and $first -in $hosts) { $hosts | Where-Object { $_ -ne $first } }
+    }
+    $moved = Wait-Pad $second '已连接'
+    if ($client.HasExited -or $moved.Client -ne $client.Id -or (Find-Preview 'B8Pad' -Window $first)) { throw 'Window B did not get the same client exclusively.' }
+    Assert-PadText $second '1  > 中文'
+    Invoke-PadAction $second 'B8Sample'
+    Assert-PadText $second '1  > 中文中文'
+    Invoke-PadAction $second 'B8Detach'
+    $null = Wait-Pad $second '已解绑'
+    Invoke-PadAction $first 'B8Here'
+    $returned = Wait-Pad $first '已连接'
+    if ($client.HasExited -or $returned.Client -ne $client.Id -or (Find-Preview 'B8Pad' -Window $second)) { throw 'Failed to return to A.' }
+    Assert-PadText $first '1  > 中文中文'
+    Assert-Owner
+    if (![PreviewWindows]::CloseHost($owner.Id, $second)) { throw 'Could not close B.' }
+    Wait-Preview 'only window A' { [PreviewWindows]::Hosts($owner.Id).Count -eq 1 } | Out-Null
+    Assert-PadText $first '1  > 中文中文'
+    Invoke-PadAction $first 'B8Sample' # The fixed third event is Enter.
+    Assert-PadText $first '2  >'
+    Invoke-PadAction $first 'B8Stop'
+    $null = Wait-Pad $first '已结束'
+    if (!$client.WaitForExit(5000) -or (Find-Preview 'B8Pad' -Window $first) -or ![PreviewWindows]::CloseHost($owner.Id, $first)) { throw 'B8 cleanup failed.' }
+    Write-Host 'B8 passed: the unfinished line survived A -> B -> A, Enter advanced to prompt 2, then the pad exited.'
+}
+
 function Test-ColdFrame {
-    if (Test-Path "$layout\.cold-bind-mismatch") {
+    $interaction = Test-Path "$layout\.cold-bind-interaction"
+    $retry = Test-Path "$layout\.cold-bind-retry"
+    $rebind = Test-Path "$layout\.cold-bind-rebind"
+    $mismatch = Test-Path "$layout\.cold-bind-mismatch"
+    if ($mismatch -and !$rebind) {
         $rejected = Wait-Preview 'explicit postcommit size refusal' {
             $text = (Find-Preview 'ColdResult').Current.Name
             if ($text -like 'FAIL*' -or $text -like 'FRAME*') { throw $text }
@@ -398,26 +605,74 @@ function Test-ColdFrame {
         if ([PreviewWindows]::Hosts($owner.Id).Count -ne 1 -or !$owner.CloseMainWindow()) { throw 'Expected a single test window.' }
         return
     }
-    $frame = Wait-Preview 'Atlas first frame' {
-        $text = (Find-Preview 'ColdResult').Current.Name
-        if ($text -like 'FAIL*') { throw $text }
-        if ($text -like 'FRAME *') { $text }
+    $first = Wait-Preview 'first test window' {
+        $hosts = [PreviewWindows]::Hosts($owner.Id)
+        if ($hosts.Count -eq 1) { $hosts[0] }
     }
-    Write-Host $frame
-    if ($frame -notmatch 'pid=(\d+) id=(\{[^}]+\})') { throw 'Missing original client identity.' }
+    $frame = Read-ColdFrame $first $false
+    if ($frame -notmatch 'pid=(\d+) id=(\{[^}]+\}) window=(\d+) binding=(\d+)') { throw 'Missing original client identity.' }
     $id = $Matches[2]
+    $number = $Matches[3]
+    $generation = [long]$Matches[4]
     $client = Get-Process -Id $Matches[1]
     if ($client.Path -ne "$layout\HeadlessConptyClient.exe" -or $client.StartTime -lt $owner.StartTime) { throw 'Foreign client.' }
-    $terminal = Wait-Preview 'visible terminal control in the selected tab' { Find-Preview 'ColdTerminal' }
-    if ($terminal.Current.ClassName -ne 'TermControl') { throw 'Expected the real terminal automation peer.' }
-    $pattern = $terminal.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
-    $text = $pattern.DocumentRange.GetText(512)
-    if ($text -cnotmatch 'ABxyE') { throw 'Marker missing from UIA text.' }
-    Write-Host 'Visible TermControl UIA text contains ABxyE while the client is parked.'
-    $terminal = $pattern = $null
     if ($client.HasExited) { throw 'The fixture left the silent barrier before detach.' }
-    Invoke-Preview 'ColdRelease'
-    $result = Wait-Preview 'detach, second reply and owner release' {
+    $focusTest = Test-Path "$layout\.cold-bind-focus"
+    if ($interaction) { Confirm-ColdInteraction $first $false $generation $client $id }
+    if (!$focusTest) { Invoke-Preview 'ColdRelease' -Window $first }
+    if ($rebind) {
+        $second = Wait-Preview 'new window after detached output' {
+            $hosts = [PreviewWindows]::Hosts($owner.Id)
+            if ($first -notin $hosts -or $hosts.Count -gt 2) { throw 'Unexpected destination set.' }
+            $state = (Find-Preview 'ColdResult' -Window $first).Current.Name
+            if ($state -like 'FAIL*') { throw $state }
+            if ($hosts.Count -eq 2 -and $state -eq 'DETACHED NEW42') { $hosts | Where-Object { $_ -ne $first } }
+        }
+        if (Find-Preview 'ColdTerminal' -Window $first) { throw 'Old view still attached.' }
+        $expected = $generation + 2
+        $closeDuringResize = Test-Path "$layout\.cold-bind-closewindow"
+        if ($closeDuringResize -or (Test-Path "$layout\.cold-bind-exit")) {
+            Test-InterruptedResize $first $second $closeDuringResize $client $id $expected
+            return
+        }
+        if ($retry) {
+            # B's first generation committed but refused a 79-column panel.
+            # All six retries use the same silent 80-column client and window.
+            foreach ($cycle in 1..6) {
+                $expected += 2
+                $frame = Read-ColdFrame $second $true $expected
+                if ($client.HasExited -or !$frame.Contains("pid=$($client.Id) id=$id ") -or
+                    !$frame.Contains("engines=$($cycle + 1) retired=$cycle retries=$cycle ")) { throw $frame }
+                if ($cycle -lt 6) { Invoke-Preview 'ColdRelease' -Window $second }
+            }
+        } elseif ($mismatch) {
+            # B must finish its own rejected presentation before A goes away.
+            $frame = Wait-Preview 'size refusal in the second window' {
+                $text = (Find-Preview 'ColdResult' -Window $second).Current.Name
+                if ($text -like 'FAIL*' -or $text -like 'FRAME*') { throw $text }
+                if ($text -like 'PASS rejected END-42 closed *') { $text }
+            }
+        } else {
+            $frame = Read-ColdFrame $second $true
+            if ($client.HasExited) { throw 'Client exited before B detached.' }
+        }
+        if (!$frame.Contains("pid=$($client.Id) id=$id ") -or $frame -notmatch 'window=(\d+) binding=(\d+)' -or
+            $Matches[1] -eq $number -or [long]$Matches[2] -ne $expected) {
+            throw "Successor identity or generation mismatch: $frame"
+        }
+        Assert-Owner
+        if (![PreviewWindows]::CloseHost($owner.Id, $first)) { throw 'Could not close the retired window.' }
+        Wait-Preview 'only the destination window' {
+            $hosts = [PreviewWindows]::Hosts($owner.Id)
+            $hosts.Count -eq 1 -and $hosts[0] -eq $second
+        } | Out-Null
+        if (!$mismatch) {
+            if ($client.HasExited -or (Read-ColdFrame $second $true) -ne $frame) { throw 'Closing A disturbed B.' }
+            if ($interaction) { Confirm-ColdInteraction $second $true $expected $client $id }
+            if (!$focusTest) { Invoke-Preview 'ColdRelease' -Window $second }
+        }
+    }
+    $result = Wait-Preview 'detach, final reply and owner release' {
         $text = (Find-Preview 'ColdResult').Current.Name
         if ($text -like 'FAIL*') { throw $text }
         if ($text -like 'PASS *') { $text }
@@ -426,12 +681,194 @@ function Test-ColdFrame {
     if (!$result.Contains("pid=$($client.Id) id=$id ") -or !$client.WaitForExit(5000) -or $client.ExitCode -or (Find-Preview 'ColdTerminal')) {
         throw 'Client identity, exit or removal check failed.'
     }
-    if ($frame -notmatch 'glyphs=1F ink=3E cursor=8,2$') { throw "Wrong first-frame glyphs, pixels or cursor: $frame" }
+    if ($mismatch -ne $result.StartsWith('PASS rejected ') -or ($mismatch -and !$result.Contains('layout=80070018'))) { throw $result }
+    if ($interaction) {
+        $reflow = [int](Test-Path "$layout\.cold-bind-reflow")
+        $mode = if ($focusTest) { 'focus' } else { 'interaction' }
+        $events = if ($focusTest) { 'input=20 focus=4' } else { 'input=10 focus=0' }
+        if (!$result.StartsWith("PASS $mode END-42 closed ") -or
+            !$result.Contains("start=1 grid=1 resize=$($reflow + 1) $events tabs=4 views=2 reflow=$reflow ") -or
+            ($focusTest -and !$result.Contains(' reports=8 restored=2 ')) -or
+            !$result.Contains('engines=2 retired=2 retries=0 ')) { throw "Unexpected interaction result: $result" }
+    } elseif ($retry) {
+        if (!$result.StartsWith('PASS retried END-42 closed ') -or !$result.Contains('start=1 grid=1 resize=2 input=0 focus=0 tabs=10 views=8 reflow=1 ') -or
+            !$result.Contains('engines=7 retired=7 retries=6 ')) { throw "Unexpected retry lifecycle: $result" }
+    } elseif ((Test-Path "$layout\.cold-bind-reflow") -and !$result.Contains('start=1 grid=1 resize=2 input=0 focus=0 tabs=4 views=2 reflow=1 ')) {
+        throw "Expected exactly one acknowledged reflow after startup: $result"
+    }
     Assert-Owner
     if ([PreviewWindows]::Hosts($owner.Id).Count -ne 1 -or !$owner.CloseMainWindow()) { throw 'Expected a single test window.' }
 }
 
+function Wait-BackgroundList([int]$Count, [string]$Visible = '') {
+    Wait-Preview "B9 list ($Count pads, open=$Visible)" {
+        $heading = (Find-Preview 'B9Status').Current.Name
+        if (!$heading) { return }
+        if ($heading -match '失败|终端未就绪') { throw $heading }
+        if (!$heading.Contains("$Count/3")) { return }
+        $windows = [PreviewWindows]::Hosts($owner.Id)
+        if ($windows.Count -ne 1) { return }
+        $root = [Windows.Automation.AutomationElement]::FromHandle($windows[0])
+        $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Text)
+        $rows = @{}
+        foreach ($label in $root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
+            $id = $label.Current.AutomationId
+            if ($id -notlike 'B9Row-*') { continue }
+            $id = $id.Substring(6)
+            if ([guid]$id -eq [guid]::Empty -or $rows.ContainsKey($id)) { throw 'Invalid or duplicate pad ID.' }
+            if ($label.Current.Name -notmatch '(后台运行|已连接)\s+·\s+PID (\d+)\s+T\+(\d+)s') { return }
+            if (($Matches[1] -eq '已连接') -ne ($id -eq $Visible)) { return }
+            $rows[$id] = [pscustomobject]@{ Client = [int]$Matches[2]; Tick = [int]$Matches[3]; Presentation = $label.Current.HelpText }
+        }
+        if ($rows.Count -ne $Count -or ($Visible -and !$rows.ContainsKey($Visible))) { return }
+        if ([bool](Find-Preview 'B9Pad') -ne [bool]$Visible) { return }
+        if ($Visible) {
+            $facts = $rows[$Visible].Presentation
+            if ($facts -notmatch 'first=[0-9A-F]{8} visible=00000000 attempts=[1-9][0-9]*') { throw "No post-panel frame: $facts" }
+            Write-Host "B9 open $Visible $facts"
+        }
+        [pscustomobject]@{ Window = $windows[0]; Rows = $rows }
+    }
+}
+
+function Assert-BackgroundLine([string]$Expected) {
+    Write-Host "B9 checking fixed line length $($Expected.Length)"
+    Wait-Preview "the fixed B9 input line ($($Expected.Length) characters)" {
+        $state = (Find-Preview 'B9Status').Current.Name
+        if ($state -match '失败|未就绪') { throw $state }
+        $element = Find-Preview 'B9Pad'
+        if (!$element -or $element.Current.ClassName -ne 'TermControl') { return }
+        $pattern = $element.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
+        $lines = $pattern.DocumentRange.GetText(4096) -split '[\r\n]+'
+        $prompts = @($lines | Where-Object { $_.Trim().StartsWith('1  >') })
+        if ($prompts.Count -gt 1) { throw 'More than one B9 first prompt.' }
+        if ($prompts.Count -and $prompts[0].Trim().Length -gt $Expected.Length) { throw "Unexpected input on the pad: $($prompts[0].Trim().Length) characters." }
+        $prompts.Count -eq 1 -and $prompts[0].Trim() -ceq $Expected
+    } | Out-Null
+}
+
+function Reopen-BackgroundList($List, $Workers) {
+    Assert-Owner
+    if (![PreviewWindows]::CloseHost($owner.Id, $List.Window)) { throw 'Could not close the B9 window.' }
+    Wait-Preview 'a windowless B9 owner' { [PreviewWindows]::Hosts($owner.Id).Count -eq 0 } | Out-Null
+    $elapsed = [Diagnostics.Stopwatch]::StartNew()
+    Wait-Preview 'the same processes with no guide or terminal window' {
+        if ([PreviewWindows]::Hosts($owner.Id).Count -or ($Workers.Values | Where-Object HasExited)) { throw 'Window or process changed while detached.' }
+        $pads = @(Get-Process ColdBindPad -ErrorAction SilentlyContinue | Where-Object Path -eq "$layout\ColdBindPad.exe")
+        $pads.Count -eq $Workers.Count -and $elapsed.ElapsedMilliseconds -ge 2100
+    } | Out-Null
+    $handoff = Start-Process $Executable -WorkingDirectory $layout -PassThru
+    if (!$handoff.WaitForExit(15000) -or $handoff.ExitCode) { throw 'B9 failed to hand off to its original owner.' }
+    $after = Wait-BackgroundList $Workers.Count
+    foreach ($id in $Workers.Keys) {
+        $row = $after.Rows[$id]
+        if (!$row -or $Workers[$id].HasExited -or $row.Client -ne $Workers[$id].Id -or $row.Tick -le $List.Rows[$id].Tick) {
+            throw 'A pad was restarted, missing or stalled after reopening.'
+        }
+        Write-Host "B9 owner=$($owner.Id) session=$id PID=$($row.Client) heartbeat=$($List.Rows[$id].Tick)->$($row.Tick)"
+    }
+    return $after
+}
+
+function Stop-BackgroundPad($List, $Workers, [string]$Id) {
+    Write-Host "B9 stopping $Id"
+    $button = "B9Stop-$Id"
+    Invoke-PadAction $List.Window $button
+    Wait-Preview 'confirmation on the chosen row' { (Find-Preview $button).Current.Name -eq '确认终止' } | Out-Null
+    if ($Workers[$Id].HasExited) { throw 'First click already stopped the pad.' }
+    Invoke-PadAction $List.Window $button
+    if (!$Workers[$Id].WaitForExit(15000)) { throw 'The chosen pad did not stop.' }
+    $Workers.Remove($Id)
+    $remaining = Wait-BackgroundList $Workers.Count
+    foreach ($other in $Workers.Keys) {
+        if ($Workers[$other].HasExited -or $remaining.Rows[$other].Client -ne $Workers[$other].Id) { throw 'Stop affected another pad.' }
+    }
+    return $remaining
+}
+
+function Assert-BackgroundBinding($List, [string]$Id) {
+    # UIA can see the retained grid while a remote desktop is occluded. Match
+    # the client's own line, not the shelf label. This is not a paint pass.
+    $expected = "PID $($List.Rows[$Id].Client)"
+    Wait-Preview "B9 bound text provider for $Id" {
+        $state = (Find-Preview 'B9Status').Current.Name
+        if ($state -match '失败|未就绪') { throw $state }
+        $row = (Find-Preview "B9Row-$Id").Current.Name
+        $element = Find-Preview 'B9Pad'
+        if (!$element -or $row -notmatch '正在打开|已连接') { return }
+        $text = $element.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern).DocumentRange.GetText(4096)
+        $text.Contains($expected) -and $text.Contains('1  >')
+    } | Out-Null
+    Write-Host "B9 binding verified: $Id $expected (no input or presentation assertion)"
+}
+
+function Test-BackgroundPads([string]$Scenario) {
+    if (!(Test-Path "$layout\.cold-bind-background-smoke") -or !(Test-Path "$layout\ColdBindPad.exe")) { throw 'Not a B9 smoke layout.' }
+    $list = Wait-BackgroundList 0
+    if ($Scenario -eq 'BackgroundEmpty') {
+        if (![PreviewWindows]::CloseHost($owner.Id, $list.Window)) { throw 'Could not close fresh empty owner.' }
+        return
+    }
+    $workers = @{}
+    $ids = foreach ($n in 1..3) {
+        Invoke-PadAction $list.Window 'B9Start'
+        $list = Wait-BackgroundList $n
+        $added = @($list.Rows.Keys | Where-Object { !$workers.ContainsKey($_) })
+        if ($added.Count -ne 1) { throw 'Expected one new background row.' }
+        $child = Get-Process -Id $list.Rows[$added[0]].Client
+        if ($child.Path -ne "$layout\ColdBindPad.exe" -or $child.StartTime -lt $owner.StartTime) { throw 'Unexpected pad identity.' }
+        $workers[$added[0]] = $child
+        $added[0]
+    }
+    if ((Find-Preview 'B9Start').Current.IsEnabled) { throw 'Fourth pad admission was not disabled.' }
+    # Deliberately open the oldest grid, not the last client constructed.
+    Invoke-PadAction $list.Window "B9Show-$($ids[0])"
+    if ($LifetimeOnly) {
+        Assert-BackgroundBinding $list $ids[0]
+    } else {
+        $list = Wait-BackgroundList 3 $ids[0]
+        Invoke-PadAction $list.Window "B9Sample-$($ids[0])"
+        Assert-BackgroundLine '1  > 中文'
+    }
+    if ((Find-Preview "B9Show-$($ids[1])").Current.IsEnabled) { throw 'Two simultaneous views were offered.' }
+    $list = Reopen-BackgroundList $list $workers # X while showing a pad.
+    if (!$LifetimeOnly) {
+        Invoke-PadAction $list.Window "B9Show-$($ids[1])"
+        $list = Wait-BackgroundList 3 $ids[1]
+        Assert-BackgroundLine '1  >'
+    }
+    $list = Stop-BackgroundPad $list $workers $ids[1]
+    $list = Stop-BackgroundPad $list $workers $ids[2]
+    if (!$LifetimeOnly) {
+        Invoke-PadAction $list.Window "B9Show-$($ids[0])"
+        $list = Wait-BackgroundList 1 $ids[0]
+        Assert-BackgroundLine '1  > 中文'
+        Invoke-PadAction $list.Window "B9Sample-$($ids[0])"
+        Assert-BackgroundLine '1  > 中文中文'
+        Invoke-PadAction $list.Window "B9Detach-$($ids[0])"
+        $list = Wait-BackgroundList 1
+    }
+    $list = Reopen-BackgroundList $list $workers # X with no view.
+    Invoke-PadAction $list.Window "B9Show-$($ids[0])"
+    if ($LifetimeOnly) {
+        Assert-BackgroundBinding $list $ids[0]
+        $list = Reopen-BackgroundList $list $workers
+    } else {
+        $list = Wait-BackgroundList 1 $ids[0]
+        Assert-BackgroundLine '1  > 中文中文'
+    }
+    $list = Stop-BackgroundPad $list $workers $ids[0]
+    Assert-Owner
+    if (![PreviewWindows]::CloseHost($owner.Id, $list.Window)) { throw 'Could not close the empty B9 window.' }
+}
+
 $scenarios = if ($ColdBind) { 'ColdBind' } elseif ($Capacity) { 'Capacity' } elseif ($RecoverySoak) { 'RecoverySoak' } elseif ($Recovery) { @('RecoveryClose', 'RecoveryRepair') } else { @('Reopen', 'Quit') }
+if ($ColdBind -and (Test-Path "$layout\.cold-bind-manual")) {
+    $scenarios = 'PadRoundTrip', 'PadCloseAttached', 'PadCloseDetached'
+}
+if ($ColdBind -and (Test-Path "$layout\.cold-bind-background")) {
+    $scenarios = if ($LifetimeOnly) { 'BackgroundLifetime', 'BackgroundEmpty' } else { 'BackgroundRoundTrip', 'BackgroundEmpty' }
+}
 if ($WaitForExpiry) { $scenarios += 'Expiry' }
 foreach ($scenario in $scenarios) {
     if (Get-Process WindowsTerminal -ErrorAction SilentlyContinue | Where-Object Path -eq $Executable) { throw 'Layout is already in use.' }
@@ -441,7 +878,12 @@ foreach ($scenario in $scenarios) {
         # Wait on our own process handle before checking the PID and path.
         if (!$owner.WaitForInputIdle(20000)) { throw 'Preview did not initialize its message loop.' }
         if ($ColdBind -or $scenario -like 'Recovery*' -or $Capacity) {
-            if ($ColdBind) { Test-ColdFrame } elseif ($Capacity) { Test-Capacity } elseif ($RecoverySoak) { Test-RecoverySoak } else { Test-Recovery ($scenario -eq 'RecoveryRepair') }
+            if ($scenario -like 'Background*') { Test-BackgroundPads $scenario }
+            elseif ($scenario -like 'Pad*') { Test-ManualPad $scenario }
+            elseif ($ColdBind) { Test-ColdFrame }
+            elseif ($Capacity) { Test-Capacity }
+            elseif ($RecoverySoak) { Test-RecoverySoak }
+            else { Test-Recovery ($scenario -eq 'RecoveryRepair') }
             if (!$owner.WaitForExit(15000) -or $owner.ExitCode) { throw "$scenario owner did not exit normally." }
             Write-Host "$scenario passed."
             continue

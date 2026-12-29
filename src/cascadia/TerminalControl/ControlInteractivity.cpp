@@ -77,6 +77,18 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 
     void ControlInteractivity::Detach()
     {
+        // The grid and its scroll position travel with the content. A drag,
+        // tap sequence or fractional wheel delta belongs to the old view.
+        _focused = false;
+        _pointerPressedInBounds = false;
+        _touchAnchor.reset();
+        _singleClickTouchdownPos.reset();
+        _lastMouseClickPosNoSelection.reset();
+        _lastMouseClickPos.reset();
+        _lastMouseClickTimestamp = 0;
+        _multiClickCounter = 0;
+        _internalScrollbarPosition = 0; // The next wheel event samples the core's current row.
+
         if (_uiaEngine)
         {
             // There's a potential race here where we've removed the TermControl
@@ -242,14 +254,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     // - Initiate a paste operation.
     void ControlInteractivity::RequestPasteTextFromClipboard()
     {
-        auto args = winrt::make<PasteFromClipboardEventArgs>(
-            [core = _core](const winrt::hstring& wstr) {
-                core->PasteText(wstr);
-            },
-            _core->BracketedPasteEnabled());
-
-        // send paste event up to TermApp
-        PasteFromClipboard.raise(*this, std::move(args));
+        PasteFromClipboard.raise(*this, _core->CreatePasteRequest());
     }
 
     bool ControlInteractivity::RegisterAgentContextMenu(const winrt::hstring& epoch)

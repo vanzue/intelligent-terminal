@@ -125,6 +125,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         bool HeadlessObserverGap() const;
         // Post-commit, same-grid presentation experiment. Not a projected activation API.
         [[nodiscard]] HRESULT InitializeColdPresentation(float width, float height, float scale) noexcept;
+        [[nodiscard]] HRESULT ReattachPresentation(float width, float height, float scale) noexcept;
         void EnablePainting();
 
         void Detach();
@@ -161,6 +162,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         til::color BackgroundColor() const;
 
         void SendInput(std::wstring_view wstr);
+        [[nodiscard]] Control::PasteFromClipboardEventArgs CreatePasteRequest();
         void PasteText(const winrt::hstring& hstr);
         bool CopySelectionToClipboard(bool singleLine, bool withControlSequences, const CopyFormat formats);
         void SelectAll();
@@ -370,6 +372,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         };
 
         void _setupDispatcherAndCallbacks();
+        void _installDispatcherCallbacks();
+        [[nodiscard]] HRESULT _initializeRetainedPresentation(float width, float height, float scale, bool returning) noexcept;
         void _initializeGridUnderLock(til::size cells, til::CoordType history);
         void _closeConnection();
         void _sealHeadlessUnderLock(const TerminalConnection::ITerminalConnection& source, bool repliesPending) noexcept;
@@ -384,7 +388,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         bool _shouldTryUpdateSelection(const WORD vkey);
 
         void _handleControlC();
-        void _sendInputToConnection(std::wstring_view wstr);
+        void _sendInput(std::wstring_view wstr, const TerminalConnection::ITerminalConnection& connection);
+        void _sendInputToConnection(std::wstring_view wstr, const TerminalConnection::ITerminalConnection& connection);
+        void _pasteText(const winrt::hstring& text, const TerminalConnection::ITerminalConnection& connection, uint64_t publication, uint64_t generation);
         void _terminalProgramStatusChanged();
 
 #pragma region TerminalCoreCallbacks
@@ -408,6 +414,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 #pragma region RendererCallbacks
         void _rendererWarning(const HRESULT hr, wil::zwstring_view parameter);
         safe_void_coroutine _renderEngineSwapChainChanged(const HANDLE handle);
+        void _publishSwapChain(uint64_t presentation, winrt::handle handle);
         void _rendererBackgroundColorChanged();
         void _rendererTabColorChanged();
         void _rendererEnteredErrorState();
@@ -505,7 +512,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         std::atomic<uint64_t> _connectionGeneration{ 0 };
         uint64_t _presentationGeneration{}; // Written after the renderer joins, on the owner dispatcher.
         std::atomic<uint64_t> _lastProgramStatusSnapshotRevision{ 0 };
-        std::atomic<uint64_t> _programStatusPublication{ 0 };
+        std::atomic<uint64_t> _callbackGeneration{ 0 };
         std::atomic<std::shared_ptr<ProgramStatusNotification>> _programStatusNotification;
         std::optional<std::string> _programStatusRepresentativeId;
 

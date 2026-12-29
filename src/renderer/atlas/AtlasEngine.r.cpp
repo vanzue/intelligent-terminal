@@ -506,7 +506,12 @@ void AtlasEngine::_present()
 
 #ifdef WT_TEST_COLD_BIND
     auto& trace = coldTrace();
-    const auto first = trace.atlas.load() == this && ++trace.attempts == 1;
+    const auto observed = trace.atlas.load() == this;
+    const auto first = observed && ++trace.attempts == 1;
+    // A composition swap chain can present before XAML has installed it.
+    // Only a submission begun after panel assignment qualifies a manual view.
+    const auto afterPanel = observed && trace.manual && trace.panel == S_OK &&
+                            (trace.afterPanel == E_PENDING || trace.afterPanel == DXGI_STATUS_OCCLUDED);
     if (first)
     {
         trace.readback = checkColdFrame(_p, trace);
@@ -517,6 +522,10 @@ void AtlasEngine::_present()
     if (first)
     {
         trace.presented.store(hr);
+    }
+    if (afterPanel)
+    {
+        trace.afterPanel.store(hr);
     }
 #endif
     if constexpr (Feature_AtlasEnginePresentFallback::IsEnabled())

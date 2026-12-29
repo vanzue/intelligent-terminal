@@ -95,17 +95,17 @@ preview does not use this slot.
 
 ### Owner-only binding experiment
 
-A [claim](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2025) carries
+A [claim](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2072) carries
 only the session, content ID and an owner-issued ticket. Its target is stored
 by the owner. The ticket is not a reference to the control, a grant or a view
 generation. Aborting preparation discards that ticket without changing the
 unbound interval. A competing claim cannot steal it. Only a matching
-[commit](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2082) publishes
-a binding and increments the generation. [Detach](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2135)
+[commit](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2130) publishes
+a binding and increments the generation. [Detach](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2209)
 increments it again. A stale completion, abort, detach or lookup cannot change
 or resolve a successor.
 
-Each [window witness](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1920)
+Each [window witness](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1967)
 belongs to one manager. The slot keeps only a weak reference. Before commit
 compare the exact object, layout revision and planned tab and leaf identities
 with the staged destination. A layout change invalidates pending plans, not
@@ -116,14 +116,32 @@ real window, advance it on every relevant change, report close before releasing
 it and derive staged facts from the actual tree. A test witness cannot prove
 the existence, eligibility or layout of a real window.
 
-Both [live claims and bindings](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1971)
+Both [live claims and bindings](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2018)
 protect final content against expiry and pressure. The 30-second claim deadline
 is independent of the retention deadline. Lookups use the pin even if the
 retention timer is late. Check it at candidate selection and again at
-[retirement](../../../src/cascadia/TerminalApp/ContentManager.cpp#L521).
+[retirement](../../../src/cascadia/TerminalApp/ContentManager.cpp#L555).
 Unpinning never restarts retention. Explicit Close wins over either pin.
 Starting Quit cancels pending placements; cancelling Quit permits fresh claims
 without reviving an old ticket.
+
+### Resize lifetime
+
+The internal [bound resize](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2183)
+reserves the exact binding on the owner dispatcher. The record keeps a weak
+reference to one [operation](../../../src/cascadia/TerminalApp/ContentManager.cpp#L519).
+While it is live, a second resize or detach returns busy and view resolution
+returns no control. No UI object travels to the worker. It holds the grid
+interface and a weak window witness, not the manager or a tab. The caller
+must revalidate both binding and actual layout after the operation completes.
+
+Explicit Close still removes the route immediately. It marks pending work
+withdrawn and transfers the preallocated cleanup work to the operation. The
+last reference submits cleanup, so cancellation cannot compete for the signal
+pipe and the dispatcher does not wait for the resize. An issued resize cannot
+be undone. Dropping a completed async result is not required to unpin the
+record. The [B5 test](12-validation-and-proof.md#b5-resize-lifecycle) separates
+window close, natural EOF and a recoverable presentation error.
 
 ### Three different retention rules
 
@@ -139,6 +157,14 @@ without reviving an old ticket.
    window follows its normal close confirmation and closes its attached leaves.
    **Detach first** to keep an independent leaf alive. Detaching the last leaf
    may remove its empty tab and window; that cleanup must not issue a second close.
+
+The [B9 lab](12-validation-and-proof.md#b9-background-list) opts only its fixed
+background pads into a detach request **before** window close. If composition
+is still active the window remains open. On success, regular window teardown
+sees an inert test leaf, not a bound terminal. This does not change tab close,
+confirmed Quit or any non-lab window. Reopening lists the live records, never
+a persisted command. The UI discards closed pages and keeps no view while
+windowless.
 
 Normal split, drag, restart, close, persistence and restore paths must respect
 this distinction too. If an operation cannot preserve it, refuse that operation
@@ -190,7 +216,7 @@ entry point.
   recheck on the owner dispatcher. Every tick checks the current windows and
   reservations, not a cached count. The [quit commit](../../../src/cascadia/TerminalApp/ContentManager.cpp#L257)
   fences admission before the host leaves its message loop.
-- **Explicit Quit.** [Page confirmation](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L16103)
+- **Explicit Quit.** [Page confirmation](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L16106)
   used to lead to a direct quit message. [AppHost](../../../src/cascadia/WindowsTerminal/AppHost.cpp#L1124)
   now routes this to the emperor, preserving immediate quit outside the
   preview. Freeze new independent admissions while
@@ -284,8 +310,8 @@ byte limits for variable data and a measured host budget before enabling broad
 admission. Reclaiming content removes the screen, not the separate, bounded
 operation outcome. Explicit close removes access to the screen without waiting
 for expiry. Removal from lookup is not proof of disposal:
-[`ControlInteractivity::Close`](../../../src/cascadia/TerminalControl/ControlInteractivity.cpp#L131)
-raises `Closed` before closing the core, and the [ordinary close handler](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1462)
+[`ControlInteractivity::Close`](../../../src/cascadia/TerminalControl/ControlInteractivity.cpp#L143)
+raises `Closed` before closing the core, and the [ordinary close handler](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1509)
 can remove the table entry then. For managed content keep the lifetime reference
 and charges until callbacks, I/O and presentation resources are released.
 

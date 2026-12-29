@@ -512,6 +512,40 @@ namespace winrt::TerminalApp::implementation
         return retired;
     }
 
+    // The worker owns the resize, not the page. Close removes the route
+    // immediately, but the connection must not be cancelled or closed while
+    // ResizeGrid is using its signal pipe. The last reference submits cleanup
+    // even when the destination and the async result have both gone away.
+    struct ContentManager::IndependentResize
+    {
+        winrt::com_ptr<IHeadlessResize> grid;
+        std::weak_ptr<IndependentWindow> destination;
+        std::atomic<bool> withdrawn{};
+        std::unique_ptr<IndependentCleanup> deferred;
+
+        ~IndependentResize()
+        {
+            if (deferred)
+            {
+                SubmitThreadpoolWork(deferred.release()->work.get());
+            }
+        }
+
+        static Windows::Foundation::IAsyncOperation<int32_t> Run(std::shared_ptr<IndependentResize> request, uint32_t columns, uint32_t rows)
+        {
+            // A stored async result must not keep the slot busy after completion.
+            const auto active = std::move(request);
+            co_await winrt::resume_background();
+            const auto lost = [&] { return active->withdrawn.load() || active->destination.expired(); };
+            if (lost())
+            {
+                co_return RO_E_CLOSED;
+            }
+            const auto hr = active->grid->ResizeGrid(columns, rows);
+            co_return lost() ? RO_E_CLOSED : hr;
+        }
+    };
+
     bool ContentManager::CloseIndependent(const winrt::guid& sessionId)
     {
         _CheckThread();
@@ -524,6 +558,7 @@ namespace winrt::TerminalApp::implementation
         const auto now = _now();
         decltype(_content)::node_type node;
         std::unique_ptr<IndependentCleanup> cleanup;
+        std::shared_ptr<IndependentResize> resize;
         {
             std::lock_guard lock{ _mutex };
             const auto it = _independent.find(sessionId);
@@ -542,13 +577,25 @@ namespace winrt::TerminalApp::implementation
             {
                 return false;
             }
+            resize = slot.resize.lock();
+            if (resize)
+            {
+                resize->withdrawn.store(true);
+            }
             slot.view.Unbind();
             slot.phase = IndependentPhase::Retiring;
             node = _content.extract(slot.contentId);
             cleanup = std::move(slot.cleanup);
         }
         cleanup->content = std::move(node.mapped().core);
-        SubmitThreadpoolWork(cleanup.release()->work.get());
+        if (resize)
+        {
+            resize->deferred = std::move(cleanup);
+        }
+        else
+        {
+            SubmitThreadpoolWork(cleanup.release()->work.get());
+        }
         return true;
     }
 
@@ -2041,6 +2088,7 @@ namespace winrt::TerminalApp::implementation
         RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_NOT_FOUND), it == _independent.end() || it->second.contentId != contentId || !_available(it->second, now));
         auto& slot = it->second;
         auto& view = slot.view;
+        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), !slot.resize.expired());
         if (view.Pinned(now))
         {
             return HRESULT_FROM_WIN32(view.phase == Presentation::Bound ? ERROR_ALREADY_ASSIGNED : ERROR_BUSY);
@@ -2132,6 +2180,32 @@ namespace winrt::TerminalApp::implementation
     }
     CATCH_RETURN()
 
+    Windows::Foundation::IAsyncOperation<int32_t> ContentManager::ResizeIndependent(const IndependentBinding& binding, const uint32_t columns, const uint32_t rows)
+    {
+        _CheckThread();
+        auto request = std::make_shared<IndependentResize>();
+        ControlInteractivity content{ nullptr };
+        {
+            // Reserve before projected calls can reenter. A rejected request
+            // drops the only strong reference and automatically clears busy.
+            std::lock_guard lock{ _mutex };
+            const auto it = _independent.find(binding.sessionId);
+            THROW_HR_IF(RO_E_CLOSED, _admission != Admission::Open || it == _independent.end() || !it->second.Matches(binding));
+            auto& slot = it->second;
+            const auto window = slot.view.target.window.lock();
+            THROW_HR_IF(RO_E_CLOSED, !window || !window->Revision() || slot.finalizedAtMs);
+            THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), !slot.resize.expired());
+            request->destination = window;
+            content = _content.at(binding.contentId).core;
+            slot.resize = request;
+        }
+        bool readOnly{};
+        THROW_HR_IF(RO_E_CLOSED, FAILED(_viewAccess(content, binding.sessionId, readOnly)) || readOnly);
+        request->grid = content.Core().as<IHeadlessResize>();
+        THROW_HR_IF(RO_E_CLOSED, _admission != Admission::Open || request->withdrawn.load());
+        return IndependentResize::Run(std::move(request), columns, rows);
+    }
+
     HRESULT ContentManager::DetachIndependent(const IndependentBinding& binding) noexcept
     try
     {
@@ -2142,6 +2216,7 @@ namespace winrt::TerminalApp::implementation
         {
             return S_FALSE;
         }
+        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), !it->second.resize.expired());
         it->second.view.Unbind();
         return S_OK;
     }
@@ -2153,7 +2228,7 @@ namespace winrt::TerminalApp::implementation
         readOnly = true;
         const auto current = [&] {
             const auto it = _independent.find(binding.sessionId);
-            if (it == _independent.end() || !it->second.Matches(binding))
+            if (it == _independent.end() || !it->second.Matches(binding) || !it->second.resize.expired())
             {
                 return false;
             }

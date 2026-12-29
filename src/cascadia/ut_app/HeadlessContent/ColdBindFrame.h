@@ -8,28 +8,30 @@
 // Called on the render thread after Render, before the *first* Present1.
 // A correct buffer read, a swap-chain handle or a later redraw is not proof
 // of what Atlas submitted. Inspect both the shaped row and its raster.
-inline HRESULT checkColdFrame(const Microsoft::Console::Render::Atlas::RenderingPayload& frame, ColdBindTrace& trace) noexcept
+inline HRESULT checkColdRow(const Microsoft::Console::Render::Atlas::RenderingPayload& frame, ColdBindTrace& trace, const UINT xCell, const UINT yCell, const UINT32 (&marker)[5]) noexcept
 try
 {
     const auto& settings = *frame.s;
-    RETURN_HR_IF(E_BOUNDS, settings.viewportCellCount.x != 120 || settings.viewportCellCount.y != 40);
+    const UINT columns = trace.reflowed ? 80 : 120;
+    const UINT rows = trace.reflowed ? 25 : 40;
+    RETURN_HR_IF(E_BOUNDS, settings.viewportCellCount.x != columns || settings.viewportCellCount.y != rows);
     const auto cell = settings.font->cellSize;
     trace.width = settings.targetSize.x;
     trace.height = settings.targetSize.y;
     trace.cursorX = frame.cursorRect.left;
     trace.cursorY = frame.cursorRect.top;
-    RETURN_HR_IF(E_BOUNDS, !cell.x || !cell.y || trace.width != 120u * cell.x || trace.height != 40u * cell.y);
-    const auto& row = *frame.rows[2];
-    constexpr UINT32 expected[]{ 'A', 'B', 'x', 'y', 'E' };
+    RETURN_HR_IF(E_BOUNDS, !cell.x || !cell.y || trace.width != columns * cell.x || trace.height != rows * cell.y);
+    const auto& row = *frame.rows[yCell];
+    trace.glyphs = trace.ink = 0;
     for (const auto& run : row.mappings)
     {
-        if (run.fontFace && run.glyphsFrom <= 4 && run.glyphsTo >= 9 && row.glyphIndices.size() >= 9)
+        if (run.fontFace && run.glyphsFrom <= xCell && run.glyphsTo >= xCell + 5 && row.glyphIndices.size() >= xCell + 5)
         {
             UINT16 glyphs[5]{};
-            RETURN_IF_FAILED(run.fontFace->GetGlyphIndices(expected, 5, glyphs));
+            RETURN_IF_FAILED(run.fontFace->GetGlyphIndices(marker, 5, glyphs));
             for (size_t i = 0; i < 5; ++i)
             {
-                if (glyphs[i] && row.glyphIndices[4 + i] == glyphs[i])
+                if (glyphs[i] && row.glyphIndices[xCell + i] == glyphs[i])
                 {
                     trace.glyphs |= 1u << i;
                 }
@@ -43,7 +45,7 @@ try
     buffer->GetDesc(&desc);
     RETURN_HR_IF(E_UNEXPECTED, desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM || desc.Width != trace.width || desc.Height != trace.height);
     // Copy only the seven cells around the marker. No desktop capture.
-    const D3D11_BOX box{ 3u * cell.x, 2u * cell.y, 0, 10u * cell.x, 3u * cell.y, 1 };
+    const D3D11_BOX box{ (xCell - 1) * cell.x, yCell * cell.y, 0, (xCell + 6) * cell.x, (yCell + 1) * cell.y, 1 };
     desc.Width = box.right - box.left;
     desc.Height = box.bottom - box.top;
     desc.Usage = D3D11_USAGE_STAGING;
@@ -70,3 +72,21 @@ try
     return trace.ink == 0x3e && trace.glyphs == 0x1f ? S_OK : E_FAIL;
 }
 CATCH_RETURN()
+
+inline HRESULT checkColdFrame(const Microsoft::Console::Render::Atlas::RenderingPayload& frame, ColdBindTrace& trace) noexcept
+{
+    if (trace.manual)
+    {
+        return S_FALSE; // The manual pad has no fixed marker and no GPU readback.
+    }
+    constexpr UINT32 initial[]{ 'A', 'B', 'x', 'y', 'E' };
+    constexpr UINT32 detached[]{ 'N', 'E', 'W', '4', '2' };
+    constexpr UINT32 wrapped[]{ 'W', 'R', 'A', 'P', '5' };
+    RETURN_IF_FAILED(checkColdRow(frame, trace, 4, 2, initial));
+    if (trace.returning)
+    {
+        RETURN_IF_FAILED(checkColdRow(frame, trace, 5, 3, detached));
+    }
+    // The tail was at (85,5) in the original 120-column grid.
+    return trace.reflowed ? checkColdRow(frame, trace, 5, 6, wrapped) : S_OK;
+}

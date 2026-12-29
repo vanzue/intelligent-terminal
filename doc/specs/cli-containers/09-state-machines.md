@@ -73,9 +73,9 @@ the point after which a concurrent operation must see the new state.
    report the resulting location. Never re-execute the application. A resize
    or focus report already sent to a TUI cannot be undone by restoring pixels.
 
-**Why not reuse `Prepared` as the boundary?** The current [control factory](../../../src/cascadia/TerminalControl/TermControl.cpp#L557)
-invokes [attach initialization](../../../src/cascadia/TerminalControl/TermControl.cpp#L626),
-which binds a swap chain and registers layout work. [Page setup](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L18705)
+**Why not reuse `Prepared` as the boundary?** The current [control factory](../../../src/cascadia/TerminalControl/TermControl.cpp#L602)
+invokes [attach initialization](../../../src/cascadia/TerminalControl/TermControl.cpp#L672),
+which binds a swap chain and registers layout work. [Page setup](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L18716)
 can set visibility and the owning HWND. A control that is merely *borrowed*
 for cleanup is not inert. Reuse the ownership and undo pattern, not these
 side effects. A placeholder that receives layout may measure itself only.
@@ -98,7 +98,7 @@ same record and ticket again before publication. An expired or superseded
 ticket cannot withdraw the current reservation. The [pin model](13-interleavings.md#owner-only-bind-experiment-retention-and-stale-tickets)
 checks the ordering even if a sweep is split across two dispatcher turns.
 
-The [access probe](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1999)
+The [access probe](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2046)
 requires a connected transport and pending parser, or a sealed screen for the
 same session. If a live claim becomes final, fail the old commit and require
 a fresh read-only selection. If a bound session later seals, resolving the
@@ -106,9 +106,15 @@ same generation yields read-only content. A failure without a screen is not
 viewable. This is a lookup result, **not** authority for a later input write.
 The [B2 probe](10-headless-rendering.md#b2-a-same-size-first-presentation)
 rechecks the test destination and binding at layout and swap-chain delivery.
-It uses `Prepared` only as a borrowed cleanup policy **after** commit. A
-production adapter must fence all UI callbacks at delivery, including the
-interval between transport termination and owner notification.
+It uses `Prepared` only as a borrowed cleanup policy **after** commit.
+[B3](12-validation-and-proof.md#b3-cross-window-reattachment) uses two commits
+separated by a detach, not an atomic move. A's generation cannot release B's
+binding, even when A's control still holds the core. During a [bound resize](08-system-architecture.md#resize-lifetime),
+B cannot present or detach. Close withdraws B immediately; only the worker's
+cleanup is deferred. EOF during the unresolved handoff does not certify the
+new grid as a complete final screen. A production adapter must
+fence all UI callbacks at delivery, including the interval between transport
+termination and owner notification.
 
 ## Thread and I/O rules
 

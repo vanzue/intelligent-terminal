@@ -30,10 +30,12 @@ namespace ControlUnitTests
 
         TEST_METHOD(TestAdjustAcrylic);
         TEST_METHOD(TestScrollWithMouse);
+        TEST_METHOD(PasteCompletionBelongsToRequestingView);
 
         TEST_METHOD(CreateSubsequentSelectionWithDragging);
         TEST_METHOD(ScrollWithSelection);
         TEST_METHOD(TestScrollWithTrackpad);
+        TEST_METHOD(DetachEndsPointerGesture);
         TEST_METHOD(TestQuickDragOnSelect);
 
         TEST_METHOD(TestDragSelectOutsideBounds);
@@ -126,6 +128,42 @@ namespace ControlUnitTests
             }));
         }
     };
+
+    void ControlInteractivityTests::PasteCompletionBelongsToRequestingView()
+    {
+        auto [settings, conn] = _createSettingsAndConnection();
+        auto [core, interactivity] = _createCoreAndInteractivity(*settings, *conn);
+        _standardInit(core, interactivity);
+        const auto content = interactivity.as<Control::ControlInteractivity>();
+        const auto request = [&] {
+            Control::PasteFromClipboardEventArgs pending{ nullptr };
+            const auto revoke = content.PasteFromClipboard(auto_revoke, [&](auto&&, const auto& args) { pending = args; });
+            content.RequestPasteTextFromClipboard();
+            VERIFY_IS_NOT_NULL(pending);
+            return pending;
+        };
+        const auto closed = [](const hresult_error& error) { return error.code() == RO_E_CLOSED; };
+        std::wstring written;
+        const auto record = [&](const array_view<const char16_t> data) { written.append(winrt_array_to_wstring_view(data)); };
+        conn->TerminalOutput(record);
+
+        const auto beforeDetach = request();
+        content.Detach();
+        content.AttachToNewControl();
+        VERIFY_THROWS_SPECIFIC(beforeDetach.HandleClipboardData(L"old view"), hresult_error, closed);
+        request().HandleClipboardData(L"current");
+        VERIFY_ARE_EQUAL(std::wstring{ L"current" }, written);
+
+        const auto beforeRestart = request();
+        const auto replacement = winrt::make_self<MockConnection>();
+        replacement->TerminalOutput(record);
+        core->Connection(*replacement);
+        VERIFY_THROWS_SPECIFIC(beforeRestart.HandleClipboardData(L"old connection"), hresult_error, closed);
+        const auto beforeClose = request();
+        content.Close();
+        VERIFY_THROWS_SPECIFIC(beforeClose.HandleClipboardData(L"closed"), hresult_error, closed);
+        VERIFY_ARE_EQUAL(std::wstring{ L"current" }, written);
+    }
 
     void ControlInteractivityTests::ParseCompletedTurnActionHyperlinks()
     {
@@ -976,6 +1014,37 @@ namespace ControlUnitTests
         }
         // Verify that the selection got reset
         VERIFY_IS_FALSE(core->HasSelection());
+    }
+
+    void ControlInteractivityTests::DetachEndsPointerGesture()
+    {
+        auto [settings, conn] = _createSettingsAndConnection();
+        auto [core, interactivity] = _createCoreAndInteractivity(*settings, *conn);
+        _standardInit(core, interactivity);
+        for (auto i = 0; i < 26; ++i)
+        {
+            conn->WriteInput(winrt_wstring_to_array_view(L"history\r\n"));
+        }
+        interactivity->UpdateScrollbar(4.4f);
+        VERIFY_ARE_EQUAL(4, core->ScrollOffset());
+        const Core::Point point{ 27, 38 };
+        interactivity->PointerPressed(1, Control::MouseButtonState::IsLeftButtonDown, WM_LBUTTONDOWN, 100, {}, point);
+        interactivity->TouchPressed(point);
+        VERIFY_IS_TRUE(interactivity->_pointerPressedInBounds && interactivity->_singleClickTouchdownPos && interactivity->_touchAnchor);
+
+        // No release event arrives when a destination disappears mid-drag.
+        interactivity->Detach();
+        interactivity->AttachToNewControl();
+        interactivity->Initialize();
+        VERIFY_IS_FALSE(interactivity->_pointerPressedInBounds || interactivity->_singleClickTouchdownPos || interactivity->_touchAnchor);
+        VERIFY_ARE_EQUAL(1u, interactivity->_numberOfClicks(point, 101));
+        // Keep the actual viewport, not A's fractional wheel accumulator.
+        interactivity->_rowsToScroll = 1;
+        VERIFY_IS_FALSE(interactivity->MouseWheel({}, { 0, -24 }, point, {}));
+        VERIFY_ARE_EQUAL(4, core->ScrollOffset());
+        interactivity->MouseWheel({}, { 0, -48 }, point, {});
+        VERIFY_ARE_EQUAL(5, core->ScrollOffset());
+        interactivity->Close();
     }
 
     void ControlInteractivityTests::GetMouseEventsInTest()

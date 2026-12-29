@@ -2,10 +2,53 @@
 # Licensed under the MIT license.
 
 # Run from a native VS developer PowerShell. Never deploy or reuse a window.
+# -Reflow implies -Rebind. -Mismatch makes only the final presentation
+# one column too narrow, including after an acknowledged 80 x 25 reflow.
+# Each lifecycle case owns its own two-window reflow and completion policy.
+# -Interaction exercises fixed control events in both views; it never sends
+# desktop keystrokes or clicks. Add -Reflow for an 80 x 25 destination.
+# -Focus adds XAML focus, selection and TSF checks. Run it serially.
+# -Manual launches and keeps one disposable B8 layout. -ManualSmoke drives a
+# fresh copy using fixed test input, then removes it like the automated probes.
+# -Background and -BackgroundSmoke are the B9 equivalents. Reopen the same
+# printed executable to find the original owner, not a second staged layout.
+# -BackgroundSmoke -LifetimeOnly checks process/view identity without requiring
+# a visible swap chain or submitting input, for occluded desktops.
 [CmdletBinding()]
-param([switch] $SkipBuild, [switch] $Mismatch, [ValidateRange(1, 24)][int] $Repeat = 1)
+param(
+    [switch] $SkipBuild,
+    [switch] $Mismatch,
+    [switch] $Rebind,
+    [switch] $Reflow,
+    [switch] $Interaction,
+    [switch] $Focus,
+    [switch] $Manual,
+    [switch] $ManualSmoke,
+    [switch] $Background,
+    [switch] $BackgroundSmoke,
+    [switch] $LifetimeOnly,
+    [ValidateSet('CloseWindow', 'Exit', 'Retry')][string] $Lifecycle,
+    [ValidateRange(1, 24)][int] $Repeat = 1
+)
 
 $ErrorActionPreference = 'Stop'
+if ($LifetimeOnly -and !$BackgroundSmoke) { throw 'Use -LifetimeOnly only with -BackgroundSmoke.' }
+$shelf = $Background -or $BackgroundSmoke
+$pad = $Manual -or $ManualSmoke -or $shelf
+$handsOn = $Manual -or $Background
+if ($pad -and ((@($Manual, $ManualSmoke, $Background, $BackgroundSmoke | Where-Object { $_ }).Count -ne 1) -or
+    $Focus -or $Interaction -or $Lifecycle -or $Reflow -or $Rebind -or $Mismatch -or ($handsOn -and $Repeat -ne 1))) {
+    throw 'Choose one pad mode: -Manual, -Background, -ManualSmoke or -BackgroundSmoke. Only smoke modes support -Repeat.'
+}
+if ($Focus) { $Interaction = $true }
+if ($Interaction) {
+    if ($Mismatch -or $Lifecycle) { throw '-Interaction needs two successful presentations; use it alone or with -Reflow.' }
+    $Rebind = $true
+}
+if ($Lifecycle) {
+    if ($Mismatch -or $Rebind -or $Reflow) { throw 'Run -Lifecycle separately from -Mismatch, -Rebind and -Reflow.' }
+    $Reflow = $true
+}
 $platform = $env:VSCMD_ARG_TGT_ARCH
 if ($platform -notin 'arm64', 'x64') { throw 'Use a native ARM64 or x64 Visual Studio developer shell.' }
 $root = (Resolve-Path "$PSScriptRoot\..\..\..\..").Path
@@ -31,8 +74,18 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
     }
     Write-Host "Cold bind $($i + 1): $layout"
     New-Item -ItemType File "$layout\.cold-bind-test" | Out-Null
+    $keep = $false
     try {
+        if ($shelf) { New-Item -ItemType File "$layout\.cold-bind-background" | Out-Null }
+        if ($BackgroundSmoke) { New-Item -ItemType File "$layout\.cold-bind-background-smoke" | Out-Null }
+        if ($Manual -or $ManualSmoke) { New-Item -ItemType File "$layout\.cold-bind-manual" | Out-Null }
+        if ($ManualSmoke) { New-Item -ItemType File "$layout\.cold-bind-manual-smoke" | Out-Null }
         if ($Mismatch) { New-Item -ItemType File "$layout\.cold-bind-mismatch" | Out-Null }
+        if ($Rebind -or $Reflow) { New-Item -ItemType File "$layout\.cold-bind-rebind" | Out-Null }
+        if ($Reflow) { New-Item -ItemType File "$layout\.cold-bind-reflow" | Out-Null }
+        if ($Lifecycle) { New-Item -ItemType File "$layout\.cold-bind-$($Lifecycle.ToLowerInvariant())" | Out-Null }
+        if ($Interaction) { New-Item -ItemType File "$layout\.cold-bind-interaction" | Out-Null }
+        if ($Focus) { New-Item -ItemType File "$layout\.cold-bind-focus" | Out-Null }
         foreach ($module in 'TerminalApp', 'Microsoft.Terminal.Control', 'TerminalConnection') {
             $source = "$bin\ColdBind\$module\$module.dll"
             $target = "$layout\$module.dll"
@@ -41,8 +94,14 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
         }
         Push-Location $layout
         try {
-            & cl.exe /nologo /EHsc /std:c++20 /W4 /WX /MT "$root\src\cascadia\UnitTests_Control\HeadlessConptyClient.cpp" /Fe:HeadlessConptyClient.exe
-            if ($LASTEXITCODE) { throw 'Failed to build the fixed client.' }
+            if ($pad) {
+                & cl.exe /nologo /utf-8 /EHsc /std:c++20 /W4 /WX /MT "$PSScriptRoot\ColdBindPad.cpp" /Fe:ColdBindPad.exe | Out-Host
+                if ($LASTEXITCODE) { throw 'Failed to build the manual input pad.' }
+                Remove-Item .\ColdBindPad.obj
+            } else {
+                & cl.exe /nologo /EHsc /std:c++20 /W4 /WX /MT "$root\src\cascadia\UnitTests_Control\HeadlessConptyClient.cpp" /Fe:HeadlessConptyClient.exe
+                if ($LASTEXITCODE) { throw 'Failed to build the fixed client.' }
+            }
         } finally { Pop-Location }
         $settingsPath = "$layout\settings\settings.json"
         $config = Get-Content $settingsPath -Raw | ConvertFrom-Json -AsHashtable
@@ -51,12 +110,48 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
         $config.profiles.list[0].padding = '0'
         $config.profiles.list[0].scrollbarState = 'hidden'
         $config.profiles.list[0].font = @{ face = 'Consolas'; size = 10 }
+        if ($Interaction) { $config.profiles.list[0]['compatibility.input.forceVT'] = $true }
+        if ($Focus -or $pad) { $config.copyOnSelect = $false }
+        if ($pad) {
+            # The ordinary first tab in each window is a static guide, not cmd.
+            $null = $config.Remove('firstWindowPreference')
+            $config.initialCols = 106
+            $config.initialRows = if ($shelf) { 38 } else { 34 }
+            $config.profiles.list[0].name = if ($shelf) { 'B9 · 后台终端' } else { 'B8 · 使用说明' }
+            $guide = if ($shelf) { 'background-guide' } else { 'guide' }
+            $config.profiles.list[0].commandline = '"{0}\ColdBindPad.exe" {1}' -f $layout, $guide
+            $config.profiles.list[0].startingDirectory = $layout
+            $config.profiles.list[0].font.size = 11
+        }
         $config | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8NoBOM $settingsPath
-        & "$PSScriptRoot\Test-HeadlessPreview.ps1" -Executable $exe -ColdBind
+        if ($handsOn) {
+            Start-Process -FilePath $exe -WorkingDirectory $layout
+            $keep = $true
+            if ($Background) {
+                Write-Host "B9: $exe"
+                Write-Host 'Reopen this exact file to resume. Stop all pads and close the windows before deleting this directory.'
+            } else {
+                Write-Host "B8: $exe"
+                Write-Host 'Close all test windows before relaunching or deleting this portable directory.'
+            }
+            return $exe
+        }
+        & "$PSScriptRoot\Test-HeadlessPreview.ps1" -Executable $exe -ColdBind -LifetimeOnly:$LifetimeOnly
+    } catch {
+        if (Test-Path "$layout\client-error.txt") { Write-Warning (Get-Content -Raw "$layout\client-error.txt") }
+        throw
     } finally {
-        if ((Test-Path "$layout\.cold-bind-test") -and !(Get-Process -Name WindowsTerminal, HeadlessConptyClient, OpenConsole -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -like "$layout\*" })) {
-            Remove-Item -LiteralPath $layout -Recurse -Force
+        if (!$keep -and (Test-Path "$layout\.cold-bind-test")) {
+            # OpenConsole can finish just after the UI host. Wait only on
+            # children of this disposable layout; never terminate them by name.
+            $inUse = { Get-Process -Name WindowsTerminal, HeadlessConptyClient, ColdBindPad, OpenConsole -ErrorAction SilentlyContinue |
+                Where-Object { $_.Path -like "$layout\*" } }
+            foreach ($process in (& $inUse)) { $null = $process.WaitForExit(2000) }
+            if (& $inUse) {
+                Write-Warning "Leaving active test layout: $layout"
+            } else {
+                Remove-Item -LiteralPath $layout -Recurse -Force
+            }
         }
     }
 }

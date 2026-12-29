@@ -582,7 +582,10 @@ namespace winrt::TerminalApp::implementation
         if (get_self<ContentManager>(_manager)->PreviewEnabled())
         {
 #ifdef WT_TEST_COLD_BIND
-            ColdBindHost::Install(*this);
+            if (!ColdBindHost::Background::install(*this))
+            {
+                ColdBindHost::Install(*this);
+            }
 #else
             IndependentPreview::Install(InfoBarsPanel(), _manager, _settings, [weak = get_weak()] {
                 if (const auto page = weak.get())
@@ -16635,6 +16638,14 @@ namespace winrt::TerminalApp::implementation
             }
         }
 
+#ifdef WT_TEST_COLD_BIND
+        // Only the opt-in background lab requests detach-before-window-close.
+        // Never tear down an active composition to satisfy this request.
+        if (!ColdBindHost::Background::beforeWindowClose(*this))
+        {
+            co_return;
+        }
+#endif
         try
         {
             _SaveWorkspaceIfNeeded();
