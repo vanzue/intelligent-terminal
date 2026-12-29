@@ -57,6 +57,7 @@ namespace winrt::TerminalApp::implementation
         weak_ref<TerminalPage> sourcePage;
         uint64_t sourceGeneration{};
         bool smoke{}, needsFocus{}, prepared{}, hiddenSinceFrame{};
+        Microsoft::Terminal::Control::PanelMeasurement measured{};
         unsigned samples{};
         uint64_t expires{}, transitionDeadline{};
         std::wstring note;
@@ -149,6 +150,17 @@ namespace winrt::TerminalApp::implementation
             RETURN_HR_IF(RO_E_CLOSED, host.binding.contentId != host.trace.presentingContent);
             RETURN_HR_IF(RO_E_CLOSED, page->_hostingHwnd != host.hwnd || page->_WindowProperties.WindowId() != host.number || !page->_GetTabIndex(*host.tab));
             RETURN_HR_IF(RO_E_CLOSED, host.leaf->Closed() || guid{ host.tab->StableId() } != host.target.tabId || !host.installedLeaf());
+            if (host.resize)
+            {
+                // ResolveIndependentView rejects new consumers during a resize.
+                // An already installed view can still receive a swap chain or
+                // release its TSF provider. Check its exact interval by value.
+                const auto status = owner->TryGetSessionSnapshot(host.binding.sessionId);
+                RETURN_HR_IF(RO_E_CLOSED, !status || status->contentId != host.binding.contentId || !status->independent);
+                const auto& slot = *status->independent;
+                RETURN_HR_IF(RO_E_CLOSED, slot.generation != host.binding.generation || slot.presentation != ContentManager::Presentation::Bound || slot.finalizedAtMs);
+                return S_OK;
+            }
             bool readOnly{};
             const auto content = owner->ResolveIndependentView(host.binding, readOnly);
             return content && content == host.original && !readOnly ? S_OK : RO_E_CLOSED;
@@ -174,8 +186,11 @@ namespace winrt::TerminalApp::implementation
             }
             const auto core = host.original.Core();
             const auto dpi = GetDpiForWindow(host.hwnd);
-            THROW_HR_IF(E_BOUNDS, !dpi || core.ViewWidth() != columns || core.ViewHeight() != rows);
-            const auto pixels = Control::GetProposedDimensions(core.Settings(), dpi, columns, rows);
+            const auto flexible = host.trace.measurePanel;
+            THROW_HR_IF(E_BOUNDS, !dpi || (!flexible && (core.ViewWidth() != columns || core.ViewHeight() != rows)));
+            // Only the fixed pads request an exact grid. For a shell this is
+            // the split admission minimum, never a request to resize ConPTY.
+            const auto pixels = Control::GetProposedDimensions(core.Settings(), dpi, flexible ? 32 : columns, flexible ? 6 : rows);
             host.leaf = make_self<Leaf>();
             host.leaf->title = title;
             host.target = { witness, witness->Revision(), split ? split->tabId : guid{ ::Microsoft::Console::Utils::CreateGuid() }, host.leaf->id };
@@ -192,7 +207,7 @@ namespace winrt::TerminalApp::implementation
             if (split)
             {
                 host.tab = page._GetFocusedTabImpl();
-                staged = split->Stage(page, host.tab, host.target, host.pane, host.leaf);
+                staged = split->Stage(page, host.tab, host.target, host.pane, host.leaf, flexible);
             }
             else
             {
@@ -212,8 +227,11 @@ namespace winrt::TerminalApp::implementation
             prepared = true;
             host.view.IsTabStop(false);
             host.view.IsHitTestVisible(false);
-            host.view.Width(pixels.Width * 96.0 / dpi);
-            host.view.Height(pixels.Height * 96.0 / dpi);
+            if (!flexible)
+            {
+                host.view.Width(pixels.Width * 96.0 / dpi);
+                host.view.Height(pixels.Height * 96.0 / dpi);
+            }
             host.view.OwningHwnd(reinterpret_cast<uint64_t>(host.hwnd));
             Automation::SetAutomationId(host.view, automationId);
             host.leaf->Mount(host.view, [weak = owner->get_weak(), binding = host.binding] {
@@ -244,6 +262,8 @@ namespace winrt::TerminalApp::implementation
             const auto previous = host.binding;
             LOG_IF_FAILED(owner->AbortIndependent(host.claim));
             host.remove(page, *owner, false, closingWindow);
+            host.resize = nullptr; // No completion can target a later view.
+            measured = {};
             host.trace.presentingContent = 0;
             needsFocus = false;
             const auto core = host.original.Core();
@@ -426,6 +446,42 @@ namespace winrt::TerminalApp::implementation
             updatePresentation(*page, now);
         }
 
+        bool frameFits() const noexcept
+        {
+            return !host.trace.measurePanel || (!host.resize && measured.width &&
+                                                host.trace.visibleGeometry == Trace::Geometry(measured.width, measured.height, measured.grid.columns, measured.grid.rows));
+        }
+
+        // One worker per binding. Do not queue intermediate sizes: once the
+        // worker releases the owner slot, sample the actual current panel anew.
+        HRESULT fitPanel() noexcept
+        try
+        {
+            if (host.resize)
+            {
+                if (host.resize.Status() == Windows::Foundation::AsyncStatus::Started)
+                {
+                    return E_PENDING;
+                }
+                const auto hr = static_cast<HRESULT>(std::exchange(host.resize, nullptr).GetResults());
+                if (hr != HRESULT_FROM_WIN32(ERROR_RETRY) && hr != HRESULT_FROM_WIN32(ERROR_BUSY))
+                {
+                    RETURN_IF_FAILED(hr);
+                }
+            }
+            RETURN_HR_IF_NULL(E_NOINTERFACE, host.trace.fitPanel);
+            const auto result = host.trace.fitPanel(host.view, measured);
+            if (result == S_FALSE)
+            {
+                RETURN_IF_FAILED(validate(host.trace.binding));
+                THROW_HR_IF(E_UNEXPECTED, measured.grid.ticket == guid{});
+                host.resize = owner->ResizeIndependent(host.binding, measured.grid);
+                return E_PENDING;
+            }
+            return result;
+        }
+        CATCH_RETURN()
+
         void updatePresentation(TerminalPage& page, uint64_t now)
         {
             THROW_IF_FAILED(validate(host.trace.binding));
@@ -440,10 +496,37 @@ namespace winrt::TerminalApp::implementation
             if (std::exchange(hiddenSinceFrame, false))
             {
                 host.trace.afterPanel = E_PENDING;
+                host.trace.visibleGeometry = 0;
                 host.view.IsHitTestVisible(false);
                 host.view.IsTabStop(false);
                 phase = Phase::Presenting;
                 transitionDeadline = now + 15000;
+            }
+            if (host.trace.measurePanel)
+            {
+                if (page._GetFocusedTabImpl() != host.tab || !host.view.IsLoaded() || !IsWindowVisible(host.hwnd) || IsIconic(host.hwnd) || composing())
+                {
+                    // An off-screen tab or an intermediate IME composition is
+                    // not a destination. Keep the last valid application size.
+                    transitionDeadline = now + 15000;
+                    return;
+                }
+                const auto hr = fitPanel();
+                if (hr == E_PENDING && (phase == Phase::Active || now <= transitionDeadline))
+                {
+                    return;
+                }
+                host.trace.layout = hr;
+                if (FAILED(hr))
+                {
+                    note = fmt::format(L"调整尺寸失败 {:08X}，请重新打开", static_cast<unsigned>(hr));
+                    detach(page);
+                    return;
+                }
+                if (phase == Phase::Active && !frameFits())
+                {
+                    THROW_IF_FAILED(host.trace.redraw(host.original.Core(), host.trace.binding));
+                }
             }
             if (phase == Phase::Presenting)
             {
@@ -463,7 +546,7 @@ namespace winrt::TerminalApp::implementation
                 {
                     return;
                 }
-                if (t.afterPanel != S_OK)
+                if (t.afterPanel != S_OK || !frameFits())
                 {
                     // The first Present1 can be occluded before the panel is
                     // ready. Retry on a later dispatcher tick, not in a render

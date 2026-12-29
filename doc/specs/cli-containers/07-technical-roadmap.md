@@ -148,6 +148,7 @@ as feasibility evidence, not M1 exit or a partial G3 pass.
 | [B9: background list](12-validation-and-proof.md#b9-background-list) | Separate instrumented layout, up to three fixed pads and one borrowed view. Window X explicitly detaches the B9 view first. Reopen through the original executable with no auto-attach. | Stop on a new owner, extra pad, lost unfinished line, stale view, incorrect clock or termination of another row. No recovery across owner death. |
 | [U1: one terminal in a split or a tab](12-validation-and-proof.md#u1-one-terminal-in-a-split-or-a-tab) | Reuse the real pane tree and visibility controls. Hide and restore without rebinding; detach while hidden, attach in a tab, then show in another window. | Reject a stale anchor or a split that cannot fit. Check exact leaf promotion, stale close, zero-window recovery and startup cancellation separately. |
 | [U2: real PowerShell session](12-validation-and-proof.md#u2-real-powershell-session) | On a separate instrumented layout, launch one fixed PowerShell 7 profile headless. Resume the same interactive runspace across hide, split, tab and zero windows. | Require client-owned state and output, not just a PID or elapsed timer. Verify active and windowless exit, final inspection and selective close. No arbitrary command-line launcher. |
+| [U3: measured PowerShell viewport](12-validation-and-proof.md#u3-measured-powershell-viewport) | Fit that shell to the actual panel, reuse the engine during a live resize and remeasure on restore. Compare the rendered cells with the client's own console size. | Reject old measurements, premature input and an attach that overtakes a withdrawn resize. Preserve history, unfinished input, prompt and final output. Distinguish window detach from pane close. |
 | Local interactive preview | G2 reviewed and passed for the intended workload. Verify claim, first frame, input revocation, local recovery, close and postcommit failure handling on that exact path. | Keep the entry hidden if any required path is missing. A fixed counter is not qualification for user-selected executables. |
 | General command admission | Qualify actual whole-process costs and pressure policy for the broader workload. Public control also requires G3 and G4. | Do not treat test budgets, a GUID or a successful preview as permission to launch. |
 
@@ -164,8 +165,9 @@ control-level input only in the instrumented host. B7 separates [XAML focus,
 text services and terminal reports](10-headless-rendering.md#b7-focus-across-tab-switches-and-detach).
 B8 is a separate [manual test](README.md#try-the-b8-input-pad). B9 adds an
 [owner-backed list](README.md#try-the-b9-background-list) to a separate layout,
-not an interactive counter preview. Only the [U2 opt-in workload](README.md#try-the-u2-powershell-session)
-uses a real shell in the list. Keep Attach disabled in the normal preview.
+not an interactive counter preview. Only the [opt-in PowerShell workload](README.md#try-the-u3-powershell-session)
+uses a real shell in the list. Its [measured path](10-headless-rendering.md#u3-live-viewport-sizing)
+is not a change to the fixed B2–B9 fixtures. Keep Attach disabled in the normal preview.
 Physical keyboard and pointer routing, real IME composition and the resource
 gate still need separate qualification.
 

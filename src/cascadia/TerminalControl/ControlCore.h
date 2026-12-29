@@ -99,7 +99,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         }
     };
 
-    struct ControlCore : ControlCoreT<ControlCore, IHeadlessControl, IHeadlessResize, ::Microsoft::Terminal::IHeadlessLifetime>
+    struct ControlCore : ControlCoreT<ControlCore, IHeadlessControl, IHeadlessResize, IMeasuredResize, ::Microsoft::Terminal::IHeadlessLifetime>
     {
     private:
         // Declared first: release the cell reservation after the grid and renderer.
@@ -119,6 +119,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         HRESULT STDMETHODCALLTYPE RetainReservation(::IUnknown* reservation) noexcept override;
         HRESULT STDMETHODCALLTYPE InitializeGrid(uint32_t columns, uint32_t rows, uint32_t reservedHistory) noexcept override;
         HRESULT STDMETHODCALLTYPE ResizeGrid(uint32_t columns, uint32_t rows) noexcept override;
+        HRESULT STDMETHODCALLTYPE ResizeMeasuredGrid(const GridFit& fit) noexcept override;
+        bool IsRetained() const noexcept { return static_cast<bool>(_reservation); }
+        [[nodiscard]] HRESULT MeasureViewport(float width, float height, float scale, PanelMeasurement& measurement) noexcept;
+        void InvalidateMeasurement() noexcept;
         TerminalConnection::DrainStatus STDMETHODCALLTYPE HeadlessDrainStatus() const noexcept override { return _drainStatus.load(); }
         uint64_t STDMETHODCALLTYPE FinalizedAtMs() const noexcept override { return _finalizedAtMs.load(); }
         HRESULT STDMETHODCALLTYPE GetFinalScreen(IFinalScreen** screen) noexcept override;
@@ -375,6 +379,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         void _installDispatcherCallbacks();
         [[nodiscard]] HRESULT _initializeRetainedPresentation(float width, float height, float scale, bool returning) noexcept;
         void _initializeGridUnderLock(til::size cells, til::CoordType history);
+        [[nodiscard]] HRESULT _resizeGrid(const GridFit& fit) noexcept;
+        void _queueResponseUnderLock(std::wstring_view data, bool deferredInput = false);
         void _closeConnection();
         void _sealHeadlessUnderLock(const TerminalConnection::ITerminalConnection& source, bool repliesPending) noexcept;
         void _flushResponses(const TerminalConnection::ITerminalConnection& source, uint64_t generation);
@@ -468,6 +474,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         HRESULT _screenResult{ E_PENDING };
         bool _writingResponses{ false };
         bool _resizingGrid{ false };
+        bool _liveResize{ false }; // Ordered input from an already interactive view.
+        PanelMeasurement _pendingFit{}; // Guarded by the terminal lock; revoked on detach.
+        til::size _retainedPixels{};
 
         // Font stuff.
         FontInfoDesired _desiredFont;

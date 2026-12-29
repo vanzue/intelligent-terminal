@@ -215,6 +215,9 @@ namespace ControlUnitTests
         TEST_METHOD(HeadlessGridBeforePaint);
         TEST_METHOD(HeadlessColdPresentation);
         TEST_METHOD(HeadlessReflowPresentation);
+        TEST_METHOD(HeadlessMeasuredViewport);
+        TEST_METHOD(HeadlessScaleAndRetirement);
+        TEST_METHOD(HeadlessMeasuredResizeFailure);
         TEST_METHOD(HeadlessFocusHandoff);
         TEST_METHOD(HeadlessGridRejectsInvalidSizes);
         TEST_METHOD(HeadlessAlternateScreenAndScroll);
@@ -942,6 +945,192 @@ namespace ControlUnitTests
         VERIFY_ARE_EQUAL(1, conn->starts);
         VERIFY_ARE_EQUAL(0, conn->closes);
         core->Close();
+    }
+
+    void ControlCoreTests::HeadlessMeasuredViewport()
+    {
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(20);
+        const auto conn = winrt::make_self<RecordingConnection>();
+        conn->transportEnd = TerminalConnection::DrainStatus::Pending;
+        const auto core = winrt::make_self<Control::implementation::ControlCore>(*settings, *settings, *conn);
+        const auto budget = winrt::make_self<RecordingBudget>();
+        VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+        const auto ui = presentationDispatcher(core->_dispatcher);
+        Control::PanelMeasurement panel;
+        const auto measure = [&](float w, float h) {
+            return ui([&] { return core->MeasureViewport(w, h, 1, panel); });
+        };
+        VERIFY_ARE_EQUAL(E_PENDING, measure(0, 475));
+        VERIFY_ARE_EQUAL(E_PENDING, measure(8, 475));
+        VERIFY_ARE_EQUAL(E_INVALIDARG, measure(720, 32768));
+        VERIFY_ARE_EQUAL(S_FALSE, measure(900, 570));
+        VERIFY_IS_FALSE(static_cast<bool>(core->_renderEngine));
+        VERIFY_ARE_EQUAL(100u, panel.grid.columns);
+        VERIFY_ARE_EQUAL(30u, panel.grid.rows);
+        const auto expired = panel.grid;
+        VERIFY_ARE_EQUAL(RPC_E_WRONG_THREAD, ui([&] { return core->ResizeMeasuredGrid(expired); }));
+        VERIFY_ARE_EQUAL(S_FALSE, measure(900, 570));
+        const auto retry = HRESULT_FROM_WIN32(ERROR_RETRY);
+        VERIFY_ARE_EQUAL(retry, core->ResizeMeasuredGrid(expired));
+        auto wrong = panel.grid;
+        ++wrong.rows;
+        VERIFY_ARE_EQUAL(retry, core->ResizeMeasuredGrid(wrong));
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_NOT_ENOUGH_QUOTA), core->ResizeMeasuredGrid(panel.grid));
+        VERIFY_ARE_EQUAL(1, conn->resizes);
+        VERIFY_ARE_EQUAL(120, core->ViewWidth());
+        budget->limit = 30000;
+        VERIFY_ARE_EQUAL(S_FALSE, measure(900, 570));
+        VERIFY_ARE_EQUAL(S_OK, core->ResizeMeasuredGrid(panel.grid));
+        VERIFY_ARE_EQUAL(retry, core->ResizeMeasuredGrid(panel.grid));
+        VERIFY_ARE_EQUAL(S_OK, measure(900, 570));
+        VERIFY_ARE_EQUAL(S_OK, ui([&] { return core->InitializeColdPresentation(900, 570, 1); }));
+        const auto engine = core->_renderEngine.get();
+        conn->Emit(L"\x1b[6;1H" + std::wstring(80, L'x') + L"     WRAP5\x1b[6;90H");
+        VERIFY_ARE_EQUAL(S_FALSE, measure(720.6f, 476.4f));
+        VERIFY_ARE_EQUAL(80u, panel.grid.columns);
+        VERIFY_ARE_EQUAL(25u, panel.grid.rows);
+        VERIFY_ARE_EQUAL(E_ILLEGAL_METHOD_CALL, core->ResizeGrid(80, 25));
+        bool early{};
+        conn->onResize = [&] {
+            core->SendInput(L"a");
+            conn->Emit(L"\x1b[6n");
+            core->SendInput(L"\u4e2d\u6587");
+            early = !conn->input.empty();
+        };
+        VERIFY_ARE_EQUAL(S_OK, core->ResizeMeasuredGrid(panel.grid));
+        VERIFY_IS_FALSE(early);
+        VERIFY_ARE_EQUAL(std::wstring{ L"a\x1b[7;10R\u4e2d\u6587" }, conn->input);
+        VERIFY_ARE_EQUAL(3, conn->resizes);
+        VERIFY_IS_TRUE((core->_retainedPixels == til::size{ 721, 476 }));
+        VERIFY_ARE_EQUAL(S_OK, measure(728, 493)); // Extra pixels, still 80 x 25.
+        VERIFY_IS_TRUE((core->_retainedPixels == til::size{ 728, 493 }));
+        VERIFY_ARE_EQUAL(3, conn->resizes);
+        VERIFY_ARE_EQUAL(E_INVALIDARG, core->ResizeMeasuredGrid(panel.grid));
+        VERIFY_IS_TRUE(core->_renderEngine.get() == engine);
+        VERIFY_SUCCEEDED(ui([&] {
+            core->Detach();
+            return S_OK;
+        }));
+        core->Close();
+    }
+
+    void ControlCoreTests::HeadlessScaleAndRetirement()
+    {
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(20);
+        const auto conn = winrt::make_self<RecordingConnection>();
+        conn->transportEnd = TerminalConnection::DrainStatus::Pending;
+        const auto core = winrt::make_self<Control::implementation::ControlCore>(*settings, *settings, *conn);
+        const auto budget = winrt::make_self<RecordingBudget>();
+        budget->limit = 50000;
+        VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+        const auto ui = presentationDispatcher(core->_dispatcher);
+        VERIFY_SUCCEEDED(ui([&] { return core->InitializeColdPresentation(1080, 760, 1); }));
+        Control::PanelMeasurement panel;
+        const auto measure = [&](float scale) {
+            return ui([&] { return core->MeasureViewport(1080, 760, scale, panel); });
+        };
+        const auto engine = core->_renderEngine.get();
+        for (const auto scale : { 1.25f, 1.5f, 2.f, 1.f })
+        {
+            const auto result = measure(scale);
+            VERIFY_SUCCEEDED(result);
+            VERIFY_ARE_EQUAL(static_cast<uint32_t>(1080 * scale), panel.width);
+            VERIFY_ARE_EQUAL(static_cast<uint32_t>(760 * scale), panel.height);
+            VERIFY_ARE_EQUAL(panel.width / panel.cellWidth, panel.grid.columns);
+            VERIFY_ARE_EQUAL(panel.height / panel.cellHeight, panel.grid.rows);
+            VERIFY_ARE_EQUAL(scale, core->_compositionScale);
+            if (result == S_FALSE)
+            {
+                VERIFY_ARE_EQUAL(S_OK, core->ResizeMeasuredGrid(panel.grid));
+            }
+            VERIFY_ARE_EQUAL(S_OK, measure(scale));
+            VERIFY_ARE_EQUAL(static_cast<int>(panel.grid.columns), conn->size.width);
+            VERIFY_ARE_EQUAL(static_cast<int>(panel.grid.rows), conn->size.height);
+            VERIFY_IS_TRUE(core->_renderEngine.get() == engine);
+        }
+        const auto smaller = [&] { return core->MeasureViewport(720, 475, 1, panel); };
+        VERIFY_ARE_EQUAL(S_FALSE, ui(smaller));
+        const auto stale = panel.grid;
+        core->InvalidateMeasurement();
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_RETRY), core->ResizeMeasuredGrid(stale));
+        VERIFY_ARE_EQUAL(S_FALSE, ui(smaller));
+        const auto handoff = panel.grid;
+        HRESULT detached = E_PENDING;
+        conn->onResize = [&] {
+            detached = ui([&] {
+                core->Detach();
+                return S_OK;
+            });
+        };
+        VERIFY_ARE_EQUAL(S_OK, core->ResizeMeasuredGrid(handoff));
+        VERIFY_ARE_EQUAL(S_OK, detached);
+        VERIFY_IS_FALSE(static_cast<bool>(core->_renderEngine));
+        VERIFY_IS_TRUE((core->_retainedPixels == til::size{}));
+        VERIFY_ARE_EQUAL(S_OK, ui([&] { return core->ReattachPresentation(720, 475, 1); }));
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_RETRY), core->ResizeMeasuredGrid(handoff));
+        VERIFY_ARE_EQUAL(S_FALSE, measure(1));
+        const auto retired = panel.grid;
+        VERIFY_SUCCEEDED(ui([&] {
+            core->Detach();
+            return core->ReattachPresentation(720, 475, 1);
+        }));
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_RETRY), core->ResizeMeasuredGrid(retired));
+        VERIFY_ARE_EQUAL(80, core->ViewWidth());
+        conn->transportEnd = TerminalConnection::DrainStatus::TransportEof;
+        VERIFY_ARE_EQUAL(RO_E_CLOSED, ui(smaller));
+        VERIFY_ARE_EQUAL(0, conn->closes);
+        VERIFY_SUCCEEDED(ui([&] {
+            core->Detach();
+            return S_OK;
+        }));
+        core->Close();
+    }
+
+    void ControlCoreTests::HeadlessMeasuredResizeFailure()
+    {
+        using TerminalConnection::DrainStatus;
+        for (const auto overflow : { false, true })
+        {
+            const auto settings = winrt::make_self<MockControlSettings>();
+            settings->HistorySize(20);
+            const auto conn = winrt::make_self<RecordingConnection>();
+            conn->transportEnd = DrainStatus::Pending;
+            const auto core = winrt::make_self<Control::implementation::ControlCore>(*settings, *settings, *conn);
+            const auto budget = winrt::make_self<RecordingBudget>();
+            budget->limit = 12800;
+            VERIFY_SUCCEEDED(core->RetainReservation(budget.as<::IUnknown>().get()));
+            VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+            const auto ui = presentationDispatcher(core->_dispatcher);
+            VERIFY_SUCCEEDED(ui([&] { return core->InitializeColdPresentation(1080, 760, 1); }));
+            Control::PanelMeasurement panel;
+            VERIFY_ARE_EQUAL(S_FALSE, ui([&] { return core->MeasureViewport(720, 475, 1, panel); }));
+            conn->onResize = [&] {
+                core->SendInput(L"deferred");
+                if (overflow)
+                {
+                    core->SendInput(std::wstring(65536, L'x'));
+                }
+                else
+                {
+                    conn->transportEnd = DrainStatus::TransportEof;
+                    conn->Exit();
+                }
+            };
+            VERIFY_ARE_EQUAL(RO_E_CLOSED, core->ResizeMeasuredGrid(panel.grid));
+            VERIFY_IS_TRUE(conn->input.empty());
+            VERIFY_ARE_EQUAL(2, conn->resizes);
+            VERIFY_IS_TRUE(core->HeadlessDrainStatus() == DrainStatus::DeliveryFailed);
+            VERIFY_THROWS(core->SendInput(L"late"), wil::ResultException);
+            VERIFY_SUCCEEDED(ui([&] {
+                core->Detach();
+                return S_OK;
+            }));
+            core->Close();
+        }
     }
 
     void ControlCoreTests::HeadlessFocusHandoff()

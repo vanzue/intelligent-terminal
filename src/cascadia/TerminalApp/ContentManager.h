@@ -34,6 +34,7 @@ Abstract:
 #include "../TerminalConnection/ConptyLaunch.h"
 #include "../TerminalConnection/SessionProcess.h"
 #include "../TerminalControl/HeadlessControl.h"
+#include "../TerminalControl/HeadlessResize.h"
 
 #include <inc/cppwinrt_utils.h>
 namespace winrt::TerminalApp::implementation
@@ -80,6 +81,7 @@ namespace winrt::TerminalApp::implementation
             Microsoft::Terminal::TerminalConnection::DrainStatus transport{};
             Microsoft::Terminal::TerminalConnection::DrainStatus drain{};
             uint64_t finalizedAtMs{};
+            bool resizing{};
         };
         struct SessionSnapshot
         {
@@ -160,6 +162,7 @@ namespace winrt::TerminalApp::implementation
         bool CloseIndependentView(const IndependentBinding& binding);
         // Internal only. The result describes the signal, not a permission to paint.
         [[nodiscard]] Windows::Foundation::IAsyncOperation<int32_t> ResizeIndependent(const IndependentBinding& binding, uint32_t columns, uint32_t rows);
+        [[nodiscard]] Windows::Foundation::IAsyncOperation<int32_t> ResizeIndependent(const IndependentBinding& binding, const Microsoft::Terminal::Control::GridFit& fit);
         Microsoft::Terminal::Control::ControlInteractivity ResolveIndependentView(const IndependentBinding& binding, bool& readOnly) const;
         uint64_t IndependentViewGeneration(const winrt::guid& sessionId) const;
 

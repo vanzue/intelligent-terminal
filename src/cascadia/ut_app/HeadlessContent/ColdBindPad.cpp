@@ -38,10 +38,11 @@ int wmain(int argc, wchar_t** argv)
     }
     if (shellGuide)
     {
-        SetConsoleTitleW(L"U2 · PowerShell 使用说明");
-        print(output, L"\r\n  U2  /  后台 PowerShell 7\r\n\r\n"
+        SetConsoleTitleW(L"U3 · PowerShell 使用说明");
+        print(output, L"\r\n  U3  /  后台 PowerShell 7 · 自适应尺寸\r\n\r\n"
                       L"  1   点击「新建 PowerShell」，选「分屏打开」或「打开」。\r\n"
-                      L"  2   在 PowerShell 输入  $x = 42  并回车，再试试隐藏和恢复。\r\n"
+                      L"  2   输入 $x = 42 并回车。调整窗口大小，观察上方的列数和行数。\r\n"
+                      L"      输入 [Console]::WindowWidth 核对宽度，再试试隐藏和恢复。\r\n"
                       L"  3   点「回到后台」，换一个位置打开后输入  $PID; $x  核对状态。\r\n"
                       L"  4   关闭窗口会先解绑。再运行同一个入口，找回原来的会话。\r\n\r\n"
                       L"  输入 exit 后可查看末屏。关闭窗格或标签会终止对应会话。\r\n"

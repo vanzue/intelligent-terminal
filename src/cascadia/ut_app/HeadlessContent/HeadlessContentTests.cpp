@@ -1876,6 +1876,13 @@ namespace TerminalAppUnitTests
         // Only the MTA test thread waits. Keep both result objects alive
         // across detach and Close: completed work must not retain the lease.
         VERIFY_ARE_EQUAL(E_INVALIDARG, static_cast<HRESULT>(refused.get()));
+        owner.run([&] {
+            // The binding alone is not a measurement. A stale or unrelated
+            // ticket must not reflow this grid or fall back to raw ResizeGrid.
+            const Control::GridFit wrong{ 80, 25, ::Microsoft::Console::Utils::CreateGuid() };
+            refused = owner.manager->ResizeIndependent(first, wrong);
+        });
+        VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_RETRY), static_cast<HRESULT>(refused.get()));
         VERIFY_THROWS_SPECIFIC((void)owner.manager->ResizeIndependent(first, 80, 25), wil::ResultException, [](const auto& e) { return e.GetErrorCode() == RPC_E_WRONG_THREAD; });
         const auto closed = [](const wil::ResultException& e) { return e.GetErrorCode() == RO_E_CLOSED; };
         owner.run([&] {

@@ -5,7 +5,7 @@
 
 #include "ColdBindShellView.h"
 
-// B9 and U2 share the same presentation controller. The registry owns the
+// B9 and the shell lab share the same presentation controller. The registry owns the
 // live grids. The UI keeps receipts and never saves a command for replay.
 namespace winrt::TerminalApp::implementation
 {
@@ -90,7 +90,7 @@ namespace winrt::TerminalApp::implementation
         guid confirming{};
         uint64_t confirmUntil{};
         unsigned nextNumber{};
-        bool smoke{}, powerShell{}, updating{};
+        bool smoke{}, powerShell{}, updating{}, fitting{};
         std::wstring note;
 
         static bool install(TerminalPage& page)
@@ -118,6 +118,14 @@ namespace winrt::TerminalApp::implementation
                 }
                 auto& trace = ColdBindObservations;
                 trace.manual = true;
+                trace.measurePanel = self->powerShell;
+                if (self->powerShell && self->smoke)
+                {
+                    // Normally open. Only the isolated driver can hold the B5
+                    // handoff across a live resize and window close.
+                    trace.resumeResize.create(wil::EventOptions::ManualReset, fmt::format(L"Local\\WT.U3.{}.resize", GetCurrentProcessId()).c_str());
+                    trace.resumeResize.SetEvent();
+                }
                 trace.ownerThread = GetCurrentThreadId();
                 trace.validate = [](uint64_t cookie) noexcept -> HRESULT {
                     const auto self = current.lock();
@@ -292,6 +300,16 @@ namespace winrt::TerminalApp::implementation
             rollback.release();
         }
 
+        // Coalesce drag notifications. A size event is a wake-up, never a
+        // queued rectangle or a reference to a control that might be retired.
+        void pace(const bool fast)
+        {
+            if (timer && std::exchange(fitting, fast) != fast)
+            {
+                timer.Interval(std::chrono::milliseconds{ fast ? 32 : 200 });
+            }
+        }
+
         void show(TerminalPage& page, Window& window, Session& session, const std::optional<IndependentSplit>& destination)
         {
             THROW_HR_IF(E_ILLEGAL_METHOD_CALL, display || !Manual::canAttach(page));
@@ -313,9 +331,19 @@ namespace winrt::TerminalApp::implementation
             display = view; // Validation during layout must see this exact view.
             try
             {
-                const auto title = powerShell ? fmt::format(L"U2 · PowerShell {}", session.number) : fmt::format(L"B9 · 练习 {}", session.number);
+                const auto title = powerShell ? fmt::format(L"U3 · PowerShell {}", session.number) : fmt::format(L"B9 · 练习 {}", session.number);
                 view->attach(page, hstring{ title }, powerShell ? L"U2Shell" : L"B9Pad", destination);
                 session.prepared = true;
+                if (powerShell)
+                {
+                    host.view.SizeChanged([weak = weak_from_this(), cookie = host.trace.binding](auto&&, auto&&) {
+                        if (const auto self = weak.lock(); self && self->display && self->display->host.trace.binding == cookie)
+                        {
+                            self->pace(true);
+                        }
+                    });
+                    pace(true);
+                }
             }
             catch (...)
             {
@@ -412,7 +440,7 @@ namespace winrt::TerminalApp::implementation
                 return;
             }
             const bool mounted = display && display->host.receipt.launch.sessionId == id;
-            if ((request.action == Action::Show || request.action == Action::Split) && !display)
+            if ((request.action == Action::Show || request.action == Action::Split) && !display && !snapshot->independent->resizing)
             {
                 if (request.action == Action::Split && (!request.destination || !request.destination->Matches(*page)))
                 {
@@ -566,7 +594,7 @@ namespace winrt::TerminalApp::implementation
                 {
                     hint = L"可点「打开」新建标签 · 分屏需要单窗格且未开启保持运行的终端标签";
                 }
-                const auto name = powerShell ? L"U2  ·  PowerShell 7" : L"B9  ·  后台终端";
+                const auto name = powerShell ? L"U3  ·  PowerShell 7" : L"B9  ·  后台终端";
                 const auto heading = fmt::format(L"{} {}/{}    {}    {}", name, ids.size(), limit, reachable ? hint : L"当前无法重新打开，已暂停新建", note);
                 if (window.heading.Text() != heading)
                 {
@@ -608,6 +636,10 @@ namespace winrt::TerminalApp::implementation
                         {
                             const auto elapsed = (GetTickCount64() - (session->expires - lifetime)) / 1000;
                             text = fmt::format(L"PowerShell {}   ·   {}   ·   PID {}   T+{}s   / 限时 15 分钟", session->number, state, root.pid, elapsed);
+                            if (ready && !snapshot->independent->resizing)
+                            {
+                                text += fmt::format(L"   ·   {} × {}", display->host.view.ViewWidth(), display->host.view.ViewHeight());
+                            }
                         }
                         row.review.Visibility(finished && complete ? Visibility::Visible : Visibility::Collapsed);
                         row.review.IsEnabled(!display);
@@ -627,9 +659,9 @@ namespace winrt::TerminalApp::implementation
                         row.text.Text(text);
                     }
                     row.show.Visibility(mounted || finished ? Visibility::Collapsed : Visibility::Visible);
-                    row.show.IsEnabled(canOpen);
+                    row.show.IsEnabled(canOpen && !snapshot->independent->resizing);
                     row.split.Visibility(mounted || finished ? Visibility::Collapsed : Visibility::Visible);
-                    row.split.IsEnabled(canSplit);
+                    row.split.IsEnabled(canSplit && !snapshot->independent->resizing);
                     row.restore.Visibility(hidden ? Visibility::Visible : Visibility::Collapsed);
                     row.restore.IsEnabled(hidden && !busy);
                     row.detach.Visibility(local ? Visibility::Visible : Visibility::Collapsed);
@@ -649,26 +681,43 @@ namespace winrt::TerminalApp::implementation
                             const auto& trace = host.trace;
                             const auto split = host.target.anchor.has_value();
                             const auto anchor = split ? IndependentSplit::Identify(host.tab->FindOrdinaryPane(host.target.anchor->paneContentId)) : std::nullopt;
-                            const auto facts = fmt::format(L"first={:08X} visible={:08X} attempts={} binding={} content={} leaf={} split={} panes={} anchor={} keep={} starts={} grids={} views={} engines={} retired={}",
-                                                           static_cast<unsigned>(trace.presented.load()),
-                                                           static_cast<unsigned>(trace.afterPanel.load()),
-                                                           trace.attempts.load(),
-                                                           row.generation,
-                                                           snapshot->contentId,
-                                                           host.layoutId,
-                                                           split,
-                                                           host.tab->GetLeafPaneCount(),
-                                                           anchor ? to_hstring(anchor->sessionId).c_str() : L"-",
-                                                           host.tab->CanKeepRunning(),
-                                                           trace.starts.load(),
-                                                           trace.grids.load(),
-                                                           trace.controls.load(),
-                                                           trace.engines.load(),
-                                                           trace.retired.load());
+                            auto facts = fmt::format(L"first={:08X} visible={:08X} attempts={} binding={} content={} leaf={} split={} panes={} anchor={} keep={} starts={} grids={} views={} engines={} retired={}",
+                                                     static_cast<unsigned>(trace.presented.load()),
+                                                     static_cast<unsigned>(trace.afterPanel.load()),
+                                                     trace.attempts.load(),
+                                                     row.generation,
+                                                     snapshot->contentId,
+                                                     host.layoutId,
+                                                     split,
+                                                     host.tab->GetLeafPaneCount(),
+                                                     anchor ? to_hstring(anchor->sessionId).c_str() : L"-",
+                                                     host.tab->CanKeepRunning(),
+                                                     trace.starts.load(),
+                                                     trace.grids.load(),
+                                                     trace.controls.load(),
+                                                     trace.engines.load(),
+                                                     trace.retired.load());
+                            if (powerShell)
+                            {
+                                const auto& m = display->measured;
+                                const auto cursor = host.original.Core().CursorPosition();
+                                facts += fmt::format(L" grid={}x{} panel={}x{} cell={}x{} cursor={},{} signals={} settled={} paused={}",
+                                                     host.view.ViewWidth(),
+                                                     host.view.ViewHeight(),
+                                                     m.width,
+                                                     m.height,
+                                                     m.cellWidth,
+                                                     m.cellHeight,
+                                                     cursor.X,
+                                                     cursor.Y,
+                                                     trace.resizes.load(),
+                                                     display->frameFits(),
+                                                     trace.resizePaused.load());
+                            }
                             Automation::SetHelpText(row.text, facts);
                         }
                         row.sample.Visibility(local && !hidden ? Visibility::Visible : Visibility::Collapsed);
-                        row.sample.IsEnabled(ready && !hidden && !busy && ColdBindFocus::focused(display->host.view));
+                        row.sample.IsEnabled(ready && !hidden && !busy && display->frameFits() && ColdBindFocus::focused(display->host.view));
                     }
                 }
             }
@@ -690,6 +739,10 @@ namespace winrt::TerminalApp::implementation
                     handle(*action);
                 }
                 refresh();
+                if (powerShell)
+                {
+                    pace(display && display->host.resize && !display->host.hidden() && display->host.view.IsLoaded());
+                }
                 if (windows.empty() && sessions.empty())
                 {
                     timer.Stop();

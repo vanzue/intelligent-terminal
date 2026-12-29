@@ -92,20 +92,22 @@ namespace winrt::TerminalApp::implementation::ShellView
         Control::FinalScreenInfo info;
         THROW_IF_FAILED(screen->GetInfo(&info));
         THROW_HR_IF(E_UNEXPECTED, info.sessionId != id || info.drain != TerminalConnection::DrainStatus::Complete);
-        THROW_HR_IF(E_BOUNDS, info.columns != ColdBindPowerShell::Columns || info.rows != ColdBindPowerShell::Rows);
+        // The sealed viewport is the one the shell actually left, not its
+        // launch size or the dimensions of the window showing the result.
+        THROW_HR_IF(E_BOUNDS, !info.columns || info.columns > SHRT_MAX || !info.rows || info.rows > SHRT_MAX);
         std::wstring text;
-        uint32_t offsets[ColdBindPowerShell::Columns + 1]{};
+        std::vector<uint32_t> offsets(info.columns + 1);
         for (uint32_t row = 0; row < info.rows; ++row)
         {
             uint32_t readable{};
             BOOL wrapped{};
             wil::unique_any<HSTRING, decltype(&::WindowsDeleteString), ::WindowsDeleteString> line;
-            THROW_IF_FAILED(screen->ReadRow(row, ARRAYSIZE(offsets), offsets, &readable, &wrapped, line.addressof()));
+            THROW_IF_FAILED(screen->ReadRow(row, info.columns + 1, offsets.data(), &readable, &wrapped, line.addressof()));
             uint32_t length{};
             const auto buffer = WindowsGetStringRawBuffer(line.get(), &length);
             const std::wstring_view value{ buffer, length };
-            text.append(value.substr(0, value.find_last_not_of(L' ') + 1));
-            if (row + 1 != info.rows)
+            text.append(wrapped ? value : value.substr(0, value.find_last_not_of(L' ') + 1));
+            if (!wrapped && row + 1 != info.rows)
             {
                 text.push_back(L'\n');
             }

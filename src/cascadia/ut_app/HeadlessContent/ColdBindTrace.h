@@ -14,6 +14,7 @@ namespace winrt::Microsoft::Terminal::Control
 {
     struct TermControl;
     struct ControlCore;
+    struct PanelMeasurement;
 }
 
 // One presentation at a time, no external transport. The probe DLL owns this
@@ -43,6 +44,14 @@ struct ColdBindTrace
     };
     HRESULT (*textInput)(const winrt::Microsoft::Terminal::Control::TermControl&, TextAction) noexcept {};
     bool manual{}; // Never read back a user's text or pixels in the hands-on fixture.
+    bool measurePanel{};
+    HRESULT (*fitPanel)(const winrt::Microsoft::Terminal::Control::TermControl&, winrt::Microsoft::Terminal::Control::PanelMeasurement&) noexcept {};
+    // Publish one coherent geometry after a successful post-panel Present1.
+    std::atomic<uint64_t> visibleGeometry{};
+    static constexpr uint64_t Geometry(uint64_t width, uint64_t height, uint64_t columns, uint64_t rows) noexcept
+    {
+        return (width << 48) | (height << 32) | (columns << 16) | rows;
+    }
     HRESULT (*redraw)(const winrt::Microsoft::Terminal::Control::ControlCore&, uint64_t) noexcept {};
     std::atomic<HRESULT> afterPanel{ E_PENDING }; // Separate from the first-frame oracle.
     bool returning{};
@@ -57,6 +66,7 @@ struct ColdBindTrace
     void beginRebind(const bool previouslyPresented = true) noexcept
     {
         panels = attempts = 0;
+        visibleGeometry = 0;
         layout = panel = presented = afterPanel = E_PENDING;
         readback = E_PENDING;
         returning = previouslyPresented;

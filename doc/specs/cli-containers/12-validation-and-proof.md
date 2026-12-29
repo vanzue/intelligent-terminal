@@ -1736,7 +1736,7 @@ termination, arbitrary shell adoption or the G2/G3 gates.
 its bundled PSReadLine. Each layout starts with a static guide, not a shell.
 The [workload](01-launch.md#separate-fixed-powershell-workload-u2) starts only
 on **新建 PowerShell**. It uses the U1 owner, grid, binding and split adapter,
-not a second execution manager. The [hands-on directory](README.md#try-the-u2-powershell-session)
+not a second execution manager. The [hands-on directory](README.md#try-the-u3-powershell-session)
 is never the test target.
 
 ```powershell
@@ -1820,3 +1820,55 @@ separate from the original U2 counts above.
 Changed source blobs: `ColdBindBackground.h` `6d05d6eba`, `ColdBindHost.h`
 `026b7db9e`, `ColdBindManual.h` `863c8fb49`, `ColdBindShellSmoke.ps1`
 `93bc934f6`, `Test-HeadlessPreview.ps1` `91186f1f5`.
+
+### U3 measured PowerShell viewport
+
+**Scope:** native ARM64 Debug, Windows 11 build 26300. Run the U2 command
+above in a fresh visible desktop layout. The same fixed launch starts at
+88 × 24 with 1,024 lines of scrollback. Only the shell uses the [measured
+panel](10-headless-rendering.md#u3-live-viewport-sizing); the B2–B9 destinations
+keep their fixed dimensions. The driver resizes only a verified test owner
+HWND with `SetWindowPos`, without moving or activating it. No desktop input,
+clipboard or changes to monitor settings are involved.
+
+- `HeadlessMeasuredViewport` checks sub-cell panels, superseded and altered
+  tickets, wrong-thread submission, quota refusal, one-shot consumption,
+  fractional pixels, same-grid redraw, a wrapped cursor reply and ordered
+  input including Chinese while the signal is outstanding.
+- `HeadlessScaleAndRetirement` supplies scales of 125%, 150%, 200% and 100%
+  to the dispatcher and verifies resolved font metrics, cells and one engine.
+  Revoke a pending proposal and detach during the unlocked write. Rebinding
+  at the new size must not accept an old measurement. These are synthetic
+  scale transitions, not a physical multi-monitor test.
+- `HeadlessMeasuredResizeFailure` checks EOF and deferred-input overflow.
+  Neither can report a complete screen or deliver partial queued input.
+  `OwnerBoundResize` also sends an unrelated ticket through the real owner.
+- `PowerShellReflow` checks the UIA control rectangle, panel pixels, font
+  cells, runtime dimensions and an actual matching Atlas `Present1`. Separate
+  probe events make the shell print its own dimensions. In one run PID 36948
+  reported 66 × 26, 53 × 21 and 66 × 26. While one signal was parked, three
+  subsequent window changes produced just one additional signal. A hidden
+  resize kept the original grid; restore fitted 58 × 23. Resizing back with
+  `$u2Text='中文'` unfinished preserved cursor column 18. The tab measured
+  132 × 28, retained while windowless. On reopen a split measured 66 × 26.
+  Require the original random marker before 60 rows of scrollback, a long
+  wrapped row ending in Chinese and that marker, the runspace, directory,
+  PID and final `exit 37` result. No resize created a replacement terminal.
+- `PowerShellResizeClose` holds the live signal, closes the only window and
+  reopens it while the worker is still parked. Both actions stay disabled
+  until release. Then the same session mounts in a split with a new binding.
+  `PowerShellResizeStop` instead closes the pane: the row vanishes before
+  release, then cleanup terminates the original process.
+
+The qualification build passed 202 TAEF cases (95 control, 25 owner, 10
+native client, one reader failure, 40 application/protocol and 31 host/PTY),
+plus all seven PowerShell cases, including the four U2 cases. This does not
+qualify other applications or a production resource limit.
+
+| U3 component | Source blobs over the multiple-guide fix |
+| --- | --- |
+| Owner and layout | `ContentManager.cpp` `38912d877`, `ContentManager.h` `aa34fd6f6`, `IndependentSplit.h` `1d2295768` |
+| Core | `ControlCore.cpp` `010ca4097`, `ControlCore.h` `b4b779e3d`, `HeadlessResize.h` `9d77de5c0`, `TermControl.cpp` `2f1f68808`, `TermControl.h` `5beb8702b` |
+| Frame | `ColdBindTrace.h` `beaddc2bb`, `AtlasEngine.r.cpp` `080d24260` |
+| Shell | `ColdBindBackground.h` `0ce606531`, `ColdBindManual.h` `898abd5de`, `ColdBindPad.cpp` `ee086bfc8`, `ColdBindPowerShell.h` `a7bd49b42`, `ColdBindShellView.h` `e228262bc` |
+| Tests | `ControlCoreTests.cpp` `c29a4e7ef`, `ColdBindShellSmoke.ps1` `a0ca53f59`, `HeadlessContentTests.cpp` `c7099defb`, `Test-ColdBind.ps1` `3f7129d8b`, `Test-HeadlessPreview.ps1` `c0147cb9f` |

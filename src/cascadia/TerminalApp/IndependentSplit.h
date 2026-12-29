@@ -71,7 +71,7 @@ namespace winrt::TerminalApp::implementation
 
         // Insert only an inert, measurable leaf. The caller owns rollback even
         // if layout reenters, changes selection or rejects the destination.
-        Target Stage(TerminalPage& page, const com_ptr<Tab>& tab, const Target& reserved, const std::shared_ptr<Pane>& pane, const com_ptr<IndependentPaneContent>& leaf) const
+        Target Stage(TerminalPage& page, const com_ptr<Tab>& tab, const Target& reserved, const std::shared_ptr<Pane>& pane, const com_ptr<IndependentPaneContent>& leaf, const bool flexible = false) const
         {
             constexpr auto retry = HRESULT_FROM_WIN32(ERROR_RETRY);
             THROW_HR_IF(retry, !Matches(page) || tab != page._GetFocusedTabImpl() || !pane->ContentId());
@@ -80,7 +80,9 @@ namespace winrt::TerminalApp::implementation
             const auto size = leaf->minimum;
             constexpr auto margin = 8.f; // Split borders and pixel rounding.
             THROW_HR_IF(E_BOUNDS, width <= size.Width + margin);
-            const auto fraction = (size.Width + margin) / width;
+            // For a resizable terminal the minimum is a floor, not a preferred
+            // size. Start with half the available space and measure after layout.
+            const auto fraction = std::max(flexible ? 0.5f : 0.f, (size.Width + margin) / width);
             THROW_HR_IF(E_BOUNDS, !page._SplitPane(tab, Microsoft::Terminal::Settings::Model::SplitDirection::Right, fraction, pane, false));
             page._tabContent.UpdateLayout();
 

@@ -11,6 +11,7 @@
 #include "../../tsf/Handle.h"
 
 #include "ControlInteractivity.h"
+#include "HeadlessResize.h"
 
 namespace Microsoft::Console::VirtualTerminal
 {
@@ -405,6 +406,9 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             Rebind,
             Reattach
         };
+        std::optional<InitializeReason> _measuredPresentation;
+        void _beginMeasuring(bool returning);
+        [[nodiscard]] HRESULT _fitPanel(PanelMeasurement& measurement);
         bool _InitializeTerminal(const InitializeReason reason);
         safe_void_coroutine _restoreInBackground();
         void _TappedHandler(const Windows::Foundation::IInspectable& sender, const Windows::UI::Xaml::Input::TappedRoutedEventArgs& e);

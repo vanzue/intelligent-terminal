@@ -127,13 +127,19 @@ without reviving an old ticket.
 
 ### Resize lifetime
 
-The internal [bound resize](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2297)
+The internal [bound resize](../../../src/cascadia/TerminalApp/ContentManager.cpp)
 reserves the exact binding on the owner dispatcher. The record keeps a weak
-reference to one [operation](../../../src/cascadia/TerminalApp/ContentManager.cpp#L609).
-While it is live, a second resize or detach returns busy and view resolution
-returns no control. No UI object travels to the worker. It holds the grid
-interface and a weak window witness, not the manager or a tab. The caller
-must revalidate both binding and actual layout after the operation completes.
+reference to one operation. While it is live, a second resize returns busy
+and view resolution returns no control. No UI object travels to the worker.
+It holds the grid interface and a weak window witness, not the manager or a
+tab. The caller must revalidate both binding and actual layout on completion.
+
+The fixed B4/B5 resize has no revocable measurement, so Detach returns busy.
+For a [measured view](10-headless-rendering.md#u3-live-viewport-sizing),
+Detach can immediately withdraw the binding. The control invalidates its
+measurement, and the slot still fences the next claim until the worker exits.
+An in-flight signal can finish but cannot publish a new view. The session
+snapshot reports this interval as unbound and still resizing.
 
 Explicit Close still removes the route immediately. It marks pending work
 withdrawn and transfers the preallocated cleanup work to the operation. The
@@ -156,8 +162,10 @@ The normal split operation places an [inert pane host](../../../src/cascadia/Ter
 to the right. Verify actual available space, the installed leaf and the
 original sibling before borrowing a control. Rollback removes only that leaf.
 The foreground guide can reflow during staging; this is not an invisible
-background placement API. The pad or U2 shell remains at 88 × 24. No launch recipe,
-broadcast writer or legacy protocol target is created for it.
+background placement API. The pad remains at 88 × 24. The U3 shell requests
+half the width subject to a 32 × 6 admission minimum, then measures the
+actual panel. No launch recipe, broadcast writer or legacy protocol target
+is created for either borrowed view.
 
 Hide and restore use the existing Tab visibility plan, not owner detach. The
 same control, Atlas engine and binding survive. After sibling removal, look up

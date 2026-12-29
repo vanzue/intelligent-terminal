@@ -213,6 +213,10 @@ hidden and restored without changing the binding or restarting the process.
 for a separately selected PowerShell workload. Its command can complete with
 no window. Only after the terminal seals does the list offer the final grid;
 this does not make the retained shell a legacy pane or a new COM endpoint.
+[U3](10-headless-rendering.md#u3-live-viewport-sizing) adds a per-binding
+measurement ticket. The GUI determines available cells and validates the
+frame; the owner serializes reflow and signal submission. A detached session
+can still have a pending resize. No window object crosses that boundary.
 
 ## Migration and exit tests
 

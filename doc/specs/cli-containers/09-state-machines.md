@@ -110,8 +110,11 @@ It uses `Prepared` only as a borrowed cleanup policy **after** commit.
 [B3](12-validation-and-proof.md#b3-cross-window-reattachment) uses two commits
 separated by a detach, not an atomic move. A's generation cannot release B's
 binding, even when A's control still holds the core. During a [bound resize](08-system-architecture.md#resize-lifetime),
-B cannot present or detach. Close withdraws B immediately; only the worker's
-cleanup is deferred. EOF during the unresolved handoff does not certify the
+B cannot activate a new view. B4/B5 block detach; U3 can withdraw a measured
+view and revoke its ticket. In that case `Bound + Resizing` becomes
+`Unbound + Resizing`, not `Available for attach`, until the worker releases
+its lease. Close withdraws B immediately; only the worker's cleanup is
+deferred. EOF during the unresolved handoff does not certify the
 new grid as a complete final screen. A production adapter must
 fence all UI callbacks at delivery, including the interval between transport
 termination and owner notification.

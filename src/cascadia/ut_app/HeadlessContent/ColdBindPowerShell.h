@@ -50,13 +50,25 @@ function global:Wait-U2($phase) {
     $prefix = 'Local\WT.U2.' + ([guid]$env:WT_SESSION).ToString('D') + '.' + $phase
     $resume = [Threading.EventWaitHandle]::OpenExisting($prefix + '.resume')
     $done = [Threading.EventWaitHandle]::OpenExisting($prefix + '.done')
+    $probe = [Threading.EventWaitHandle]::OpenExisting($prefix + '.probe')
     try {
         [Console]::WriteLine(('U2-WAIT-{0}-{1}-{2}' -f $phase, $global:u2Count, $global:u2Id))
-        if (!$resume.WaitOne(30000)) { exit 71 }
+        $index = 0
+        while (($action = [Threading.WaitHandle]::WaitAny([Threading.WaitHandle[]]@($resume, $probe), 30000)) -eq 1) {
+            ++$index
+            if ($phase -eq 'H' -and $index -eq 1) {
+                [Console]::WriteLine(('U3-HISTORY-' + $global:u2Id))
+                1..60 | ForEach-Object { [Console]::WriteLine(('row-{0}' -f $_)) }
+                [Console]::WriteLine(('U3-LONG-' + ('w' * 90) + '中文-' + $global:u2Id))
+            }
+            [Console]::WriteLine(('U3-SIZE-{0}-{1}-{2}x{3}' -f $phase, $index, [Console]::WindowWidth, [Console]::WindowHeight))
+        }
+        if ($action -ne 0) { exit 71 }
+        [Console]::WriteLine(('U3-END-{0}-{1}x{2}' -f $phase, [Console]::WindowWidth, [Console]::WindowHeight))
         ++$global:u2Count
         [Console]::WriteLine(('U2-DONE-{0}-{1}-{2}' -f $phase, $global:u2Count, $global:u2Id))
         [void]$done.Set()
-    } finally { $resume.Dispose(); $done.Dispose() }
+    } finally { $resume.Dispose(); $done.Dispose(); $probe.Dispose() }
 }
 [Console]::WriteLine(('U2-READY-{0}-{1}-{2}-{3}' -f $PID, ([guid]$env:WT_SESSION).ToString('D'), (Split-Path $PWD -Leaf), [Console]::OutputEncoding.CodePage))
 $global:u2Ready = [Threading.EventWaitHandle]::new($true, 'ManualReset', ('Local\WT.U2.' + ([guid]$env:WT_SESSION).ToString('D') + '.started'))

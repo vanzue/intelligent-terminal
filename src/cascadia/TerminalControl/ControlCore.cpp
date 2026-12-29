@@ -239,24 +239,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         _setupDispatcherAndCallbacks();
 
         _terminal->SetWriteInputCallback([this](std::wstring_view wstr) {
-            using State = TerminalConnection::ConnectionState;
-            if (_responseState >= State::Closing)
-            {
-                return;
-            }
-
-            // Bound replies deferred across output callbacks while waiting for
-            // the writer. Fail the stream rather than sending partial sequences.
-            constexpr size_t maxDeferredChars = 64 * 1024;
-            if ((_responseState != State::Connected || _writingResponses || _resizingGrid) &&
-                (wstr.size() > maxDeferredChars || _pendingResponses.size() > maxDeferredChars - wstr.size()))
-            {
-                _responseState = State::Failed;
-                _pendingResponses.clear();
-                LOG_HR(HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW));
-                return;
-            }
-            _pendingResponses.append(wstr);
+            _queueResponseUnderLock(wstr);
         });
 
         // GH#8969: pre-seed working directory to prevent potential races
@@ -512,6 +495,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             std::unique_ptr<Render::AtlasEngine> retired;
             const auto lock = _terminal->LockForWriting();
             ++_presentationGeneration;
+            _pendingFit = {};
+            _retainedPixels = {};
             _lastSwapChainHandle.close();
             if (_renderEngine)
             {
@@ -880,18 +865,128 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         return true;
     }
 
-    HRESULT STDMETHODCALLTYPE ControlCore::ResizeGrid(const uint32_t columns, const uint32_t rows) noexcept
+    void ControlCore::InvalidateMeasurement() noexcept
+    {
+        const auto lock = _terminal->LockForWriting();
+        _pendingFit = {};
+    }
+
+    HRESULT ControlCore::MeasureViewport(const float width, const float height, const float scale, PanelMeasurement& measurement) noexcept
     try
     {
+        measurement = {};
+        RETURN_HR_IF(RPC_E_WRONG_THREAD, !_dispatcher.HasThreadAccess());
+        const auto lock = _terminal->LockForWriting();
+        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, !_reservation || !_headlessVt || !_initializedTerminal.load());
+        RETURN_HR_IF(RO_E_CLOSED, _closing.load() || _finalizedAtMs.load() || _drainStatus.load() != TerminalConnection::DrainStatus::Pending);
+        RETURN_HR_IF(RO_E_CLOSED, _responseState != TerminalConnection::ConnectionState::Connected || !_connection);
+        RETURN_HR_IF(RO_E_CLOSED, _connection.as<TerminalConnection::IConptyDrain>()->TransportEnd() != TerminalConnection::DrainStatus::Pending);
+        RETURN_HR_IF(E_PENDING, _resizingGrid);
+        _pendingFit = {};
+        const auto w = width * scale;
+        const auto h = height * scale;
+        RETURN_HR_IF(E_INVALIDARG, !(scale >= 0.5f && scale <= 10 && w >= 0 && w <= SHRT_MAX && h >= 0 && h <= SHRT_MAX));
+        RETURN_HR_IF(E_PENDING, w < 1 || h < 1);
+        const til::size pixels{ til::math::rounding, w, h };
+
+        // A cold panel cannot publish an engine before its grid fits. Use the
+        // same font resolver as activation, including axes and user zoom. Once
+        // mounted, measure with the actual engine, even on a DPI-only change.
+        std::unique_ptr<Render::AtlasEngine> probe;
+        auto engine = _renderEngine.get();
+        auto cell = _actualFont.GetSize();
+        const auto scaleChanged = _compositionScale != scale;
+        if (!engine || scaleChanged)
+        {
+            if (!engine)
+            {
+                probe = std::make_unique<Render::AtlasEngine>();
+                engine = probe.get();
+            }
+            auto font = _actualFont;
+            RETURN_IF_FAILED(_resolveFont(*engine, static_cast<int>(lrint(scale * USER_DEFAULT_SCREEN_DPI)), font));
+            cell = font.GetSize();
+            if (_renderEngine)
+            {
+                _actualFont = std::move(font);
+                _terminal->SetFontInfo(_actualFont);
+                _compositionScale = scale;
+            }
+        }
+        RETURN_HR_IF(E_PENDING, cell.width < 1 || cell.height < 1 || pixels.width < cell.width || pixels.height < cell.height);
+        const auto vp = engine->GetViewportInCharacters(Viewport::FromDimensions({ 0, 0 }, pixels));
+        measurement = { { gsl::narrow<uint32_t>(vp.Width()), gsl::narrow<uint32_t>(vp.Height()) },
+                        gsl::narrow<uint32_t>(pixels.width),
+                        gsl::narrow<uint32_t>(pixels.height),
+                        gsl::narrow<uint32_t>(cell.width),
+                        gsl::narrow<uint32_t>(cell.height) };
+        if (_renderEngine)
+        {
+            _panelWidth = width;
+            _panelHeight = height;
+        }
+        const auto current = _terminal->GetBufferAndViewport().viewport;
+        const auto reflow = vp.Width() != current.width() || vp.Height() != current.height();
+        if (reflow)
+        {
+            measurement.grid.ticket = Utils::CreateGuid();
+            _pendingFit = measurement;
+        }
+        else if (_renderEngine && (_retainedPixels != pixels || scaleChanged))
+        {
+            // A fractional-cell change still needs a new swap-chain extent,
+            // but must not signal the application or reflow its buffer.
+            RETURN_IF_FAILED(_renderEngine->SetWindowSize(pixels));
+            _retainedPixels = pixels;
+            _renderer->TriggerRedrawAll();
+        }
+        // UI callbacks can reenter layout or detach and revoke the ticket.
+        // Do not publish another measurement or dereference engine afterwards.
+        if (_renderEngine && reflow)
+        {
+            ClearSearch();
+            if (_terminal->IsSelectionActive())
+            {
+                ClearSelection();
+            }
+        }
+        if (_renderEngine && scaleChanged)
+        {
+            FontSizeChanged.raise(*this, winrt::make<FontSizeChangedArgs>(cell.width, cell.height));
+        }
+        return reflow ? S_FALSE : S_OK;
+    }
+    CATCH_RETURN()
+
+    HRESULT STDMETHODCALLTYPE ControlCore::ResizeGrid(const uint32_t columns, const uint32_t rows) noexcept
+    {
+        return _resizeGrid({ columns, rows });
+    }
+
+    HRESULT STDMETHODCALLTYPE ControlCore::ResizeMeasuredGrid(const GridFit& fit) noexcept
+    {
+        RETURN_HR_IF(E_INVALIDARG, fit.ticket == winrt::guid{});
+        return _resizeGrid(fit);
+    }
+
+    HRESULT ControlCore::_resizeGrid(const GridFit& fit) noexcept
+    try
+    {
+        const auto& [columns, rows, ticket] = fit;
         RETURN_HR_IF(E_INVALIDARG, !columns || columns > SHRT_MAX || !rows || rows > SHRT_MAX);
+        RETURN_HR_IF(RPC_E_WRONG_THREAD, ticket != winrt::guid{} && _dispatcher.HasThreadAccess());
 #ifdef WT_TEST_COLD_BIND
         RETURN_HR_IF(RPC_E_WRONG_THREAD, GetCurrentThreadId() == coldTrace().ownerThread);
 #endif
         const til::size target{ gsl::narrow_cast<int>(columns), gsl::narrow_cast<int>(rows) };
         const auto lock = _terminal->LockForWriting();
         RETURN_HR_IF(RO_E_CLOSED, _closing.load() || _finalizedAtMs.load());
-        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, !_reservation || !_headlessVt || _renderEngine || !_connection);
+        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, !_reservation || !_headlessVt || !_connection);
         RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), _resizingGrid || _writingResponses);
+        const auto measured = ticket != winrt::guid{};
+        RETURN_HR_IF(E_ILLEGAL_METHOD_CALL, !measured && _renderEngine);
+        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_RETRY), measured && fit != _pendingFit.grid);
+        const auto panel = std::exchange(_pendingFit, {});
         const auto source = _connection;
         const auto generation = _connectionGeneration.load();
         const auto drain = source.as<TerminalConnection::IConptyDrain>();
@@ -914,6 +1009,20 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         // Resizing the grid is irreversible. Never try to undo reflow with a
         // second resize. Preserve the new charge and fail closed if the signal
         // cannot be submitted or the stream ended during the handoff.
+        HRESULT presentation = S_OK;
+        if (_renderEngine && SUCCEEDED(result))
+        {
+            // The parser, renderer and measurement are serialized by this
+            // lock. Never retain an engine pointer across the signal write.
+            const til::size pixels{ gsl::narrow_cast<int>(panel.width), gsl::narrow_cast<int>(panel.height) };
+            presentation = _renderEngine->SetWindowSize(pixels);
+            if (SUCCEEDED(presentation))
+            {
+                _retainedPixels = pixels;
+            }
+            _renderer->TriggerRedrawAll();
+        }
+        _liveResize = _renderEngine != nullptr;
         _resizingGrid = true;
         HRESULT signal = result;
         {
@@ -943,6 +1052,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             }
         }
         _resizingGrid = false;
+        _liveResize = false;
         RETURN_HR_IF(RO_E_CLOSED, generation != _connectionGeneration.load() || _finalizedAtMs.load());
         if (FAILED(signal) || !live())
         {
@@ -958,7 +1068,15 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             const auto suspension = _terminal->SuspendLock();
             _flushResponses(source, generation);
         }
-        return S_OK;
+        if (_renderEngine)
+        {
+            const auto shared = _shared.lock_shared();
+            if (shared->outputIdle)
+            {
+                (*shared->outputIdle)();
+            }
+        }
+        return presentation;
     }
     CATCH_RETURN()
 
@@ -1170,6 +1288,8 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         _panelWidth = width;
         _panelHeight = height;
         _compositionScale = scale;
+        _retainedPixels = pixels;
+        _pendingFit = {};
         if (returning)
         {
             // Same owner dispatcher, different window. Detach already joined
@@ -1233,9 +1353,17 @@ namespace winrt::Microsoft::Terminal::Control::implementation
 #ifdef WT_TEST_COLD_BIND
             ++coldTrace().inputs;
 #endif
-            const auto lock = _terminal->LockForReading();
+            const auto lock = _terminal->LockForWriting();
             THROW_HR_IF(RO_E_CLOSED, _closing.load() || _finalizedAtMs.load() || _drainStatus.load() != TerminalConnection::DrainStatus::Pending);
-            THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), _resizingGrid);
+            THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), _resizingGrid && !_liveResize);
+            // A visible resize must not lose a keystroke, TSF commit or focus
+            // report. Join the bounded reply batch until signal submission.
+            // Unbound B4/B5 operations still reject all interactive input.
+            if (_liveResize || (_renderEngine && (_writingResponses || !_pendingResponses.empty())))
+            {
+                _queueResponseUnderLock(wstr, true);
+                return;
+            }
         }
         if (connection)
         {
@@ -2002,7 +2130,12 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     void ControlCore::_refreshSizeUnderLock()
     {
         // Retained content never uses the legacy UI-thread resize signal.
-        if (!_renderEngine || _IsClosing() || _reservation)
+        if (_reservation)
+        {
+            _pendingFit = {};
+            return;
+        }
+        if (!_renderEngine || _IsClosing())
         {
             return;
         }
@@ -3149,6 +3282,27 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     {
         auto noticeArgs = winrt::make<NoticeEventArgs>(NoticeLevel::Info, RS_(L"TermControlReadOnly"));
         RaiseNotice.raise(*this, std::move(noticeArgs));
+    }
+
+    void ControlCore::_queueResponseUnderLock(const std::wstring_view data, const bool deferredInput)
+    {
+        using State = TerminalConnection::ConnectionState;
+        if (_responseState >= State::Closing)
+        {
+            return;
+        }
+        // Fail the stream rather than sending partial sequences. Interactive
+        // input deferred during a measured resize shares this exact budget.
+        constexpr size_t maxDeferredChars = 64 * 1024;
+        if ((deferredInput || _responseState != State::Connected || _writingResponses || _resizingGrid) &&
+            (data.size() > maxDeferredChars || _pendingResponses.size() > maxDeferredChars - data.size()))
+        {
+            _responseState = State::Failed;
+            _pendingResponses.clear();
+            LOG_HR(HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW));
+            return;
+        }
+        _pendingResponses.append(data);
     }
 
     // The output reader can run before Start publishes Connected. Appending

@@ -56,6 +56,17 @@ public static class PreviewWindows {
     [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr wp, IntPtr lp, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] private static extern bool PostMessageW(IntPtr h, uint msg, IntPtr wp, IntPtr lp);
+    [StructLayout(LayoutKind.Sequential)] private struct Rect { public int left, top, right, bottom; }
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out Rect rect);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int width, int height, uint flags);
+    public static bool ResizeHost(int owner, IntPtr h, int dw, int dh) {
+        int pid;
+        Rect r;
+        if (Array.IndexOf(Hosts(owner), h) < 0 || IsIconic(h) || !GetWindowRect(h, out r) ||
+            GetWindowThreadProcessId(h, out pid) == 0 || pid != owner) return false;
+        // No move, z-order change, activation or input. Only the owned test HWND.
+        return SetWindowPos(h, IntPtr.Zero, 0, 0, r.right - r.left + dw, r.bottom - r.top + dh, 0x216);
+    }
     public static bool CloseHost(int owner, IntPtr h) {
         int pid;
         return Array.IndexOf(Hosts(owner), h) >= 0 && GetWindowThreadProcessId(h, out pid) != 0 && pid == owner &&
@@ -715,7 +726,7 @@ function Wait-BackgroundList([int]$Count, [string]$Visible = '', [switch]$Hidden
         $heading = (Find-Preview 'B9Status').Current.Name
         if (!$heading) { return }
         if ($heading -match '失败|终端未就绪') { throw $heading }
-        if ($shellLab -and !$heading.StartsWith('U2')) { throw 'Expected the isolated PowerShell controller.' }
+        if ($shellLab -and !$heading.StartsWith('U3')) { throw 'Expected the isolated PowerShell controller.' }
         if (!$heading.Contains("$Count/3")) { return }
         $windows = [PreviewWindows]::Hosts($owner.Id)
         if ($windows.Count -ne 1) { return }
@@ -738,6 +749,7 @@ function Wait-BackgroundList([int]$Count, [string]$Visible = '', [switch]$Hidden
         if ($Visible) {
             $facts = $rows[$Visible].Presentation
             if ($facts -notmatch 'first=[0-9A-F]{8} visible=00000000 attempts=[1-9][0-9]*') { throw "No post-panel frame: $facts" }
+            if ($shellLab -and !$Hidden -and $facts -notmatch '\bsettled=true\b') { return }
             Write-Host "Bound $Visible $facts"
         }
         [pscustomobject]@{ Window = $windows[0]; Rows = $rows }
@@ -831,7 +843,7 @@ function Assert-BackgroundBinding($List, [string]$Id) {
 }
 
 function Invoke-SplitHeader([ValidateSet('Hide','Close')][string]$Action, [IntPtr]$Window, [switch]$Guide) {
-    $title = if ($Guide) { 'B9 · 后台终端' } elseif ($shellLab) { 'U2 · PowerShell 1' } else { 'B9 · 练习 1' }
+    $title = if ($Guide) { 'B9 · 后台终端' } elseif ($shellLab) { 'U3 · PowerShell 1' } else { 'B9 · 练习 1' }
     $button = Wait-Preview "$title $Action button" {
         if ($Window -notin [PreviewWindows]::Hosts($owner.Id)) { throw 'Lost split window.' }
         $root = [Windows.Automation.AutomationElement]::FromHandle($Window)
@@ -1029,7 +1041,10 @@ if ($ColdBind -and (Test-Path "$layout\.cold-bind-background")) {
 if ($ColdBind -and (Test-Path "$layout\.cold-bind-split-smoke")) {
     $scenarios = if (Test-Path "$layout\.cold-bind-mismatch") { 'SplitRollback' } else { 'SplitRoundTrip', 'SplitPromotion' }
 }
-if ($shellLab) { $scenarios = 'PowerShellMultiTab', 'PowerShellRoundTrip', 'PowerShellWindowlessExit', 'PowerShellStop' }
+if ($shellLab) {
+    $scenarios = 'PowerShellReflow', 'PowerShellResizeClose', 'PowerShellResizeStop', 'PowerShellMultiTab',
+        'PowerShellRoundTrip', 'PowerShellWindowlessExit', 'PowerShellStop'
+}
 if ($WaitForExpiry) { $scenarios += 'Expiry' }
 foreach ($scenario in $scenarios) {
     $shellRoots = [Collections.Generic.List[Diagnostics.Process]]::new()

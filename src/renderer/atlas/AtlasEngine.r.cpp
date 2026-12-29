@@ -510,8 +510,8 @@ void AtlasEngine::_present()
     const auto first = observed && ++trace.attempts == 1;
     // A composition swap chain can present before XAML has installed it.
     // Only a submission begun after panel assignment qualifies a manual view.
-    const auto afterPanel = observed && trace.manual && trace.panel == S_OK &&
-                            (trace.afterPanel == E_PENDING || trace.afterPanel == DXGI_STATUS_OCCLUDED);
+    const auto installed = observed && trace.manual && trace.panel == S_OK;
+    const auto afterPanel = installed && (trace.afterPanel == E_PENDING || trace.afterPanel == DXGI_STATUS_OCCLUDED);
     if (first)
     {
         trace.readback = checkColdFrame(_p, trace);
@@ -522,6 +522,12 @@ void AtlasEngine::_present()
     if (first)
     {
         trace.presented.store(hr);
+    }
+    if (installed && hr == S_OK)
+    {
+        const auto& size = _p.s->targetSize;
+        const auto& cells = _p.s->viewportCellCount;
+        trace.visibleGeometry.store(ColdBindTrace::Geometry(size.x, size.y, cells.x, cells.y));
     }
     if (afterPanel)
     {

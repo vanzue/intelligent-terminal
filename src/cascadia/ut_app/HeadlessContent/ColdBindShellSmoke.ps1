@@ -33,7 +33,7 @@ function Wait-ShellText([string]$Pattern, [switch]$Prompt) {
         $view = Find-Preview 'U2Shell'
         if (!$view -or $view.Current.ClassName -ne 'TermControl') { return }
         $provider = $view.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
-        $text = $provider.DocumentRange.GetText(8192)
+        $text = $provider.DocumentRange.GetText(32768)
         $atPrompt = $text.TrimEnd().EndsWith('U2>')
         $match = [regex]::Match($text, $Pattern)
         if ($match.Success -and (!$Prompt -or $atPrompt)) { return $match.Value }
@@ -48,9 +48,10 @@ function Wait-ShellText([string]$Pattern, [switch]$Prompt) {
 function New-ShellBarrier([string]$Session, [ValidateSet('H','W','X')][string]$Phase) {
     $prefix = 'Local\WT.U2.' + ([guid]$Session).ToString('D') + '.' + $Phase
     $events = @{}
-    foreach ($kind in 'resume','done') {
+    foreach ($kind in 'resume','done','probe') {
         $created = $false
-        $events[$kind] = [Threading.EventWaitHandle]::new($false, 'ManualReset', "$prefix.$kind", [ref]$created)
+        $mode = if ($kind -eq 'probe') { 'AutoReset' } else { 'ManualReset' }
+        $events[$kind] = [Threading.EventWaitHandle]::new($false, $mode, "$prefix.$kind", [ref]$created)
         if (!$created) { throw 'Unexpected duplicate shell barrier.' }
     }
     return $events
@@ -62,7 +63,91 @@ function Resume-ShellWork($Barrier) {
     if (!$Barrier.done.WaitOne(10000)) { throw 'No acknowledgement from the original PowerShell runspace.' }
 }
 
-function Test-PowerShellSession([ValidateSet('PowerShellMultiTab','PowerShellRoundTrip','PowerShellWindowlessExit','PowerShellStop')][string]$Scenario) {
+function Wait-ShellGrid([string]$Session, $Previous = $null, [int]$Direction = 0) {
+    # This layout deliberately uses zero padding and no scrollbar. Compare
+    # the actual UIA rectangle with the panel, grid and post-panel Atlas frame.
+    $grid = Wait-Preview 'a measured PowerShell frame at the new size' {
+        $status = (Find-Preview 'B9Status').Current.Name
+        if ($status -match '失败|未就绪') { throw $status }
+        $facts = (Find-Preview "B9Row-$Session").Current.HelpText
+        if ($facts -notmatch 'grid=(\d+)x(\d+) panel=(\d+)x(\d+) cell=(\d+)x(\d+) cursor=(\d+),(\d+) signals=(\d+) settled=true paused=false') { return }
+        $cols, $rows, $w, $h, $cw, $ch, $x, $y, $signals = 1..9 | ForEach-Object { [int]$Matches[$_] }
+        if ($Direction -and (($cols - $Previous.Columns) * $Direction -le 0 -or ($rows - $Previous.Rows) * $Direction -le 0)) { return }
+        $rect = (Find-Preview 'U2Shell').Current.BoundingRectangle
+        if (!$rect -or [Math]::Abs($rect.Width - $w) -gt 2 -or [Math]::Abs($rect.Height - $h) -gt 2) { return }
+        if ($cols -ne [Math]::Floor($w / $cw) -or $rows -ne [Math]::Floor($h / $ch) -or $x -ge $cols -or $y -ge $rows) { throw "Panel and grid disagree: $facts" }
+        if ($Previous -and $signals -le $Previous.Signals) { throw 'Changed cells without a ConPTY signal.' }
+        [pscustomobject]@{ Size = "${cols}x$rows"; Columns = $cols; Rows = $rows; CellWidth = $cw; CellHeight = $ch; Cursor = $x; Signals = $signals; Facts = $facts }
+    }
+    Write-Host "U3 frame $($grid.Facts)"
+    return $grid
+}
+
+function Resize-ShellWindow($List, $Grid, [int]$Columns, [int]$Rows) {
+    Assert-Owner
+    if (!$shellLab -or !(Test-Path "$layout\.cold-bind-powershell-smoke") -or
+        ![PreviewWindows]::ResizeHost($owner.Id, $List.Window, $Grid.CellWidth * $Columns, $Grid.CellHeight * $Rows)) {
+        throw 'Could not resize the owned PowerShell smoke window.'
+    }
+}
+
+function Confirm-ShellSize($Barrier, [string]$Phase, [int]$Index, $Grid) {
+    $null = $Barrier.probe.Set()
+    $marker = Wait-ShellText "U3-SIZE-$Phase-$Index-\d+x\d+"
+    if ($marker -ne "U3-SIZE-$Phase-$Index-$($Grid.Size)") { throw "ConPTY client reported $marker instead of $($Grid.Size)." }
+    Write-Host "PowerShell confirmed $marker"
+}
+
+function Suspend-ShellResize($List, [string]$Session, $Grid, $Gate) {
+    $null = $Gate.Reset()
+    Resize-ShellWindow $List $Grid -20 -4
+    Wait-Preview 'live resize parked after the unlocked signal write' {
+        (Find-Preview "B9Row-$Session").Current.HelpText -match 'settled=false paused=true'
+    } | Out-Null
+}
+
+function Test-ShellInterruptedResize($List, $Workers, [string]$Session, [string]$Identity, [bool]$ClosePane) {
+    $action = if ($ClosePane) { 'B9Split' } else { 'B9Show' }
+    Invoke-PadAction $List.Window "$action-$Session"
+    $List = Wait-BackgroundList 1 $Session
+    $first = Assert-SessionBinding $List $Session $Workers[$Session] 2 $ClosePane
+    $null = Wait-ShellText $Identity -Prompt
+    $grid = Wait-ShellGrid $Session
+    $gate = [Threading.EventWaitHandle]::OpenExisting("Local\WT.U3.$($owner.Id).resize")
+    try {
+        Suspend-ShellResize $List $Session $grid $gate
+        if ($ClosePane) {
+            Invoke-SplitHeader Close $List.Window
+            $List = Wait-BackgroundList 0
+            if ($Workers[$Session].HasExited) { throw 'Pane close raced the in-flight resize worker.' }
+            $null = $gate.Set()
+            if (!$Workers[$Session].WaitForExit(12000)) { throw 'Deferred resize cleanup did not close PowerShell.' }
+            Write-Host 'Pane withdrawn mid-resize; worker released the deferred close.'
+            return $List
+        }
+        Close-BackgroundWindow $List $Workers
+        Reopen-BackgroundWindow
+        $List = Wait-BackgroundList 1
+        if ((Find-Preview "B9Show-$Session").Current.IsEnabled -or (Find-Preview "B9Split-$Session").Current.IsEnabled) {
+            throw 'A successor could overtake the submitted resize.'
+        }
+    } finally {
+        $null = $gate.Set()
+        $gate.Dispose()
+    }
+    Invoke-PadAction $List.Window "B9Split-$Session"
+    $List = Wait-BackgroundList 1 $Session
+    $second = Assert-SessionBinding $List $Session $Workers[$Session] 4 $true
+    if ($second.content -ne $first.content -or $second.leaf -eq $first.leaf) { throw 'Wrong retained shell after resize withdrawal.' }
+    $null = Wait-ShellText $Identity -Prompt
+    $null = Wait-ShellGrid $Session
+    Write-Host 'Window detached mid-resize; successor waited for the same session.'
+    Invoke-SplitHeader Close $List.Window
+    if (!$Workers[$Session].WaitForExit(12000)) { throw 'Interrupted-resize shell did not exit.' }
+    Wait-BackgroundList 0
+}
+
+function Test-PowerShellSession([ValidateSet('PowerShellReflow','PowerShellResizeClose','PowerShellResizeStop','PowerShellMultiTab','PowerShellRoundTrip','PowerShellWindowlessExit','PowerShellStop')][string]$Scenario) {
     $list = Wait-BackgroundList 0
     if ($Scenario -eq 'PowerShellMultiTab') {
         # Reopening this exact executable with a visible window creates a
@@ -82,7 +167,10 @@ function Test-PowerShellSession([ValidateSet('PowerShellMultiTab','PowerShellRou
     $workers = @{ $id = $child }
     $identity = 'U2-READY-' + $child.Id + '-' + ([guid]$id).ToString('D') + '-Workspace-65001'
     Write-Host "PowerShell owner=$($owner.Id) session=$id PID=$($child.Id)"
-    if ($Scenario -in 'PowerShellStop','PowerShellMultiTab') {
+    $reflow = $Scenario -eq 'PowerShellReflow'
+    if ($Scenario -in 'PowerShellResizeClose','PowerShellResizeStop') {
+        $list = Test-ShellInterruptedResize $list $workers $id $identity ($Scenario -eq 'PowerShellResizeStop')
+    } elseif ($Scenario -in 'PowerShellStop','PowerShellMultiTab') {
         Invoke-PadAction $list.Window 'B9Start'
         $list = Wait-BackgroundList 2
         $other = @($list.Rows.Keys | Where-Object { $_ -ne $id })[0]
@@ -128,9 +216,44 @@ function Test-PowerShellSession([ValidateSet('PowerShellMultiTab','PowerShellRou
             Invoke-PadAction $list.Window "B9Sample-$id"
             $receipt = Wait-ShellText 'U2-WAIT-H-40-[a-f0-9]{32}'
             $stamp = $receipt.Substring($receipt.Length - 32)
+            if ($reflow) {
+                $original = Wait-ShellGrid $id
+                Confirm-ShellSize $hidden H 1 $original
+                # Change the available space repeatedly while the first signal
+                # is still outstanding. Only the latest panel should follow it.
+                $gate = [Threading.EventWaitHandle]::OpenExisting("Local\WT.U3.$($owner.Id).resize")
+                try {
+                    Suspend-ShellResize $list $id $original $gate
+                    Resize-ShellWindow $list $original 10 2
+                    Resize-ShellWindow $list $original -6 -1
+                    Resize-ShellWindow $list $original -10 -2
+                } finally {
+                    $null = $gate.Set()
+                    $gate.Dispose()
+                }
+                $small = Wait-ShellGrid $id $original -1
+                if ($small.Signals -ne $original.Signals + 2) { throw "Intermediate sizes were signaled: $($small.Facts)" }
+                Confirm-ShellSize $hidden H 2 $small
+                Resize-ShellWindow $list $small 26 5
+                $normal = Wait-ShellGrid $id $small 1
+                Confirm-ShellSize $hidden H 3 $normal
+                $null = Wait-ShellText "U3-HISTORY-$stamp"
+                $null = Wait-ShellText "U3-LONG-w{90}中文-$stamp"
+            }
             Invoke-SplitHeader Hide $list.Window
             $list = Wait-BackgroundList 1 $id -Hidden
             if ((Find-Preview "B9Sample-$id") -or (Find-Preview "B9Show-$id")) { throw 'Input or second binding available while hidden.' }
+            if ($reflow) {
+                Resize-ShellWindow $list $normal -16 -3
+                $elapsed = $list.Rows[$id].Tick
+                Wait-Preview 'hidden layout has settled without a resize' {
+                    $row = (Find-Preview "B9Row-$id").Current
+                    if ($row.Name -match '已隐藏.+T\+(\d+)s' -and [int]$Matches[1] -gt $elapsed) {
+                        if (!$row.HelpText.Contains("grid=$($normal.Size) ") -or !$row.HelpText.Contains("signals=$($normal.Signals) ")) { throw 'A hidden pane resized its grid.' }
+                        return $true
+                    }
+                } | Out-Null
+            }
             Resume-ShellWork $hidden
             $list = Wait-BackgroundList 1 $id -Hidden
             Invoke-PadAction $list.Window "B9Restore-$id"
@@ -142,6 +265,15 @@ function Test-PowerShellSession([ValidateSet('PowerShellMultiTab','PowerShellRou
             Invoke-PadAction $list.Window "B9Sample-$id"
             $partial = [regex]::Escape("`$u2Text='中文'")
             $null = Wait-ShellText $partial
+            if ($reflow) {
+                $null = Wait-ShellText "U3-END-H-$($normal.Size)"
+                $restoredSize = Wait-ShellGrid $id $normal -1
+                Resize-ShellWindow $list $restoredSize 16 3
+                $editing = Wait-ShellGrid $id $restoredSize 1
+                $null = Wait-ShellText $partial
+                if ($editing.Cursor -ne 18) { throw "Wrong cursor column after reflow of unfinished Chinese input: $($editing.Cursor)" }
+                $null = Wait-ShellText "U3-LONG-w{90}中文-$stamp"
+            }
             Invoke-PadAction $list.Window "B9Detach-$id"
             $list = Wait-BackgroundList 1
             Invoke-PadAction $list.Window "B9Show-$id"
@@ -150,12 +282,24 @@ function Test-PowerShellSession([ValidateSet('PowerShellMultiTab','PowerShellRou
             $null = Wait-ShellText $partial
             Invoke-PadAction $list.Window "B9Sample-$id"
             $null = Wait-ShellText "U2-WAIT-W-41-$stamp"
+            if ($reflow) {
+                $wide = Wait-ShellGrid $id $editing 1
+                Confirm-ShellSize $zero W 1 $wide
+                $null = Wait-ShellText "U3-HISTORY-$stamp"
+                $null = Wait-ShellText "U3-LONG-w{90}中文-$stamp"
+            }
             $list = Reopen-BackgroundList $list $workers $zero
             Invoke-PadAction $list.Window "B9Split-$id"
             $list = Wait-BackgroundList 1 $id
             $last = Assert-SessionBinding $list $id $child 6 $true
             if ($last.content -ne $first.content -or $tab.content -ne $first.content -or $last.anchor -eq $first.anchor) { throw 'Reopen changed content or reused a stale anchor.' }
             $null = Wait-ShellText "U2-DONE-W-42-$stamp" -Prompt
+            if ($reflow) {
+                $null = Wait-ShellText "U3-END-W-$($wide.Size)"
+                $narrow = Wait-ShellGrid $id $wide -1
+                $null = Wait-ShellText "U3-HISTORY-$stamp"
+                $null = Wait-ShellText "U3-LONG-w{90}中文-$stamp"
+            }
             Write-Host 'Zero-window result and prompt verified; querying live variables.'
             Invoke-PadAction $list.Window "B9Sample-$id"
             $check = "U2-CHECK-中文-42-nested-$stamp"
@@ -163,6 +307,7 @@ function Test-PowerShellSession([ValidateSet('PowerShellMultiTab','PowerShellRou
             Write-Host 'Original runspace, cwd, Chinese input/output and zero-window work verified.'
             Invoke-PadAction $list.Window "B9Sample-$id"
             $null = Wait-ShellText "U2-WAIT-X-42-$stamp"
+            if ($reflow) { Confirm-ShellSize $finish X 1 $narrow }
             if ($Scenario -eq 'PowerShellWindowlessExit') { Close-BackgroundWindow $list $workers }
             Resume-ShellWork $finish
             if (!$child.WaitForExit(12000) -or $child.ExitCode -ne 37) { throw 'Expected exit 37 from the original PowerShell.' }

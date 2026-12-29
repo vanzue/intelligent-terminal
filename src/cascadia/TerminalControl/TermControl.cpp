@@ -434,6 +434,21 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             }
         });
 
+#ifdef WT_TEST_COLD_BIND
+        if (_testBinding && coldTrace().measurePanel)
+        {
+            _beginMeasuring(coldTrace().returning);
+            coldTrace().fitPanel = [](const Control::TermControl& control, PanelMeasurement& measurement) noexcept -> HRESULT {
+                try
+                {
+                    const auto self = get_self<TermControl>(control);
+                    RETURN_IF_FAILED(coldTrace().validate(self->_testBinding));
+                    return self->_fitPanel(measurement);
+                }
+                CATCH_RETURN()
+            };
+        }
+#endif
         // Get our dispatcher. This will get us the same dispatcher as
         // TermControl::Dispatcher().
         auto dispatcher = winrt::Windows::System::DispatcherQueue::GetForCurrentThread();
@@ -1556,6 +1571,42 @@ namespace winrt::Microsoft::Terminal::Control::implementation
         }
 #endif
         nativePanel->SetSwapChainHandle(swapChainHandle);
+    }
+
+    void TermControl::_beginMeasuring(const bool returning)
+    {
+        THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _contentState != ContentState::Prepared || _closing || _initializedTerminal || _measuredPresentation);
+        THROW_HR_IF(E_ILLEGAL_METHOD_CALL, !get_self<ControlCore>(_core)->IsRetained());
+        // Only the committed view's adapter can now start presentation. In
+        // particular LayoutUpdated must not call Create or a fixed-size bind.
+        _layoutUpdatedRevoker.revoke();
+        _measuredPresentation = returning ? InitializeReason::Rebind : InitializeReason::Cold;
+        Unloaded([weak = get_weak()](auto&&, auto&&) {
+            if (const auto self = weak.get(); self && !self->_IsClosing())
+            {
+                get_self<ControlCore>(self->_core)->InvalidateMeasurement();
+            }
+        });
+    }
+
+    HRESULT TermControl::_fitPanel(PanelMeasurement& measurement)
+    {
+        measurement = {};
+        RETURN_HR_IF(RPC_E_WRONG_THREAD, !Dispatcher().HasThreadAccess());
+        RETURN_HR_IF(RO_E_CLOSED, _IsClosing() || !_measuredPresentation || _contentState != ContentState::Prepared);
+        const auto panel = SwapChainPanel();
+        const auto scale = panel.CompositionScaleX();
+        RETURN_HR_IF(E_PENDING, !panel.IsLoaded() || scale != panel.CompositionScaleY());
+        const auto core = get_self<ControlCore>(_core);
+        const auto hr = core->MeasureViewport(static_cast<float>(panel.ActualWidth()), static_cast<float>(panel.ActualHeight()), scale, measurement);
+        if (hr != S_OK || _initializedTerminal)
+        {
+            return hr;
+        }
+        // Reread the panel inside the strict activation path. Never paint the
+        // previous grid if layout changed while the worker was running.
+        RETURN_HR_IF(RO_E_CLOSED, _IsClosing());
+        return _InitializeTerminal(*_measuredPresentation) ? S_OK : E_PENDING;
     }
 
     bool TermControl::_InitializeTerminal(const InitializeReason reason)
@@ -2744,14 +2795,25 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     void TermControl::_SwapChainSizeChanged(const winrt::Windows::Foundation::IInspectable& /*sender*/,
                                             const SizeChangedEventArgs& e)
     {
-        if (!_initializedTerminal || _IsClosing())
+        if (_IsClosing())
+        {
+            return;
+        }
+        if (_measuredPresentation)
+        {
+            get_self<ControlCore>(_core)->InvalidateMeasurement();
+        }
+        if (!_initializedTerminal)
         {
             return;
         }
 
-        const auto newSize = e.NewSize();
         _invalidateAgentContextMenu();
-        _core.SizeChanged(newSize.Width, newSize.Height);
+        if (!_measuredPresentation)
+        {
+            const auto newSize = e.NewSize();
+            _core.SizeChanged(newSize.Width, newSize.Height);
+        }
 
         if (_automationPeer)
         {
@@ -2791,7 +2853,14 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     {
         if (!_IsClosing())
         {
-            _core.ScaleChanged(sender.CompositionScaleX());
+            if (_measuredPresentation)
+            {
+                get_self<ControlCore>(_core)->InvalidateMeasurement();
+            }
+            else
+            {
+                _core.ScaleChanged(sender.CompositionScaleX());
+            }
         }
     }
 

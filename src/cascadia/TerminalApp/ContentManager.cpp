@@ -350,9 +350,11 @@ namespace winrt::TerminalApp::implementation
         }
         if (auto& managed = result.independent)
         {
-            const auto& view = _independent.at(sessionId).view;
+            const auto& slot = _independent.at(sessionId);
+            const auto& view = slot.view;
             managed->presentation = view.Pinned(now) ? view.phase : Presentation::Unbound;
             managed->generation = view.generation;
+            managed->resizing = !slot.resize.expired();
         }
         return result;
     }
@@ -609,6 +611,7 @@ namespace winrt::TerminalApp::implementation
     struct ContentManager::IndependentResize
     {
         winrt::com_ptr<IHeadlessResize> grid;
+        winrt::com_ptr<IMeasuredResize> measured;
         std::weak_ptr<IndependentWindow> destination;
         std::atomic<bool> withdrawn{};
         std::unique_ptr<IndependentCleanup> deferred;
@@ -621,7 +624,7 @@ namespace winrt::TerminalApp::implementation
             }
         }
 
-        static Windows::Foundation::IAsyncOperation<int32_t> Run(std::shared_ptr<IndependentResize> request, uint32_t columns, uint32_t rows)
+        static Windows::Foundation::IAsyncOperation<int32_t> Run(std::shared_ptr<IndependentResize> request, GridFit fit)
         {
             // A stored async result must not keep the slot busy after completion.
             const auto active = std::move(request);
@@ -631,7 +634,7 @@ namespace winrt::TerminalApp::implementation
             {
                 co_return RO_E_CLOSED;
             }
-            const auto hr = active->grid->ResizeGrid(columns, rows);
+            const auto hr = active->measured ? active->measured->ResizeMeasuredGrid(fit) : active->grid->ResizeGrid(fit.columns, fit.rows);
             co_return lost() ? RO_E_CLOSED : hr;
         }
     };
@@ -2296,6 +2299,11 @@ namespace winrt::TerminalApp::implementation
 
     Windows::Foundation::IAsyncOperation<int32_t> ContentManager::ResizeIndependent(const IndependentBinding& binding, const uint32_t columns, const uint32_t rows)
     {
+        return ResizeIndependent(binding, GridFit{ columns, rows });
+    }
+
+    Windows::Foundation::IAsyncOperation<int32_t> ContentManager::ResizeIndependent(const IndependentBinding& binding, const GridFit& fit)
+    {
         _CheckThread();
         auto request = std::make_shared<IndependentResize>();
         ControlInteractivity content{ nullptr };
@@ -2315,9 +2323,16 @@ namespace winrt::TerminalApp::implementation
         }
         bool readOnly{};
         THROW_HR_IF(RO_E_CLOSED, FAILED(_viewAccess(content, binding.sessionId, readOnly)) || readOnly);
-        request->grid = content.Core().as<IHeadlessResize>();
+        if (fit.ticket == winrt::guid{})
+        {
+            request->grid = content.Core().as<IHeadlessResize>();
+        }
+        else
+        {
+            request->measured = content.Core().as<IMeasuredResize>();
+        }
         THROW_HR_IF(RO_E_CLOSED, _admission != Admission::Open || request->withdrawn.load());
-        return IndependentResize::Run(std::move(request), columns, rows);
+        return IndependentResize::Run(std::move(request), fit);
     }
 
     HRESULT ContentManager::DetachIndependent(const IndependentBinding& binding) noexcept
@@ -2330,7 +2345,14 @@ namespace winrt::TerminalApp::implementation
         {
             return S_FALSE;
         }
-        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), !it->second.resize.expired());
+        if (const auto resize = it->second.resize.lock())
+        {
+            // The fixed B4 probe has no revocable measurement. A measured
+            // panel may leave immediately: Detach invalidates its ticket, and
+            // Claim still fences the next view until the worker releases it.
+            RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_BUSY), !resize->measured);
+            resize->withdrawn.store(true);
+        }
         it->second.view.Unbind();
         return S_OK;
     }

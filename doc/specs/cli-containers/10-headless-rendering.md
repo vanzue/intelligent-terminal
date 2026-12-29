@@ -345,6 +345,40 @@ The client acknowledgement is a test oracle, not a requirement that arbitrary
 applications implement a handshake. The probe does not enable live resizing
 or input in the normal application.
 
+### U3: live viewport sizing
+
+The opt-in shell uses the same [owner lease](08-system-architecture.md#resize-lifetime)
+and terminal resize as B4. An installed view can also resize without throwing
+away its control, focus, Atlas engine or binding. The stages are distinct:
+
+1. **Measure on the dispatcher.** After commit, let the borrowed control fill
+   its pane. Read the [SwapChainPanel](../../../src/cascadia/TerminalControl/TermControl.cpp)
+   after padding, scrollbar and header layout. Round each DIP extent times
+   the composition scale to physical pixels. Resolve the same font as Atlas
+   and take only whole cells. A cold measurement does not publish an engine.
+   A zero, sub-cell or unloaded panel must not shrink the shell. Hide,
+   inactive tabs, minimization and detach retain the last submitted size.
+2. **Apply one measurement.** A pixel-only change updates the target, not
+   ConPTY. A cell change creates a single-use [ticket](../../../src/cascadia/TerminalControl/HeadlessResize.h).
+   Only its dimensions travel with the ticket. A later measurement, size or
+   scale notification, unload or detach revokes that proposal. After one
+   in-flight resize, read the current panel again instead of draining a queue
+   of stale rectangles. No UI object is needed by the worker.
+3. **Reflow and submit.** Under the terminal lock, validate the ticket, run
+   `UserResize` with the existing peak reservation and update the mounted
+   engine's pixel extent. Drop the lock before signaling ConPTY. During the
+   unlocked handoff an already interactive view shares the ordered, bounded
+   deferred reply batch for typed input and focus reports. The cold path
+   still rejects input. A failed handoff is not repaired by a second resize.
+4. **Qualify the result.** First activation remeasures and still requires the
+   exact retained grid. Only a successful post-panel `Present1` with matching
+   target pixels and viewport cells qualifies the interactive frame. No
+   manual terminal text or pixels are sampled. The [shell test](12-validation-and-proof.md#u3-measured-powershell-viewport)
+   separately reads the client's own `WindowWidth` and `WindowHeight`.
+
+The sealed result uses the recorded grid's dimensions and wrap flags. It is
+never reflowed to fit the text viewer, even after a windowless exit.
+
 ### B6: gestures belong to a view
 
 Keep the grid's actual scroll position and VT mouse modes across detach, but
