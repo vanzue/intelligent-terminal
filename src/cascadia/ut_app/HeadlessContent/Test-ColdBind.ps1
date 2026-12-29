@@ -174,7 +174,7 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
                 $config.profiles.list[0].shellIntegrationEnabled = $false
                 $config.profiles.list[0].historySize = 1024
             }
-            $config.profiles.list[0].name = if ($shellLab) { 'U3 · PowerShell 使用说明' } elseif ($shelf) { 'B9 · 后台终端' } else { 'B8 · 使用说明' }
+            $config.profiles.list[0].name = if ($shellLab) { 'U4 · PowerShell 使用说明' } elseif ($shelf) { 'B9 · 后台终端' } else { 'B8 · 使用说明' }
             $guide = if ($shellLab) { 'powershell-guide' } elseif ($shelf) { 'background-guide' } else { 'guide' }
             $config.profiles.list[0].commandline = '"{0}\ColdBindPad.exe" {1}' -f $layout, $guide
             $config.profiles.list[0].startingDirectory = $layout
@@ -185,7 +185,7 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
             if (!$StageOnly) { Start-Process -FilePath $exe -WorkingDirectory $layout }
             $keep = $true
             if ($PowerShell) {
-                Write-Host "U3: $exe"
+                Write-Host "U4: $exe"
                 Write-Host 'This is a real local PowerShell. Reopen this exact executable to resume. Sessions have a 15-minute limit.'
             } elseif ($Background) {
                 Write-Host "B9: $exe"

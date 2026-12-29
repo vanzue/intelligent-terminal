@@ -63,6 +63,12 @@ namespace winrt::TerminalApp::implementation
         if (!header)
         {
             header = _paneHeaderTemplate.LoadContent().as<Controls::Grid>();
+#ifdef WT_TEST_COLD_BIND
+            if (pane->_content.try_as<IIndependentPane>())
+            {
+                get_self<IndependentPaneContent>(pane->_content)->AddHeaderAction(header);
+            }
+#endif
             const auto weak = get_weak();
             header.FindName(L"PaneHeaderDragHandle").as<Controls::Grid>().PointerPressed([weak, id](auto&&, const Input::PointerRoutedEventArgs& args) {
                 if (const auto tab = weak.get())

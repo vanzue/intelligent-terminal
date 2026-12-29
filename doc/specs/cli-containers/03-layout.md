@@ -54,6 +54,23 @@ A fresh lookup of `2` after approval is **not** revalidation.
   fallback to the current window. Keep the committed binding distinct from
   a later location snapshot.
 
+### Selected leaf in the PowerShell lab
+
+[U4](12-validation-and-proof.md#u4-native-entry-and-detach) admits a right
+split beside the selected ordinary terminal in a visible non-zoomed tree.
+Exclude hidden panes, agents including stashed helpers, group retention,
+content transfers and trees that already have an independent leaf. This
+is placement beside ordinary terminals, not adoption of those connections.
+
+[Capture](../../../src/cascadia/TerminalApp/IndependentSplit.h) records the
+tab and selected anchor, a preorder sequence of weak pane identities, branch
+orientations and ratios, and every terminal's layout, content and connection
+identity. Recheck those facts at delivery. Measure the selected pane, not the
+whole tab. After staging, the only permitted difference is the selected leaf
+becoming a vertical split with the original terminal first and the new host
+second. If verification fails, remove only that host. Do not reconstruct the
+other terminals or fall back to the newly focused pane.
+
 ## Proposed operations
 
 | Operation | Contract |

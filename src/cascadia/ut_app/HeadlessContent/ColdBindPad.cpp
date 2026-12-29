@@ -38,12 +38,14 @@ int wmain(int argc, wchar_t** argv)
     }
     if (shellGuide)
     {
-        SetConsoleTitleW(L"U3 · PowerShell 使用说明");
-        print(output, L"\r\n  U3  /  后台 PowerShell 7 · 自适应尺寸\r\n\r\n"
-                      L"  1   点击「新建 PowerShell」，选「分屏打开」或「打开」。\r\n"
+        SetConsoleTitleW(L"U4 · PowerShell 使用说明");
+        print(output, L"\r\n  U4  /  PowerShell 7 · 前台启动与后台运行\r\n\r\n"
+                      L"  1   点标签栏「＋」直接打开 PowerShell，或按住 Alt 点「＋」分屏启动。\r\n"
+                      L"      点「新建 PowerShell」只在后台启动。选中目标窗格，再点「分屏打开」。\r\n"
                       L"  2   输入 $x = 42 并回车。调整窗口大小，观察上方的列数和行数。\r\n"
                       L"      输入 [Console]::WindowWidth 核对宽度，再试试隐藏和恢复。\r\n"
-                      L"  3   点「回到后台」，换一个位置打开后输入  $PID; $x  核对状态。\r\n"
+                      L"  3   在窗格标题栏、标签右键菜单或会话行点「回到后台」。\r\n"
+                      L"      换一个位置打开后输入  $PID; $x  核对状态。一次可显示一个会话。\r\n"
                       L"  4   关闭窗口会先解绑。再运行同一个入口，找回原来的会话。\r\n\r\n"
                       L"  输入 exit 后可查看末屏。关闭窗格或标签会终止对应会话。\r\n"
                       L"  这是本机真实的 PowerShell，不是沙箱。初始目录为本版的 Workspace。\r\n"

@@ -395,6 +395,9 @@ namespace winrt::TerminalApp::implementation
         winrt::Windows::UI::Xaml::Controls::Canvas _paneMap{ nullptr };
         winrt::Windows::UI::Xaml::DataTemplate _paneHeaderTemplate{ nullptr };
         std::function<PaneActivity(const winrt::Microsoft::Terminal::Control::TermControl&)> _resolvePaneActivity;
+#ifdef WT_TEST_COLD_BIND
+        winrt::Windows::UI::Xaml::Controls::MenuFlyoutItem _independentDetachItem{ nullptr };
+#endif
         winrt::Windows::UI::Xaml::Controls::MenuFlyoutItem _hideRunningItem{ nullptr };
         winrt::Windows::UI::Xaml::Controls::MenuFlyoutSubItem _restorePanesItem{ nullptr };
         bool _changingPaneVisibility{};

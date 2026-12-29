@@ -25,6 +25,7 @@ namespace winrt::TerminalApp::implementation
         Windows::UI::Xaml::Controls::Grid root;
         hstring title{ L"Cold bind" };
         Windows::Foundation::Size minimum{};
+        std::function<void()> requestDetach;
 
         Windows::UI::Xaml::FrameworkElement GetRoot() const { return root; }
         Windows::Foundation::Size MinimumSize() const { return minimum; }
@@ -56,11 +57,64 @@ namespace winrt::TerminalApp::implementation
 
         bool Closed() const noexcept { return _closed; }
 
+        // These commands belong to this leaf, not to whichever pane obtains
+        // focus before a queued click is delivered. No new terminal action is
+        // exposed to ordinary tabs or the protocol.
+        void AddHeaderAction(const Windows::UI::Xaml::Controls::Grid& header)
+        {
+            using namespace Windows::UI::Xaml;
+            if (!requestDetach)
+            {
+                return;
+            }
+            const Controls::ColumnDefinition column;
+            column.Width({ 1, GridUnitType::Auto });
+            header.ColumnDefinitions().Append(column);
+            Controls::Grid::SetColumn(header.FindName(L"PaneHeaderClose").as<Controls::Button>(), 3);
+            const Controls::Button button;
+            button.Content(box_value(L"回到后台"));
+            button.Padding({ 5, 0, 5, 0 });
+            button.MinHeight(0);
+            button.Height(26);
+            button.FontSize(12);
+            button.AllowFocusOnInteraction(false);
+            button.IsTabStop(false);
+            Automation::AutomationProperties::SetAutomationId(button, L"PaneHeaderDetach");
+            Automation::AutomationProperties::SetName(button, L"回到后台: " + title);
+            button.Click([weak = get_weak()](auto&&, auto&&) {
+                if (const auto self = weak.get(); self && self->requestDetach)
+                {
+                    self->requestDetach();
+                }
+            });
+            Controls::Grid::SetColumn(button, 2);
+            header.Children().Append(button);
+        }
+
+        Windows::UI::Xaml::Controls::MenuFlyoutItem TabAction()
+        {
+            if (!requestDetach)
+            {
+                return nullptr;
+            }
+            const Windows::UI::Xaml::Controls::MenuFlyoutItem item;
+            item.Text(L"回到后台");
+            Windows::UI::Xaml::Automation::AutomationProperties::SetAutomationId(item, L"TabDetach");
+            item.Click([weak = get_weak()](auto&&, auto&&) {
+                if (const auto self = weak.get(); self && self->requestDetach)
+                {
+                    self->requestDetach();
+                }
+            });
+            return item;
+        }
+
         // Detach and rollback disarm close before removing any XAML. A normal
         // Hide never reaches this path: it keeps both control and binding.
         void Disarm() noexcept
         {
             _closeBinding = {};
+            requestDetach = {};
             _view = {};
         }
 

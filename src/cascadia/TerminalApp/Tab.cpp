@@ -2624,6 +2624,22 @@ namespace winrt::TerminalApp::implementation
             {
                 tab->_UpdateMenuItemStates();
                 tab->_UpdatePaneMenu();
+#ifdef WT_TEST_COLD_BIND
+                // A split leaf may become the sole root after its siblings
+                // close. Never offer tab-wide detach on a mixed tree.
+                if (!tab->_independentDetachItem && tab->_rootPane)
+                {
+                    const auto content = tab->_rootPane->GetContent();
+                    if (content && content.try_as<IIndependentPane>())
+                    {
+                        if (const auto item = get_self<IndependentPaneContent>(content)->TabAction())
+                        {
+                            tab->_independentDetachItem = item;
+                            tab->_contextMenuFlyout.Items().InsertAt(0, item);
+                        }
+                    }
+                }
+#endif
                 tab->_ApplyContextMenuItemStates(tab->_contextMenuFlyout.Items());
             }
         });
@@ -2666,6 +2682,12 @@ namespace winrt::TerminalApp::implementation
 
     bool Tab::_IsCollapsedContextMenuItemAllowed(const Controls::MenuFlyoutItemBase& item) const
     {
+#ifdef WT_TEST_COLD_BIND
+        if (item == _independentDetachItem)
+        {
+            return true;
+        }
+#endif
         return item == _hideRunningItem || item == _restorePanesItem ||
                item == _chooseColorMenuItem || item == _duplicateTabMenuItem ||
                item == _splitTabMenuItem || item == _exportTabMenuItem ||

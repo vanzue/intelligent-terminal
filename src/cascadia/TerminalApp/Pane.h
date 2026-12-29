@@ -36,6 +36,9 @@ namespace TerminalAppLocalTests
 namespace winrt::TerminalApp::implementation
 {
     struct Tab;
+#ifdef WT_TEST_COLD_BIND
+    struct IndependentSplit;
+#endif
 }
 
 enum class Borders : int
@@ -518,5 +521,8 @@ private:
     };
 
     friend struct winrt::TerminalApp::implementation::Tab;
+#ifdef WT_TEST_COLD_BIND
+    friend struct winrt::TerminalApp::implementation::IndependentSplit;
+#endif
     friend class ::TerminalAppLocalTests::TabTests;
 };

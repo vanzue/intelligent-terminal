@@ -1736,7 +1736,7 @@ termination, arbitrary shell adoption or the G2/G3 gates.
 its bundled PSReadLine. Each layout starts with a static guide, not a shell.
 The [workload](01-launch.md#separate-fixed-powershell-workload-u2) starts only
 on **新建 PowerShell**. It uses the U1 owner, grid, binding and split adapter,
-not a second execution manager. The [hands-on directory](README.md#try-the-u3-powershell-session)
+not a second execution manager. The [hands-on directory](README.md#try-the-u4-powershell-session)
 is never the test target.
 
 ```powershell
@@ -1872,3 +1872,50 @@ qualify other applications or a production resource limit.
 | Frame | `ColdBindTrace.h` `beaddc2bb`, `AtlasEngine.r.cpp` `080d24260` |
 | Shell | `ColdBindBackground.h` `0ce606531`, `ColdBindManual.h` `898abd5de`, `ColdBindPad.cpp` `ee086bfc8`, `ColdBindPowerShell.h` `a7bd49b42`, `ColdBindShellView.h` `e228262bc` |
 | Tests | `ControlCoreTests.cpp` `c29a4e7ef`, `ColdBindShellSmoke.ps1` `a0ca53f59`, `HeadlessContentTests.cpp` `c7099defb`, `Test-ColdBind.ps1` `3f7129d8b`, `Test-HeadlessPreview.ps1` `c0147cb9f` |
+
+### U4 native entry and detach
+
+The [foreground case](../../../src/cascadia/ut_app/HeadlessContent/ColdBindForegroundSmoke.ps1)
+runs first in `Test-ColdBind.ps1 -PowerShellSmoke`. It uses a new disposable
+layout and only the owning process's controls. No global keyboard or pointer
+injection, user clipboard, existing shell or installed package is involved.
+
+1. Invoke the visible native **+**, not a synthetic CLI command or the list's
+   Start/Show actions. Require exactly one foreground PowerShell with its own
+   startup signal, PID, session, directory and prompt. A second foreground
+   request must neither take the binding nor start a guide. Open the actual
+   tab menu via a smoke-only button and invoke **回到后台**. In particular this
+   item must work on the collapsed vertical rail, where other menu items can
+   be restricted. The production tab menu has no new action.
+2. Hand off `-w 0 split-pane -H` with no command line to the same executable.
+   Both ordinary leaves run the fixed guide. Hold a split request after it
+   captures the upper leaf; select the lower one via its native header and
+   release. The stale request must leave the two original guides, no binding
+   and no new process. Neither a different anchor nor a new tab is a fallback.
+3. Attach beside the lower guide, hide and restore via the real pane tree,
+   then detach via the shell's native header. Attach beside the upper guide.
+   Check the recorded anchor, three leaves, same content, fresh binding and
+   matching grid at both placements. Close only the shell via its header.
+   Both ordinary guides must survive, with two headers and no shell row.
+
+On ARM64 Debug the native compact button opened PID 28408 in owner 63824.
+The tab and two successive [selected-leaf placements](03-layout.md#selected-leaf-in-the-powershell-lab)
+used binding generations 2, 4 and 6 with content 2. The viewport changed
+from 132 × 28 to 66 × 11. Moving to the other 66 × 11 split did not submit
+a redundant resize. All eight shell cases passed in this layout. Physical
+Alt-click and IME composition remain manual checks. The fixed workload is
+managed from launch; there is no retrofit of a live unmanaged console.
+
+An earlier burst run reported five signals instead of four. `SetWindowPos`
+had returned before XAML presented its last layout to the control. The driver
+now observes the actual final control rectangle **while the first handoff is
+still parked**, requires exactly one new signal at that barrier and exactly
+one more after release. It does not relax the expected count or sleep to
+infer layout completion.
+
+| U4 component | Source blobs over U3 |
+| --- | --- |
+| Layout | `IndependentPaneContent.h` `41c1d46e5`, `IndependentSplit.h` `89bdfdfa3`, `Pane.h` `68b6a9dba` |
+| Native actions | `Tab.PaneChrome.cpp` `91777be78`, `Tab.cpp` `879501b3d`, `Tab.h` `2cdf0c69b`, `TerminalPage.cpp` `7dbfec6f4`, `TerminalPage.h` `7735ef793` |
+| Shell | `ColdBindBackground.h` `dc2b2045d`, `ColdBindManual.h` `9b2675a38`, `ColdBindPad.cpp` `d8b9fc609` |
+| Tests | `ColdBindShellSmoke.ps1` `060a2fab3`, `ColdBindForegroundSmoke.ps1` `47aa9bdd5`, `Test-ColdBind.ps1` `db38052d3`, `Test-HeadlessPreview.ps1` `f35588e80` |

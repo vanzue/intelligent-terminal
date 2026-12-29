@@ -174,7 +174,7 @@ namespace winrt::TerminalApp::implementation
                    !page._mutatingTabCollections && !page._removing && !page._rearranging && !page._receivingContentTransfer;
         }
 
-        void attach(TerminalPage& page, const hstring& title = L"B8 · 输入练习", const hstring& automationId = L"B8Pad", const std::optional<IndependentSplit>& split = std::nullopt)
+        void attach(TerminalPage& page, const hstring& title = L"B8 · 输入练习", const hstring& automationId = L"B8Pad", const std::optional<IndependentSplit>& split = std::nullopt, std::function<void()> requestDetach = {})
         {
             THROW_HR_IF(E_UNEXPECTED, host.binding.generation || host.view || host.trace.atlas.load() || !canAttach(page));
             host.hwnd = *page._hostingHwnd;
@@ -193,6 +193,7 @@ namespace winrt::TerminalApp::implementation
             const auto pixels = Control::GetProposedDimensions(core.Settings(), dpi, flexible ? 32 : columns, flexible ? 6 : rows);
             host.leaf = make_self<Leaf>();
             host.leaf->title = title;
+            host.leaf->requestDetach = std::move(requestDetach);
             host.target = { witness, witness->Revision(), split ? split->tabId : guid{ ::Microsoft::Console::Utils::CreateGuid() }, host.leaf->id };
             if (split)
             {
@@ -234,6 +235,10 @@ namespace winrt::TerminalApp::implementation
             }
             host.view.OwningHwnd(reinterpret_cast<uint64_t>(host.hwnd));
             Automation::SetAutomationId(host.view, automationId);
+            if (flexible)
+            {
+                Automation::SetName(host.view, title);
+            }
             host.leaf->Mount(host.view, [weak = owner->get_weak(), binding = host.binding] {
                 if (const auto manager = weak.get())
                 {

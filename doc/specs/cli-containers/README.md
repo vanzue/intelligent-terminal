@@ -44,9 +44,11 @@ provides a separate hands-on Debug fixture for that manual check.
 with no visible windows. [U1](12-validation-and-proof.md#u1-one-terminal-in-a-split-or-a-tab)
 places one of those same pads in a real split or a new tab. [U2](12-validation-and-proof.md#u2-real-powershell-session)
 uses the same runtime and presentation path with a real local PowerShell 7.
-[U3](#try-the-u3-powershell-session) fits that shell to the available panel,
-including after a window resize or a move from a split to a tab. These tests
-do not enable a public Attach button, general launch or external input.
+[U3](12-validation-and-proof.md#u3-measured-powershell-viewport) fits that shell
+to the available panel. [U4](#try-the-u4-powershell-session) starts a managed
+shell directly from the tab bar and places it beside a selected ordinary
+leaf. These tests do not enable a public Attach button, general launch or
+external input.
 Production resource limits remain open.
 
 **A terminal is independent of its presentation.** Start a shell, a build or
@@ -76,7 +78,7 @@ Start with [the terminal and its view](attachable-terminals.md) and
 [agent interaction and scheduling](00-agent-interaction.md). A user showing
 or hiding a worker must not change who receives its result or wake the model.
 
-## Try the U3 PowerShell session
+## Try the U4 PowerShell session
 
 **This is a real local shell, not the B9 text pad or a sandbox.** Use only
 short experiments. The lab stops each session after 15 minutes, allows up to
@@ -93,18 +95,20 @@ $exe = & $probe -PowerShell -StageOnly # add -SkipBuild if binaries are current
 & $exe
 ```
 
-1. Choose **新建 PowerShell**. The new shell starts in this layout's `Workspace`
-   directory without opening a view. **打开** opens a new tab regardless of
-   the number of other tabs. **分屏打开** uses the selected ordinary single-pane
-   tab, not the first guide. Enlarge the window if the split cannot fit.
+1. In the **PowerShell lab only**, click the native **+** for a new foreground
+   shell or **Alt + click** it for a split beside the selected ordinary pane.
+   Alternatively choose **新建 PowerShell** to start in `Workspace` without
+   opening a view. **打开** places a background shell in a new tab; **分屏打开**
+   uses the selected leaf of a visible, non-kept ordinary terminal tree.
    If a different shell already has a view (even a hidden one), choose
-   **回到后台** on that row before switching.
+   **回到后台** on that row before switching. The + button will not replace it.
 2. Run `$x = 42; $PID`. Resize the window and compare the row's **columns × rows**
    with `"$([Console]::WindowWidth) × $([Console]::WindowHeight)"`. Leave
    `$s = '中文'` unsubmitted. Hide via the pane header, resize the window and
-   choose **恢复**. Choose **回到后台**, open the same row in the other placement,
-   then press Enter and run `$s; $PID; $x`. Hiding or detaching does not shrink
-   the application to zero cells.
+   choose **恢复**. Choose **回到后台** from the shell's pane header, its
+   single-pane tab's context menu or the session row. Open the same row in
+   the other placement, then press Enter and run `$s; $PID; $x`. Hiding or
+   detaching does not shrink the application to zero cells.
 3. Run `Start-Sleep 10; $x++; $x` and close the **window** with X. Reopen
    **the same executable** with `& $exe`. Run `$PID; $x` in the same row:
    expect the original PID and 43. Rerunning the staging script creates
@@ -114,6 +118,9 @@ $exe = & $probe -PowerShell -StageOnly # add -SkipBuild if binaries are current
    release it. The screen is not a restart prompt or complete scrollback.
    Closing the **pane or tab** or confirming **终止** requests close instead.
 
+The foreground and background paths start the same fixed PowerShell. The
+ordinary profile menu, startup, shortcuts and command-line `new-tab` are not
+alternate entry points for the lab; the default ordinary tab is a guide.
 The experiment skips user profiles and PSReadLine history saving. It does
 not persist live sessions across owner exit. Stop all sessions before
 removing the layout; keep any files you created in `Workspace`. The

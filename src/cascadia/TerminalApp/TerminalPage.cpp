@@ -786,7 +786,7 @@ namespace winrt::TerminalApp::implementation
                         TraceLoggingKeyword(MICROSOFT_KEYWORD_MEASURES),
                         TelemetryPrivacyDataTag(PDT_ProductAndServiceUsage));
 
-                    page->_OpenNewTerminalViaDropdown(NewTerminalArgs());
+                    page->_OpenNewTerminalViaDropdown(NewTerminalArgs(), true);
                 }
             });
             button.Drop([weakThis](const auto& sender, const auto& args) {
@@ -798,6 +798,13 @@ namespace winrt::TerminalApp::implementation
         };
         registerNewTabButton(_horizontalNewTabButton);
         registerNewTabButton(_verticalNewTabButton);
+#ifdef WT_TEST_COLD_BIND
+        if (const auto lab = ColdBindHost::Background::current.lock(); lab && lab->powerShell && lab->smoke)
+        {
+            ColdBindHost::Automation::SetAutomationId(_horizontalNewTabButton, L"U4NewTabHorizontal");
+            ColdBindHost::Automation::SetAutomationId(_verticalNewTabButton, L"U4NewTabVertical");
+        }
+#endif
         _tabView.SelectionChanged({ this, &TerminalPage::_OnTabSelectionChanged });
         _tabView.TabCloseRequested({ this, &TerminalPage::_OnTabCloseRequested });
         _tabView.TabItemsChanged({ this, &TerminalPage::_OnTabItemsChanged });
@@ -1049,7 +1056,7 @@ namespace winrt::TerminalApp::implementation
         _tabStrip.CompactNewTabRequested([weakThis{ get_weak() }](auto&&, auto&&) {
             if (const auto page = weakThis.get(); page && page->_isVerticalLayout && !page->_changingTabLayout)
             {
-                page->_OpenNewTerminalViaDropdown(NewTerminalArgs());
+                page->_OpenNewTerminalViaDropdown(NewTerminalArgs(), true);
             }
         });
         _tabStrip.CompactNewTabMenuRequested([weakThis{ get_weak() }](auto&&, const auto& anchor) {
@@ -9561,7 +9568,7 @@ namespace winrt::TerminalApp::implementation
         _newTabButton.Flyout().ShowAt(_newTabButton);
     }
 
-    void TerminalPage::_OpenNewTerminalViaDropdown(const NewTerminalArgs newTerminalArgs)
+    void TerminalPage::_OpenNewTerminalViaDropdown(const NewTerminalArgs newTerminalArgs, [[maybe_unused]] const bool fromNewTabButton)
     {
         // if alt is pressed, open a pane
         const auto window = CoreWindow::GetForCurrentThread();
@@ -9591,6 +9598,14 @@ namespace winrt::TerminalApp::implementation
 
         const auto dispatchToElevatedWindow = ctrlPressed && !IsRunningElevated();
 
+#ifdef WT_TEST_COLD_BIND
+        // Only the two native '+' handlers request a foreground lab shell.
+        // Never reinterpret a profile, dropped path, startup action or command.
+        if (fromNewTabButton && !shiftPressed && !ctrlPressed && !debugTap && ColdBindHost::Background::newTabButton(*this, altPressed))
+        {
+            return;
+        }
+#endif
         _OpenNewTerminalViaDropdown(newTerminalArgs, altPressed, shiftPressed, dispatchToElevatedWindow, debugTap);
     }
 

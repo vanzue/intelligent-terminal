@@ -217,6 +217,10 @@ this does not make the retained shell a legacy pane or a new COM endpoint.
 measurement ticket. The GUI determines available cells and validates the
 frame; the owner serializes reflow and signal submission. A detached session
 can still have a pending resize. No window object crosses that boundary.
+[U4](08-system-architecture.md#foreground-entry-without-a-second-launch-path)
+lets native GUI actions ask for that same lifecycle from the start. An
+existing unmanaged connection does not acquire independent ownership merely
+because it sits next to a managed one.
 
 ## Migration and exit tests
 

@@ -152,8 +152,10 @@ window close, natural EOF and a recoverable presentation error.
 ### The first shared split adapter
 
 The [U1 adapter](../../../src/cascadia/TerminalApp/IndependentSplit.h) is
-compiled into the instrumented host only. It accepts one ordinary visible
-terminal as the sole anchor of a non-kept tab. Selection captures the tab,
+compiled into the instrumented host only. For a fixed pad it accepts one
+ordinary visible terminal as the sole anchor of a non-kept tab. U4 allows
+the [selected leaf of an ordinary tree](03-layout.md#selected-leaf-in-the-powershell-lab)
+for the PowerShell workload. Selection captures the tab,
 layout content key, runtime content ID, session GUID and a weak reference to
 the original connection. The owner also checks its registration sequence at
 claim and commit: even reusing the same GUID on restart does not match.
@@ -173,6 +175,22 @@ the promoted content rather than caching its old Pane pointer. Explicit pane
 close consumes the exact binding generation. Detach disarms close first and
 keeps the terminal. Group retention, duplicate, drag transfer and further
 ordinary splits of the mixed tab are not supported in this profile.
+
+### Foreground entry without a second launch path
+
+The [native + handlers](../../../src/cascadia/TerminalApp/TerminalPage.cpp)
+can opt into the fixed workload only in the PowerShell lab. This is an
+explicit UI request, not an interpretation of profile data or a command
+line. Recheck reachability, quota, the window and any split selection before
+starting. Publish one managed record first, then request the ordinary layout
+and binding transaction for that record. Failure to present a launched
+shell leaves it in the list; retries are attaches, not new executions.
+
+The shell's native pane header and single-leaf tab menu submit the same
+request as the row. They capture the exact display and binding generation,
+not the selection at delivery. Disarm the callback before teardown. Hide,
+Detach and Close remain three distinct actions. These commands do not adopt
+an arbitrary existing terminal or change a normal profile's close policy.
 
 ### Three different retention rules
 

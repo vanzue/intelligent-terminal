@@ -3,7 +3,9 @@
 
 # Dot-sourced only by the isolated PowerShell smoke driver. All input is a
 # sequence of fixed actions on a fresh layout. No global keyboard or clipboard.
-function Get-ShellRoot($List, [string]$Session) {
+. "$PSScriptRoot\ColdBindForegroundSmoke.ps1"
+
+function Get-ShellRoot($List, [string]$Session, [switch]$Foreground) {
     Assert-Owner
     $process = Get-Process -Id $List.Rows[$Session].Client
     $null = $process.Handle # hold the original process across waits, even on exit
@@ -14,8 +16,8 @@ function Get-ShellRoot($List, [string]$Session) {
     }
     $shellRoots.Add($process)
     $started = 'Local\WT.U2.' + ([guid]$Session).ToString('D') + '.started'
-    Wait-Preview 'PowerShell code executing before first attach' {
-        if ($process.HasExited -or (Find-Preview 'U2Shell')) { throw 'Expected a running shell without a view.' }
+    Wait-Preview 'PowerShell code executing in the original runspace' {
+        if ($process.HasExited -or [bool](Find-Preview 'U2Shell') -ne $Foreground.IsPresent) { throw 'Unexpected shell presentation at startup.' }
         $signal = $null
         if ([Threading.EventWaitHandle]::TryOpenExisting($started, [ref]$signal)) {
             try { $signal.WaitOne(0) } finally { $signal.Dispose() }
@@ -77,7 +79,7 @@ function Wait-ShellGrid([string]$Session, $Previous = $null, [int]$Direction = 0
         if (!$rect -or [Math]::Abs($rect.Width - $w) -gt 2 -or [Math]::Abs($rect.Height - $h) -gt 2) { return }
         if ($cols -ne [Math]::Floor($w / $cw) -or $rows -ne [Math]::Floor($h / $ch) -or $x -ge $cols -or $y -ge $rows) { throw "Panel and grid disagree: $facts" }
         if ($Previous -and $signals -le $Previous.Signals) { throw 'Changed cells without a ConPTY signal.' }
-        [pscustomobject]@{ Size = "${cols}x$rows"; Columns = $cols; Rows = $rows; CellWidth = $cw; CellHeight = $ch; Cursor = $x; Signals = $signals; Facts = $facts }
+        [pscustomobject]@{ Size = "${cols}x$rows"; Columns = $cols; Rows = $rows; Width = $w; Height = $h; CellWidth = $cw; CellHeight = $ch; Cursor = $x; Signals = $signals; Facts = $facts }
     }
     Write-Host "U3 frame $($grid.Facts)"
     return $grid
@@ -227,6 +229,16 @@ function Test-PowerShellSession([ValidateSet('PowerShellReflow','PowerShellResiz
                     Resize-ShellWindow $list $original 10 2
                     Resize-ShellWindow $list $original -6 -1
                     Resize-ShellWindow $list $original -10 -2
+                    # SetWindowPos returning is not a XAML layout barrier. Wait
+                    # for the final half-width panel before releasing the worker.
+                    Wait-Preview 'last burst geometry while the first signal is parked' {
+                        $rect = (Find-Preview 'U2Shell').Current.BoundingRectangle
+                        if (!$rect -or [Math]::Abs($rect.Width - ($original.Width - 13 * $original.CellWidth)) -gt 2 -or
+                            [Math]::Abs($rect.Height - ($original.Height - 5 * $original.CellHeight)) -gt 2) { return }
+                        $facts = (Find-Preview "B9Row-$id").Current.HelpText
+                        if (!$facts.Contains("signals=$($original.Signals + 1) settled=false paused=true")) { throw "Burst overtook the first signal: $facts" }
+                        return $true
+                    } | Out-Null
                 } finally {
                     $null = $gate.Set()
                     $gate.Dispose()

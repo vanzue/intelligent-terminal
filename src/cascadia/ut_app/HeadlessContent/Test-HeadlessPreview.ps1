@@ -726,7 +726,7 @@ function Wait-BackgroundList([int]$Count, [string]$Visible = '', [switch]$Hidden
         $heading = (Find-Preview 'B9Status').Current.Name
         if (!$heading) { return }
         if ($heading -match '失败|终端未就绪') { throw $heading }
-        if ($shellLab -and !$heading.StartsWith('U3')) { throw 'Expected the isolated PowerShell controller.' }
+        if ($shellLab -and !$heading.StartsWith('U4')) { throw 'Expected the isolated PowerShell controller.' }
         if (!$heading.Contains("$Count/3")) { return }
         $windows = [PreviewWindows]::Hosts($owner.Id)
         if ($windows.Count -ne 1) { return }
@@ -842,8 +842,8 @@ function Assert-BackgroundBinding($List, [string]$Id) {
     Write-Host "B9 binding verified: $Id $expected (no input or presentation assertion)"
 }
 
-function Invoke-SplitHeader([ValidateSet('Hide','Close')][string]$Action, [IntPtr]$Window, [switch]$Guide) {
-    $title = if ($Guide) { 'B9 · 后台终端' } elseif ($shellLab) { 'U3 · PowerShell 1' } else { 'B9 · 练习 1' }
+function Invoke-SplitHeader([ValidateSet('Hide','Close','Detach')][string]$Action, [IntPtr]$Window, [switch]$Guide) {
+    $title = if ($Guide) { 'B9 · 后台终端' } elseif ($shellLab) { 'U4 · PowerShell 1' } else { 'B9 · 练习 1' }
     $button = Wait-Preview "$title $Action button" {
         if ($Window -notin [PreviewWindows]::Hosts($owner.Id)) { throw 'Lost split window.' }
         $root = [Windows.Automation.AutomationElement]::FromHandle($Window)
@@ -859,7 +859,7 @@ function Invoke-SplitHeader([ValidateSet('Hide','Close')][string]$Action, [IntPt
     $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
-function Assert-SessionBinding($List, [string]$Session, $Child, [int]$Generation, [bool]$Split, [switch]$Promoted) {
+function Assert-SessionBinding($List, [string]$Session, $Child, [int]$Generation, [bool]$Split, [switch]$Promoted, [int]$PaneCount = 0) {
     $row = $List.Rows[$Session]
     if (!$row -or $row.Client -ne $Child.Id -or $Child.HasExited) { throw 'Binding changed the original process.' }
     $facts = @{}
@@ -869,8 +869,9 @@ function Assert-SessionBinding($List, [string]$Session, $Child, [int]$Generation
     }
     $views = $Generation / 2
     $paired = $Split -and !$Promoted
+    if (!$PaneCount) { $PaneCount = 1 + [int]$paired }
     if ($facts.binding -ne "$Generation" -or !$facts.content -or !$facts.leaf -or $facts.split -ne "$Split" -or
-        $facts.panes -ne "$(1 + [int]$paired)" -or $facts.keep -ne 'false' -or $facts.starts -ne '1' -or $facts.grids -ne '1' -or
+        $facts.panes -ne "$PaneCount" -or $facts.keep -ne 'false' -or $facts.starts -ne '1' -or $facts.grids -ne '1' -or
         $facts.views -ne "$views" -or $facts.engines -ne "$views" -or $facts.retired -ne "$($views - 1)" -or
         (!$paired -and $facts.anchor -ne '-') -or ($paired -and ([guid]$facts.anchor -eq [guid]::Empty -or $facts.anchor -eq $Session))) {
         throw "Bad placement: $($row.Presentation)"
@@ -1042,7 +1043,7 @@ if ($ColdBind -and (Test-Path "$layout\.cold-bind-split-smoke")) {
     $scenarios = if (Test-Path "$layout\.cold-bind-mismatch") { 'SplitRollback' } else { 'SplitRoundTrip', 'SplitPromotion' }
 }
 if ($shellLab) {
-    $scenarios = 'PowerShellReflow', 'PowerShellResizeClose', 'PowerShellResizeStop', 'PowerShellMultiTab',
+    $scenarios = 'PowerShellForeground', 'PowerShellReflow', 'PowerShellResizeClose', 'PowerShellResizeStop', 'PowerShellMultiTab',
         'PowerShellRoundTrip', 'PowerShellWindowlessExit', 'PowerShellStop'
 }
 if ($WaitForExpiry) { $scenarios += 'Expiry' }
@@ -1079,6 +1080,7 @@ foreach ($scenario in $scenarios) {
                     $passed.Dispose()
                 }
             }
+            elseif ($scenario -eq 'PowerShellForeground') { Test-ForegroundShell }
             elseif ($shellLab) { Test-PowerShellSession $scenario }
             elseif ($scenario -like 'Split*') { Test-BackgroundSplit $scenario }
             elseif ($scenario -like 'Background*') { Test-BackgroundPads $scenario }

@@ -34,7 +34,7 @@ namespace winrt::TerminalApp::implementation
             uint64_t generation{};
             TextBlock text;
             Button show{ nullptr }, split{ nullptr }, restore{ nullptr }, detach{ nullptr }, stop{ nullptr }, sample{ nullptr };
-            Button review{ nullptr }, remove{ nullptr };
+            Button review{ nullptr }, remove{ nullptr }, tabMenu{ nullptr };
         };
 
         struct Window
@@ -63,6 +63,8 @@ namespace winrt::TerminalApp::implementation
         enum class Action
         {
             Start,
+            StartTab,
+            StartSplit,
             Show,
             Split,
             Restore,
@@ -70,6 +72,7 @@ namespace winrt::TerminalApp::implementation
             Stop,
             Review,
             Remove,
+            TabMenu,
             Sample
         };
         struct Request
@@ -87,6 +90,7 @@ namespace winrt::TerminalApp::implementation
         std::vector<Session> sessions;
         std::shared_ptr<Manual> display;
         std::optional<Request> pending;
+        wil::unique_event splitGate;
         guid confirming{};
         uint64_t confirmUntil{};
         unsigned nextNumber{};
@@ -125,6 +129,8 @@ namespace winrt::TerminalApp::implementation
                     // handoff across a live resize and window close.
                     trace.resumeResize.create(wil::EventOptions::ManualReset, fmt::format(L"Local\\WT.U3.{}.resize", GetCurrentProcessId()).c_str());
                     trace.resumeResize.SetEvent();
+                    self->splitGate.create(wil::EventOptions::ManualReset, fmt::format(L"Local\\WT.U4.{}.split", GetCurrentProcessId()).c_str());
+                    self->splitGate.SetEvent();
                 }
                 trace.ownerThread = GetCurrentThreadId();
                 trace.validate = [](uint64_t cookie) noexcept -> HRESULT {
@@ -166,6 +172,43 @@ namespace winrt::TerminalApp::implementation
             }
         }
 
+        static bool newTabButton(TerminalPage& page, const bool split)
+        {
+            const auto self = current.lock();
+            if (!self || !self->powerShell || self->owner.get() != get_self<ContentManager>(page._manager))
+            {
+                return false;
+            }
+            // A rejected native request must not fall through to another
+            // guide tab, replace a view or accidentally start a second client.
+            self->enqueue({ page.get_weak(), {}, 0, split ? Action::StartSplit : Action::StartTab });
+            return true;
+        }
+
+        void enqueue(Request request)
+        {
+            const auto page = request.page.get();
+            if (!page || page->_windowPanesShutdown || pending || updating || (display && display->composing()))
+            {
+                return;
+            }
+            if (display && (request.action == Action::StartTab || request.action == Action::StartSplit))
+            {
+                note = L"请先把已打开的会话回到后台";
+                return;
+            }
+            if (request.action == Action::Split || request.action == Action::StartSplit)
+            {
+                request.destination = IndependentSplit::Capture(*page, powerShell);
+                if (!request.destination)
+                {
+                    note = L"请选择可分屏的普通终端窗格";
+                    return;
+                }
+            }
+            pending = std::move(request);
+        }
+
         Button action(const Window& window, const wchar_t* label, const hstring& automationId, Action kind, guid id = {})
         {
             auto button = IndependentPreview::Action(label, automationId);
@@ -173,26 +216,10 @@ namespace winrt::TerminalApp::implementation
             button.IsTabStop(false);
             const Request request{ window.page, id, owner->IndependentViewGeneration(id), kind };
             button.Click([weak = weak_from_this(), request](auto&&, auto&&) {
-                const auto self = weak.lock();
-                const auto page = request.page.get();
-                if (!self || !page || page->_windowPanesShutdown || self->pending || self->updating)
+                if (const auto self = weak.lock())
                 {
-                    return;
+                    self->enqueue(request);
                 }
-                if (self->display && self->display->composing())
-                {
-                    return; // Never queue an action for the next composition.
-                }
-                auto queued = request;
-                if (request.action == Action::Split)
-                {
-                    queued.destination = IndependentSplit::Capture(*page);
-                    if (!queued.destination)
-                    {
-                        return;
-                    }
-                }
-                self->pending = std::move(queued);
             });
             return button;
         }
@@ -253,6 +280,10 @@ namespace winrt::TerminalApp::implementation
                 if (smoke)
                 {
                     row.sample = append(powerShell ? L"下一步测试" : L"测试输入", L"B9Sample-", Action::Sample);
+                    if (powerShell)
+                    {
+                        row.tabMenu = append(L"标签菜单", L"U4Menu-", Action::TabMenu);
+                    }
                 }
                 row.show = append(L"打开", L"B9Show-", Action::Show);
                 row.split = append(L"分屏打开", L"B9Split-", Action::Split);
@@ -331,8 +362,21 @@ namespace winrt::TerminalApp::implementation
             display = view; // Validation during layout must see this exact view.
             try
             {
-                const auto title = powerShell ? fmt::format(L"U3 · PowerShell {}", session.number) : fmt::format(L"B9 · 练习 {}", session.number);
-                view->attach(page, hstring{ title }, powerShell ? L"U2Shell" : L"B9Pad", destination);
+                const auto title = powerShell ? fmt::format(L"U4 · PowerShell {}", session.number) : fmt::format(L"B9 · 练习 {}", session.number);
+                std::function<void()> detach;
+                if (powerShell)
+                {
+                    detach = [weak = weak_from_this(), target = std::weak_ptr{ view }, origin = window.page] {
+                        const auto self = weak.lock();
+                        const auto visible = target.lock();
+                        if (self && visible && self->display == visible && visible->phase == Manual::Phase::Active)
+                        {
+                            const auto& binding = visible->host.binding;
+                            self->enqueue({ origin, binding.sessionId, binding.generation, Action::Detach });
+                        }
+                    };
+                }
+                view->attach(page, hstring{ title }, powerShell ? L"U2Shell" : L"B9Pad", destination, std::move(detach));
                 session.prepared = true;
                 if (powerShell)
                 {
@@ -407,9 +451,31 @@ namespace winrt::TerminalApp::implementation
                 return;
             }
             note.clear();
-            if (request.action == Action::Start)
+            if (request.action == Action::Start || request.action == Action::StartTab || request.action == Action::StartSplit)
             {
+                const auto foreground = request.action != Action::Start;
+                if (foreground && (!powerShell || display || !Manual::canAttach(*page)))
+                {
+                    note = display ? L"请先把已打开的会话回到后台" : L"窗口未就绪，请重试";
+                    return;
+                }
+                if (request.action == Action::StartSplit && (!request.destination || !request.destination->Matches(*page)))
+                {
+                    note = L"目标窗格已改变，请重试";
+                    return;
+                }
+                if (!owner->PreviewReachable() || owner->IndependentCharges().records >= limit)
+                {
+                    note = L"当前无法新建，请检查会话数量和重开入口";
+                    return;
+                }
                 start(*page);
+                if (foreground)
+                {
+                    // Start is irreversible. Keep this one record available
+                    // even if its requested placement subsequently fails.
+                    show(*page, *window, sessions.back(), request.destination);
+                }
                 return;
             }
             const auto id = request.id;
@@ -461,6 +527,16 @@ namespace winrt::TerminalApp::implementation
             else if (request.action == Action::Detach && mounted)
             {
                 unmount(*page, false);
+            }
+            else if (request.action == Action::TabMenu && smoke && powerShell && mounted && display->windows[0].page.get() == page && display->phase == Manual::Phase::Active)
+            {
+                // Let UIA exercise the real tab menu without desktop clicks.
+                const auto& host = display->host;
+                THROW_IF_FAILED(display->validate(host.trace.binding));
+                if (host.tab->GetRootPane() == host.installedLeaf())
+                {
+                    host.tab->TabViewItem().ContextFlyout().ShowAt(host.view);
+                }
             }
             else if (request.action == Action::Stop)
             {
@@ -580,7 +656,12 @@ namespace winrt::TerminalApp::implementation
                 }
                 window.start.IsEnabled(reachable && !busy && owner->IndependentCharges().records < limit);
                 const auto canOpen = !display && Manual::canAttach(*page);
-                const auto canSplit = canOpen && IndependentSplit::Capture(*page).has_value();
+                const auto target = canOpen && !ids.empty() ? IndependentSplit::Capture(*page, powerShell) : std::nullopt;
+                const auto canSplit = target.has_value();
+                if (powerShell && smoke)
+                {
+                    Automation::SetHelpText(window.heading, fmt::format(L"target={} queued={}", target ? to_hstring(target->anchor.sessionId).c_str() : L"-", pending && pending->destination.has_value()));
+                }
                 auto hint = display ? L"关窗口会先解绑 · 关闭窗格或标签会终止" : L"关闭窗口后仍运行 · 重开同一程序可找回";
                 if (busy)
                 {
@@ -592,9 +673,9 @@ namespace winrt::TerminalApp::implementation
                 }
                 else if (canOpen && !canSplit && !ids.empty())
                 {
-                    hint = L"可点「打开」新建标签 · 分屏需要单窗格且未开启保持运行的终端标签";
+                    hint = powerShell ? L"可点「打开」新建标签 · 分屏需选中普通窗格，先恢复隐藏窗格并关闭保持运行" : L"可点「打开」新建标签 · 分屏需要单窗格且未开启保持运行的终端标签";
                 }
-                const auto name = powerShell ? L"U3  ·  PowerShell 7" : L"B9  ·  后台终端";
+                const auto name = powerShell ? L"U4  ·  PowerShell 7" : L"B9  ·  后台终端";
                 const auto heading = fmt::format(L"{} {}/{}    {}    {}", name, ids.size(), limit, reachable ? hint : L"当前无法重新打开，已暂停新建", note);
                 if (window.heading.Text() != heading)
                 {
@@ -716,6 +797,12 @@ namespace winrt::TerminalApp::implementation
                             }
                             Automation::SetHelpText(row.text, facts);
                         }
+                        if (row.tabMenu)
+                        {
+                            const auto root = ready && display->host.installedLeaf() == display->host.tab->GetRootPane();
+                            row.tabMenu.Visibility(root ? Visibility::Visible : Visibility::Collapsed);
+                            row.tabMenu.IsEnabled(root && !busy);
+                        }
                         row.sample.Visibility(local && !hidden ? Visibility::Visible : Visibility::Collapsed);
                         row.sample.IsEnabled(ready && !hidden && !busy && display->frameFits() && ColdBindFocus::focused(display->host.view));
                     }
@@ -734,8 +821,11 @@ namespace winrt::TerminalApp::implementation
             try
             {
                 reconcile();
-                if (const auto action = std::exchange(pending, std::nullopt))
+                // The smoke gate pauses between capture and delivery, without
+                // blocking the dispatcher or affecting the manual layout.
+                if (pending && (!pending->destination || !splitGate || splitGate.wait(0)))
                 {
+                    const auto action = std::exchange(pending, std::nullopt);
                     handle(*action);
                 }
                 refresh();
