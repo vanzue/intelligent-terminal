@@ -30,7 +30,7 @@ namespace winrt::TerminalApp::implementation
             guid id;
             uint64_t generation{};
             TextBlock text;
-            Button show{ nullptr }, detach{ nullptr }, stop{ nullptr }, sample{ nullptr };
+            Button show{ nullptr }, split{ nullptr }, restore{ nullptr }, detach{ nullptr }, stop{ nullptr }, sample{ nullptr };
         };
 
         struct Window
@@ -47,6 +47,8 @@ namespace winrt::TerminalApp::implementation
         {
             Start,
             Show,
+            Split,
+            Restore,
             Detach,
             Stop,
             Sample
@@ -57,6 +59,7 @@ namespace winrt::TerminalApp::implementation
             guid id;
             uint64_t generation;
             Action action;
+            std::optional<IndependentSplit> destination{};
         };
 
         com_ptr<ContentManager> owner;
@@ -148,7 +151,16 @@ namespace winrt::TerminalApp::implementation
                 {
                     return; // Never queue an action for the next composition.
                 }
-                self->pending = request;
+                auto queued = request;
+                if (request.action == Action::Split)
+                {
+                    queued.destination = IndependentSplit::Capture(*page);
+                    if (!queued.destination)
+                    {
+                        return;
+                    }
+                }
+                self->pending = std::move(queued);
             });
             return button;
         }
@@ -196,6 +208,8 @@ namespace winrt::TerminalApp::implementation
                     row.sample = append(L"测试输入", L"B9Sample-", Action::Sample);
                 }
                 row.show = append(L"打开", L"B9Show-", Action::Show);
+                row.split = append(L"分屏打开", L"B9Split-", Action::Split);
+                row.restore = append(L"恢复", L"B9Restore-", Action::Restore);
                 row.detach = append(L"回到后台", L"B9Detach-", Action::Detach);
                 row.stop = append(L"终止", L"B9Stop-", Action::Stop);
                 window.list.Children().Append(IndependentPreview::Line(row.text, buttons));
@@ -222,7 +236,7 @@ namespace winrt::TerminalApp::implementation
             rollback.release();
         }
 
-        void show(TerminalPage& page, Window& window, Pad& pad)
+        void show(TerminalPage& page, Window& window, Pad& pad, const std::optional<IndependentSplit>& destination)
         {
             THROW_HR_IF(E_ILLEGAL_METHOD_CALL, display || !page.IsLoaded() || !page._hostingHwnd || !page._WindowProperties.WindowId() || page._tabs.Size() != 1);
             if (!window.witness)
@@ -242,13 +256,31 @@ namespace winrt::TerminalApp::implementation
             display = view; // Validation during layout must see this exact view.
             try
             {
-                view->attach(page, hstring{ fmt::format(L"B9 · 练习 {}", pad.number) }, L"B9Pad");
+                view->attach(page, hstring{ fmt::format(L"B9 · 练习 {}", pad.number) }, L"B9Pad", destination);
                 pad.prepared = true;
             }
             catch (...)
             {
+                const auto hr = wil::ResultFromCaughtException();
                 pad.prepared = view->prepared;
                 display.reset();
+                if (destination && hr == E_BOUNDS && host.leaf)
+                {
+                    note = L"分屏空间不足，请放大窗口或点「打开」";
+                    if (smoke)
+                    {
+                        note += fmt::format(L" · 分屏失败 host={:.1f}×{:.1f} installed={} leaf={:.1f}×{:.1f} need={:.1f}×{:.1f}",
+                                            page._tabContent.ActualWidth(),
+                                            page._tabContent.ActualHeight(),
+                                            static_cast<bool>(host.installedLeaf()),
+                                            host.leaf->root.ActualWidth(),
+                                            host.leaf->root.ActualHeight(),
+                                            host.leaf->minimum.Width,
+                                            host.leaf->minimum.Height);
+                    }
+                    view->detach(page);
+                    return;
+                }
                 view->detach(page);
                 throw;
             }
@@ -299,9 +331,23 @@ namespace winrt::TerminalApp::implementation
                 return;
             }
             const bool mounted = display && display->host.receipt.launch.sessionId == id;
-            if (request.action == Action::Show && !display)
+            if ((request.action == Action::Show || request.action == Action::Split) && !display)
             {
-                show(*page, *window, *pad);
+                if (request.action == Action::Split && (!request.destination || !request.destination->Matches(*page)))
+                {
+                    note = L"目标窗格已改变，请重试";
+                    return;
+                }
+                show(*page, *window, *pad, request.destination);
+            }
+            else if (request.action == Action::Restore && mounted && display->windows[0].page.get() == page)
+            {
+                const auto& host = display->host;
+                if (host.hidden() && SUCCEEDED(display->validate(host.trace.binding)) && host.tab->ApplyPaneVisibility(Tab::PaneAction::Restore, host.layoutId))
+                {
+                    display->hiddenSinceFrame = true;
+                    display->updatePresentation(*page, GetTickCount64());
+                }
             }
             else if (request.action == Action::Detach && mounted)
             {
@@ -321,7 +367,7 @@ namespace winrt::TerminalApp::implementation
                     owner->CloseIndependent(id);
                 }
             }
-            else if (request.action == Action::Sample && smoke && mounted && display->windows[0].page.get() == page)
+            else if (request.action == Action::Sample && smoke && mounted && display->phase == Manual::Phase::Active && !display->host.hidden() && display->windows[0].page.get() == page)
             {
                 const auto& host = display->host;
                 THROW_HR_IF(E_FAIL, host.trace.textInput(host.view, ColdBindTrace::TextAction::FixedCommit) != S_OK);
@@ -401,9 +447,9 @@ namespace winrt::TerminalApp::implementation
                     rebuild(window, ids);
                 }
                 window.start.IsEnabled(reachable && !busy && owner->IndependentCharges().records < limit);
-                const auto hint = !reachable ? L"当前无法重新打开，已暂停新建" : busy ? L"请先确认或取消候选词" :
-                                  display ? L"关窗口会先解绑 · 关闭练习标签会终止" : L"关闭窗口后仍运行 · 重开同一程序可找回";
-                const auto heading = fmt::format(L"B9  ·  后台终端 {}/{}    {}    {}", ids.size(), limit, hint, note);
+                const auto closeHint = display ? L"关窗口会先解绑 · 关闭练习窗格或标签会终止" : L"关闭窗口后仍运行 · 重开同一程序可找回";
+                const auto hint = busy ? L"请先确认或取消候选词" : closeHint;
+                const auto heading = fmt::format(L"B9  ·  后台终端 {}/{}    {}    {}", ids.size(), limit, reachable ? hint : L"当前无法重新打开，已暂停新建", note);
                 if (window.heading.Text() != heading)
                 {
                     window.heading.Text(heading);
@@ -424,7 +470,16 @@ namespace winrt::TerminalApp::implementation
                     const auto mounted = snapshot->independent->presentation == ContentManager::Presentation::Bound;
                     const auto local = mounted && display && display->host.receipt.launch.sessionId == row.id && display->windows[0].page.get() == page;
                     const auto ready = local && display->phase == Manual::Phase::Active;
-                    const auto state = !mounted ? L"后台运行" : !local ? L"另一窗口已打开" : ready ? L"已连接" : L"正在打开";
+                    const auto hidden = local && display->host.hidden();
+                    auto state = mounted ? L"另一窗口已打开" : L"后台运行";
+                    if (local)
+                    {
+                        state = ready ? L"已连接" : L"正在打开";
+                        if (hidden)
+                        {
+                            state = L"已隐藏";
+                        }
+                    }
                     const auto text = fmt::format(L"练习 {}   ·   {}   ·   PID {}   {}   / 15 分钟", pad->number, state, snapshot->process.root.pid, content.Core().Title().c_str());
                     if (row.text.Text() != text)
                     {
@@ -432,6 +487,10 @@ namespace winrt::TerminalApp::implementation
                     }
                     row.show.Visibility(mounted ? Visibility::Collapsed : Visibility::Visible);
                     row.show.IsEnabled(!display && page->_tabs.Size() == 1);
+                    row.split.Visibility(mounted ? Visibility::Collapsed : Visibility::Visible);
+                    row.split.IsEnabled(!display && page->_tabs.Size() == 1 && IndependentSplit::Capture(*page).has_value());
+                    row.restore.Visibility(hidden ? Visibility::Visible : Visibility::Collapsed);
+                    row.restore.IsEnabled(hidden && !busy);
                     row.detach.Visibility(local ? Visibility::Visible : Visibility::Collapsed);
                     row.detach.IsEnabled(ready && !busy);
                     row.stop.IsEnabled(!busy && (!mounted || ready));
@@ -444,13 +503,30 @@ namespace winrt::TerminalApp::implementation
                     {
                         if (ready)
                         {
-                            const auto& trace = display->host.trace;
-                            Automation::SetHelpText(row.text, fmt::format(L"first={:08X} visible={:08X} attempts={}",
-                                                                         static_cast<unsigned>(trace.presented.load()),
-                                                                         static_cast<unsigned>(trace.afterPanel.load()), trace.attempts.load()));
+                            const auto& host = display->host;
+                            const auto& trace = host.trace;
+                            const auto split = host.target.anchor.has_value();
+                            const auto anchor = split ? IndependentSplit::Identify(host.tab->FindOrdinaryPane(host.target.anchor->paneContentId)) : std::nullopt;
+                            const auto facts = fmt::format(L"first={:08X} visible={:08X} attempts={} binding={} content={} leaf={} split={} panes={} anchor={} keep={} starts={} grids={} views={} engines={} retired={}",
+                                                           static_cast<unsigned>(trace.presented.load()),
+                                                           static_cast<unsigned>(trace.afterPanel.load()),
+                                                           trace.attempts.load(),
+                                                           row.generation,
+                                                           snapshot->contentId,
+                                                           host.layoutId,
+                                                           split,
+                                                           host.tab->GetLeafPaneCount(),
+                                                           anchor ? to_hstring(anchor->sessionId).c_str() : L"-",
+                                                           host.tab->CanKeepRunning(),
+                                                           trace.starts.load(),
+                                                           trace.grids.load(),
+                                                           trace.controls.load(),
+                                                           trace.engines.load(),
+                                                           trace.retired.load());
+                            Automation::SetHelpText(row.text, facts);
                         }
-                        row.sample.Visibility(local ? Visibility::Visible : Visibility::Collapsed);
-                        row.sample.IsEnabled(ready && !busy && ColdBindFocus::focused(display->host.view));
+                        row.sample.Visibility(local && !hidden ? Visibility::Visible : Visibility::Collapsed);
+                        row.sample.IsEnabled(ready && !hidden && !busy && ColdBindFocus::focused(display->host.view));
                     }
                 }
             }

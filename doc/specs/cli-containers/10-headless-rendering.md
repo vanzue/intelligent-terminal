@@ -132,7 +132,7 @@ pipes in G2.
 [The output loop](../../../src/cascadia/TerminalConnection/ConptyOutput.h)
 issues the next read while a decoded chunk still awaits delivery. It must
 publish that chunk before acting on either an immediate or pending read
-failure. [Disconnect handling](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L724)
+failure. [Disconnect handling](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L741)
 changes connection state before the ordinary interactive status line. The
 [internal fixture](12-validation-and-proof.md#m12a-native-conpty) opts out of
 that line, not the host's VT shutdown sequences. Neither a state notification
@@ -141,8 +141,11 @@ nor a signaled root process is a parser barrier.
 The private [transport result](../../../src/cascadia/TerminalConnection/ConptyDrain.h)
 separates EOF from cancellation, timeout and errors. The core also checks parser
 state and outstanding replies under the terminal lock. The lifecycle owner must
-serialize [CancelAndWait](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L929)
-with startup and close. A timeout fences the result, not the callback's lifetime.
+serialize [CancelAndWait](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp#L970)
+with startup and close. During initial attachment, keep DA1 replies live
+until the [connection acknowledgement](01-launch.md#close-during-first-client-connection)
+or reader exit, within the same deadline. A timeout fences the result, not
+the callback's lifetime.
 Keep ownership until a subsequent join succeeds, then close. Never perform
 blocking cleanup on the owner dispatcher or call it from the output thread.
 

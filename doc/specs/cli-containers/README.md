@@ -41,7 +41,9 @@ selection and text services across tab switches and focused detach. It exercises
 a fixed Chinese text commit, not a real IME candidate session. [B8](#try-the-b8-input-pad)
 provides a separate hands-on Debug fixture for that manual check.
 [B9](#try-the-b9-background-list) keeps several fixed pads in the same owner
-with no visible windows. These tests do not enable a public Attach button,
+with no visible windows. [U1](12-validation-and-proof.md#u1-one-terminal-in-a-split-or-a-tab)
+places one of those very same pads in a real split or a new tab. These tests
+do not enable a public Attach button,
 general launch or external input.
 Production resource limits remain open.
 
@@ -79,21 +81,25 @@ by this command; running the script again creates a **different** owner.
 
 ```powershell
 $probe = '.\src\cascadia\ut_app\HeadlessContent\Test-ColdBind.ps1'
-$exe = & $probe -Background  # add -SkipBuild if the instrumented DLLs are current
+$exe = & $probe -Background  # -StageOnly prepares it without opening a window
+# Add -SkipBuild if the instrumented DLLs and OpenConsole are current.
 ```
 
-1. Choose **新建后台终端** twice. Each new row is a separate fixed line editor,
-   not a shell. Starting a pad does not select a tab or attach a view.
-2. Choose **打开** on the first row. Note the PID and clock. Type sample text
-   without Enter. Close the **window** with X, not the exercise tab. In this
-   opt-in lab, window close requests detach first. Finish IME composition if
-   prompted and click X again.
-3. Wait a few seconds, then run `& $exe` or double-click that same executable.
-   The list should show both original PIDs and higher clocks. Nothing opens
-   automatically. Choose **打开** on the same row and finish the line.
-4. Use **回到后台** before opening another row. **终止** then **确认终止** within
-   five seconds stops only the chosen pad. Closing a practice **tab** also
-   ends that pad. Stop all pads before deleting the disposable layout.
+1. Choose **新建后台终端**. The row is a fixed line editor, not a shell. Note
+   its PID and clock. Choose **分屏打开** to show it beside the guide. Enlarge
+   the window or choose **打开** for a new tab if the split cannot fit.
+2. Type sample text without Enter. Use Hide on the exercise pane header. The
+   row says **已隐藏** and its clock advances. Choose **恢复** to reveal the
+   same leaf. Hiding a split does **not** free its binding.
+3. Choose **回到后台**. The guide reclaims its space. Choose **打开** on the
+   same row. The new tab should show the same PID and unfinished line. Detach
+   again before showing a different pad.
+4. Close the **window** with X. Finish IME composition first if prompted.
+   Reopen that exact executable with `& $exe` or by double-clicking it. The
+   same pads should be listed with higher clocks and no automatic attach.
+5. Closing the exercise **pane** or its **tab** ends the pad. Alternatively,
+   use **终止** then **确认终止** within five seconds to stop a specific row.
+   Stop all pads before deleting the disposable layout.
 
 The [B9 experiment](12-validation-and-proof.md#b9-background-list) allows three
 88 × 24 pads, one visible at a time, for up to 15 minutes per pad. No text is

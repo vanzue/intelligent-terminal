@@ -4,6 +4,7 @@
 #include "precomp.h"
 
 #include "winconpty.h"
+#include "../inc/ConptySession.h"
 
 #ifdef __INSIDE_WINDOWS
 #include <strsafe.h>
@@ -116,12 +117,13 @@ static bool _HandleIsValid(HANDLE h) noexcept
     return (h != INVALID_HANDLE_VALUE) && (h != nullptr);
 }
 
-HRESULT _CreatePseudoConsole(HANDLE hToken,
-                             const COORD size,
-                             const HANDLE hInput,
-                             const HANDLE hOutput,
-                             const DWORD dwFlags,
-                             _Inout_ PseudoConsole* pPty)
+static HRESULT _CreatePseudoConsoleImpl(HANDLE hToken,
+                                        const COORD size,
+                                        const HANDLE hInput,
+                                        const HANDLE hOutput,
+                                        const DWORD dwFlags,
+                                        _Inout_ PseudoConsole* pPty,
+                                        const HANDLE clientConnected)
 {
     if (pPty == nullptr)
     {
@@ -187,13 +189,28 @@ HRESULT _CreatePseudoConsole(HANDLE hToken,
     }
 
     const auto conhostPath = _ConsoleHostPath();
+    RETURN_IF_NULL_ALLOC(conhostPath);
+    wil::unique_handle connectedForHost;
+    wil::unique_process_heap_string connectedArg;
+    if (clientConnected)
+    {
+        // This private handshake is not supported by the inbox fallback.
+#ifdef __INSIDE_WINDOWS
+        return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+#else
+        const auto fileName = wcsrchr(conhostPath, L'\\');
+        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED), !fileName || _wcsicmp(fileName + 1, L"OpenConsole.exe") != 0);
+        RETURN_IF_WIN32_BOOL_FALSE(DuplicateHandle(GetCurrentProcess(), clientConnected, GetCurrentProcess(), connectedForHost.addressof(), EVENT_MODIFY_STATE, TRUE, 0));
+        RETURN_IF_FAILED(wil::str_printf_nothrow(connectedArg, L" --clientConnected 0x%tx", std::bit_cast<uintptr_t>(connectedForHost.get())));
+#endif
+    }
 
     // GH4061: Ensure that the path to executable in the format is escaped so C:\Program.exe cannot collide with C:\Program Files
     // This is plenty of space to hold the formatted string
     wil::unique_process_heap_string cmd;
     RETURN_IF_FAILED(wil::str_printf_nothrow(
         cmd,
-        L"\"%s\" --headless %s%s%s--width %hd --height %hd --signal 0x%tx --server 0x%tx",
+        L"\"%s\" --headless %s%s%s--width %hd --height %hd --signal 0x%tx --server 0x%tx%s",
         conhostPath,
         inheritCursor,
         ambiguousIsWide,
@@ -201,7 +218,8 @@ HRESULT _CreatePseudoConsole(HANDLE hToken,
         size.X,
         size.Y,
         std::bit_cast<uintptr_t>(signalPipeConhostSide.get()),
-        std::bit_cast<uintptr_t>(serverHandle.get())));
+        std::bit_cast<uintptr_t>(serverHandle.get()),
+        connectedArg ? connectedArg.get() : L""));
 
     STARTUPINFOEXW siEx{ 0 };
     siEx.StartupInfo.cb = sizeof(STARTUPINFOEXW);
@@ -211,12 +229,8 @@ HRESULT _CreatePseudoConsole(HANDLE hToken,
     siEx.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
 
     // Only pass the handles we actually want the conhost to know about to it:
-    const size_t INHERITED_HANDLES_COUNT = 4;
-    HANDLE inheritedHandles[INHERITED_HANDLES_COUNT];
-    inheritedHandles[0] = serverHandle.get();
-    inheritedHandles[1] = hInput;
-    inheritedHandles[2] = hOutput;
-    inheritedHandles[3] = signalPipeConhostSide.get();
+    HANDLE inheritedHandles[]{ serverHandle.get(), hInput, hOutput, signalPipeConhostSide.get(), connectedForHost.get() };
+    const auto inheritedBytes = sizeof(inheritedHandles) - (connectedForHost ? 0 : sizeof(HANDLE));
 
     // Get the size of the attribute list. We need one attribute, the handle list.
     SIZE_T listSize = 0;
@@ -239,7 +253,7 @@ HRESULT _CreatePseudoConsole(HANDLE hToken,
                                                          0,
                                                          PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                                          inheritedHandles,
-                                                         (INHERITED_HANDLES_COUNT * sizeof(HANDLE)),
+                                                         inheritedBytes,
                                                          nullptr,
                                                          nullptr));
     wil::unique_process_information pi;
@@ -275,6 +289,16 @@ HRESULT _CreatePseudoConsole(HANDLE hToken,
     pPty->hConPtyProcess = std::exchange(pi.hProcess, nullptr);
 
     return S_OK;
+}
+
+HRESULT _CreatePseudoConsole(HANDLE hToken,
+                             const COORD size,
+                             const HANDLE hInput,
+                             const HANDLE hOutput,
+                             const DWORD dwFlags,
+                             _Inout_ PseudoConsole* pPty)
+{
+    return _CreatePseudoConsoleImpl(hToken, size, hInput, hOutput, dwFlags, pPty, nullptr);
 }
 
 // Function Description:
@@ -468,12 +492,7 @@ extern "C" HRESULT WINAPI ConptyCreatePseudoConsole(_In_ COORD size,
     return ConptyCreatePseudoConsoleAsUser(INVALID_HANDLE_VALUE, size, hInput, hOutput, dwFlags, phPC);
 }
 
-extern "C" HRESULT WINAPI ConptyCreatePseudoConsoleAsUser(_In_ HANDLE hToken,
-                                                          _In_ COORD size,
-                                                          _In_ HANDLE hInput,
-                                                          _In_ HANDLE hOutput,
-                                                          _In_ DWORD dwFlags,
-                                                          _Out_ HPCON* phPC)
+static HRESULT _CreatePseudoConsoleAsUser(HANDLE hToken, COORD size, HANDLE hInput, HANDLE hOutput, DWORD dwFlags, HANDLE clientConnected, HPCON* phPC)
 {
     if (phPC == nullptr)
     {
@@ -496,12 +515,28 @@ extern "C" HRESULT WINAPI ConptyCreatePseudoConsoleAsUser(_In_ HANDLE hToken,
     RETURN_IF_WIN32_BOOL_FALSE(DuplicateHandle(GetCurrentProcess(), hInput, GetCurrentProcess(), duplicatedInput.addressof(), 0, TRUE, DUPLICATE_SAME_ACCESS));
     RETURN_IF_WIN32_BOOL_FALSE(DuplicateHandle(GetCurrentProcess(), hOutput, GetCurrentProcess(), duplicatedOutput.addressof(), 0, TRUE, DUPLICATE_SAME_ACCESS));
 
-    RETURN_IF_FAILED(_CreatePseudoConsole(hToken, size, duplicatedInput.get(), duplicatedOutput.get(), dwFlags, pPty));
+    RETURN_IF_FAILED(_CreatePseudoConsoleImpl(hToken, size, duplicatedInput.get(), duplicatedOutput.get(), dwFlags, pPty, clientConnected));
 
     *phPC = (HPCON)pPty;
     cleanupPty.release();
 
     return S_OK;
+}
+
+extern "C" HRESULT WINAPI ConptyCreatePseudoConsoleAsUser(_In_ HANDLE hToken,
+                                                          _In_ COORD size,
+                                                          _In_ HANDLE hInput,
+                                                          _In_ HANDLE hOutput,
+                                                          _In_ DWORD dwFlags,
+                                                          _Out_ HPCON* phPC)
+{
+    return _CreatePseudoConsoleAsUser(hToken, size, hInput, hOutput, dwFlags, nullptr, phPC);
+}
+
+HRESULT Microsoft::Console::CreateSessionPseudoConsole(COORD size, HANDLE input, HANDLE output, DWORD flags, HANDLE clientConnected, HPCON* result)
+{
+    RETURN_HR_IF(E_INVALIDARG, !_HandleIsValid(clientConnected));
+    return _CreatePseudoConsoleAsUser(INVALID_HANDLE_VALUE, size, input, output, flags, clientConnected, result);
 }
 
 // Function Description:

@@ -400,14 +400,18 @@ void ConsoleArguments::s_ConsumeArg(_Inout_ std::vector<std::wstring>& args, _In
                 }
             }
         }
-        else if (arg == SIGNAL_HANDLE_ARG)
+        else if (arg == SIGNAL_HANDLE_ARG || arg == L"--clientConnected")
         {
-            std::wstring signalHandleVal;
-            hr = s_GetArgumentValue(args, i, &signalHandleVal);
-
+            // Only the side-by-side ConPTY launcher supplies the one-shot
+            // acknowledgement after its headless, signal and server switches.
+            const auto connected = arg != SIGNAL_HANDLE_ARG;
+            RETURN_HR_IF(E_INVALIDARG, connected && (!_headless || !_signalHandle || !_serverHandle));
+            std::wstring handleValue;
+            hr = s_GetArgumentValue(args, i, &handleValue);
             if (SUCCEEDED(hr))
             {
-                hr = s_ParseHandleArg(signalHandleVal, _signalHandle);
+                hr = s_ParseHandleArg(handleValue, connected ? _clientConnectedEvent : _signalHandle);
+                RETURN_HR_IF(E_INVALIDARG, connected && (_clientConnectedEvent == _signalHandle || _clientConnectedEvent == _serverHandle));
             }
         }
         else if (arg == FORCE_V1_ARG)
@@ -567,6 +571,11 @@ HANDLE ConsoleArguments::GetServerHandle() const
 HANDLE ConsoleArguments::GetSignalHandle() const
 {
     return ULongToHandle(_signalHandle);
+}
+
+HANDLE ConsoleArguments::TakeClientConnectedEvent() noexcept
+{
+    return ULongToHandle(std::exchange(_clientConnectedEvent, 0));
 }
 
 HANDLE ConsoleArguments::GetVtInHandle() const

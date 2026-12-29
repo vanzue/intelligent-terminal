@@ -700,7 +700,7 @@ function Test-ColdFrame {
     if ([PreviewWindows]::Hosts($owner.Id).Count -ne 1 -or !$owner.CloseMainWindow()) { throw 'Expected a single test window.' }
 }
 
-function Wait-BackgroundList([int]$Count, [string]$Visible = '') {
+function Wait-BackgroundList([int]$Count, [string]$Visible = '', [switch]$Hidden) {
     Wait-Preview "B9 list ($Count pads, open=$Visible)" {
         $heading = (Find-Preview 'B9Status').Current.Name
         if (!$heading) { return }
@@ -716,12 +716,13 @@ function Wait-BackgroundList([int]$Count, [string]$Visible = '') {
             if ($id -notlike 'B9Row-*') { continue }
             $id = $id.Substring(6)
             if ([guid]$id -eq [guid]::Empty -or $rows.ContainsKey($id)) { throw 'Invalid or duplicate pad ID.' }
-            if ($label.Current.Name -notmatch '(后台运行|已连接)\s+·\s+PID (\d+)\s+T\+(\d+)s') { return }
-            if (($Matches[1] -eq '已连接') -ne ($id -eq $Visible)) { return }
+            if ($label.Current.Name -notmatch '(后台运行|已连接|已隐藏)\s+·\s+PID (\d+)\s+T\+(\d+)s') { return }
+            if (($Matches[1] -ne '后台运行') -ne ($id -eq $Visible)) { return }
+            if (($Matches[1] -eq '已隐藏') -ne ($Hidden -and $id -eq $Visible)) { return }
             $rows[$id] = [pscustomobject]@{ Client = [int]$Matches[2]; Tick = [int]$Matches[3]; Presentation = $label.Current.HelpText }
         }
         if ($rows.Count -ne $Count -or ($Visible -and !$rows.ContainsKey($Visible))) { return }
-        if ([bool](Find-Preview 'B9Pad') -ne [bool]$Visible) { return }
+        if ([bool](Find-Preview 'B9Pad') -ne ([bool]$Visible -and !$Hidden)) { return }
         if ($Visible) {
             $facts = $rows[$Visible].Presentation
             if ($facts -notmatch 'first=[0-9A-F]{8} visible=00000000 attempts=[1-9][0-9]*') { throw "No post-panel frame: $facts" }
@@ -802,6 +803,131 @@ function Assert-BackgroundBinding($List, [string]$Id) {
     Write-Host "B9 binding verified: $Id $expected (no input or presentation assertion)"
 }
 
+function Invoke-SplitHeader([ValidateSet('Hide','Close')][string]$Action, [IntPtr]$Window, [switch]$Guide) {
+    $title = if ($Guide) { 'B9 · 后台终端' } else { 'B9 · 练习 1' }
+    $button = Wait-Preview "$title $Action button" {
+        if ($Window -notin [PreviewWindows]::Hosts($owner.Id)) { throw 'Lost split window.' }
+        $root = [Windows.Automation.AutomationElement]::FromHandle($Window)
+        if ($root.Current.ProcessId -ne $owner.Id) { throw 'Wrong split owner.' }
+        $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty, "PaneHeader$Action")
+        $buttons = @($root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition) | Where-Object {
+            $_.Current.ProcessId -eq $owner.Id -and !$_.Current.IsOffscreen -and $_.Current.IsEnabled -and $_.Current.Name.Contains($title)
+        })
+        if ($buttons.Count -gt 1) { throw 'Ambiguous split header.' }
+        if ($buttons.Count) { $buttons[0] }
+    }
+    Assert-Owner
+    $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+}
+
+function Test-BackgroundSplit([string]$Scenario) {
+    if (!(Test-Path "$layout\.cold-bind-split-smoke")) { throw 'Not a split fixture.' }
+    $list = Wait-BackgroundList 0
+    $guide = Wait-Preview 'only the fixed guide' {
+        $p = @(Get-Process ColdBindPad -ErrorAction SilentlyContinue | Where-Object Path -eq "$layout\ColdBindPad.exe")
+        if ($p.Count -eq 1) { $p[0] }
+    }
+    Invoke-PadAction $list.Window 'B9Start'
+    $list = Wait-BackgroundList 1
+    $id = @($list.Rows.Keys)[0]
+    $child = Get-Process -Id $list.Rows[$id].Client
+    if ($child.Path -ne "$layout\ColdBindPad.exe" -or $child.StartTime -lt $owner.StartTime -or $child.Id -eq $guide.Id) { throw 'Wrong split client.' }
+    $workers = @{ $id = $child }
+    function Check-Placement($List, [int]$Generation, [bool]$Split, [switch]$Promoted) {
+        $row = $List.Rows[$id]
+        if (!$row -or $row.Client -ne $child.Id -or $child.HasExited) { throw 'Split changed the original process.' }
+        $facts = @{}
+        foreach ($pair in $row.Presentation.Split(' ')) {
+            $name, $value = $pair.Split('=', 2)
+            $facts[$name] = $value
+        }
+        $views = $Generation / 2
+        $paired = $Split -and !$Promoted
+        if ($facts.binding -ne "$Generation" -or !$facts.content -or !$facts.leaf -or $facts.split -ne "$Split" -or
+            $facts.panes -ne "$(1 + [int]$paired)" -or $facts.keep -ne 'false' -or $facts.starts -ne '1' -or $facts.grids -ne '1' -or
+            $facts.views -ne "$views" -or $facts.engines -ne "$views" -or $facts.retired -ne "$($views - 1)" -or
+            (!$paired -and $facts.anchor -ne '-') -or ($paired -and ([guid]$facts.anchor -eq [guid]::Empty -or $facts.anchor -eq $id))) { throw "Bad placement: $($row.Presentation)" }
+        $facts
+    }
+    function Hide-Split($List) {
+        Invoke-SplitHeader Hide $List.Window
+        $hidden = Wait-BackgroundList 1 $id -Hidden
+        if ((Find-Preview "B9Sample-$id") -or (Find-Preview "B9Show-$id") -or !(Find-Preview "B9Restore-$id")) { throw 'Hidden split offered input or a second binding.' }
+        $hidden
+    }
+    Invoke-PadAction $list.Window "B9Split-$id"
+    if ($Scenario -eq 'SplitRollback') {
+        $rejected = Wait-Preview 'failed placement after inert split insertion' {
+            $text = (Find-Preview 'B9Status').Current.Name
+            if ($text -match '分屏空间不足.*installed=true') { $text }
+        }
+        Write-Host $rejected
+        if ($child.HasExited -or $guide.HasExited -or (Find-Preview PaneHeaderHide) -or (Find-Preview B9Pad) -or
+            !(Find-Preview "B9Split-$id").Current.IsEnabled) { throw 'Rejected split changed the guide, binding or client.' }
+        $list = Stop-BackgroundPad $list $workers $id
+        if ($guide.HasExited -or ![PreviewWindows]::CloseHost($owner.Id, $list.Window)) { throw 'Rollback did not preserve the guide.' }
+        return
+    }
+    $list = Wait-BackgroundList 1 $id
+    $first = Check-Placement $list 2 $true
+    Invoke-PadAction $list.Window "B9Sample-$id"
+    Assert-BackgroundLine '1  > 中文'
+    $hidden = Hide-Split $list
+    $held = Check-Placement $hidden 2 $true
+    Wait-Preview 'progress while hidden' {
+        $text = (Find-Preview "B9Row-$id").Current.Name
+        $text -match '已隐藏.*T\+(\d+)s' -and [int]$Matches[1] -gt $hidden.Rows[$id].Tick
+    } | Out-Null
+    if ($Scenario -eq 'SplitPromotion') {
+        Invoke-SplitHeader Close $hidden.Window -Guide
+        if (!$guide.WaitForExit(12000)) { throw 'The original guide did not close.' }
+        $list = Wait-BackgroundList 1 $id
+        $promoted = Check-Placement $list 2 $true -Promoted
+        if ($first.leaf -ne $promoted.leaf -or $first.content -ne $promoted.content -or (Find-Preview PaneHeaderHide)) { throw 'Promotion lost the retained leaf.' }
+        Assert-BackgroundLine '1  > 中文'
+        $list = Reopen-BackgroundList $list $workers
+        $list = Stop-BackgroundPad $list $workers $id
+        if (![PreviewWindows]::CloseHost($owner.Id, $list.Window)) { throw 'Promoted split cleanup failed.' }
+        return
+    }
+    Invoke-PadAction $hidden.Window "B9Restore-$id"
+    $list = Wait-BackgroundList 1 $id
+    $restored = Check-Placement $list 2 $true
+    foreach ($key in 'content','leaf','anchor') {
+        if ($first[$key] -ne $held[$key] -or $first[$key] -ne $restored[$key]) { throw "Hide changed $key" }
+    }
+    if ([int]$restored.attempts -le [int]$held.attempts) { throw 'Expected a fresh submission after restore.' }
+    Assert-BackgroundLine '1  > 中文'
+    Invoke-PadAction $list.Window "B9Sample-$id"
+    Assert-BackgroundLine '1  > 中文中文'
+    $hidden = Hide-Split $list
+    Invoke-PadAction $hidden.Window "B9Detach-$id"
+    $list = Wait-BackgroundList 1
+    if ($guide.HasExited -or (Find-Preview PaneHeaderHide)) { throw 'Hidden detach damaged the guide or left a split.' }
+    Invoke-PadAction $list.Window "B9Show-$id"
+    $list = Wait-BackgroundList 1 $id
+    $tab = Check-Placement $list 4 $false
+    Assert-BackgroundLine '1  > 中文中文'
+    Invoke-PadAction $list.Window "B9Detach-$id"
+    $list = Wait-BackgroundList 1
+    Invoke-PadAction $list.Window "B9Split-$id"
+    $list = Wait-BackgroundList 1 $id
+    $second = Check-Placement $list 6 $true
+    if ($second.anchor -ne $first.anchor -or $second.leaf -eq $first.leaf -or $guide.HasExited) { throw 'Wrong anchor or reused stale leaf.' }
+    $list = Reopen-BackgroundList $list $workers
+    Invoke-PadAction $list.Window "B9Split-$id"
+    $list = Wait-BackgroundList 1 $id
+    $last = Check-Placement $list 8 $true
+    if ($last.anchor -eq $first.anchor -or $last.content -ne $first.content -or $second.content -ne $first.content -or $tab.content -ne $first.content) { throw 'Reopen replaced the content or reused the old anchor.' }
+    Assert-BackgroundLine '1  > 中文中文'
+    Invoke-SplitHeader Close $list.Window
+    if (!$child.WaitForExit(12000)) { throw 'Closing the managed pane left its client alive.' }
+    $list = Wait-BackgroundList 0
+    Wait-Preview 'only the ordinary guide after explicit close' { !(Find-Preview PaneHeaderHide) -and (Find-Preview B9Start).Current.IsEnabled } | Out-Null
+    Write-Host "Same session $id PID $($child.Id) content=$($first.content): split, hide, restore, hidden detach, tab, split, zero windows, new split, close."
+    if (![PreviewWindows]::CloseHost($owner.Id, $list.Window)) { throw 'Final guide close failed.' }
+}
+
 function Test-BackgroundPads([string]$Scenario) {
     if (!(Test-Path "$layout\.cold-bind-background-smoke") -or !(Test-Path "$layout\ColdBindPad.exe")) { throw 'Not a B9 smoke layout.' }
     $list = Wait-BackgroundList 0
@@ -870,6 +996,9 @@ if ($ColdBind -and (Test-Path "$layout\.cold-bind-manual")) {
 if ($ColdBind -and (Test-Path "$layout\.cold-bind-background")) {
     $scenarios = if ($LifetimeOnly) { 'BackgroundLifetime', 'BackgroundEmpty' } else { 'BackgroundRoundTrip', 'BackgroundEmpty' }
 }
+if ($ColdBind -and (Test-Path "$layout\.cold-bind-split-smoke")) {
+    $scenarios = if (Test-Path "$layout\.cold-bind-mismatch") { 'SplitRollback' } else { 'SplitRoundTrip', 'SplitPromotion' }
+}
 if ($WaitForExpiry) { $scenarios += 'Expiry' }
 foreach ($scenario in $scenarios) {
     if (Get-Process WindowsTerminal -ErrorAction SilentlyContinue | Where-Object Path -eq $Executable) { throw 'Layout is already in use.' }
@@ -886,6 +1015,9 @@ foreach ($scenario in $scenarios) {
                     if ($text -like 'READY *') { $text }
                 }
                 Write-Host $report
+                if ((Test-Path "$layout\.cold-bind-startup-close") -and $report -notmatch 'early=true exit=C000013A') {
+                    throw 'Expected a normal CTRL_CLOSE termination, not an aborted client initialization.'
+                }
                 Assert-Owner
                 $prefix = "Local\WT.SessionSmoke.$($owner.Id)."
                 $zero = [Threading.EventWaitHandle]::OpenExisting($prefix + 'zero')
@@ -900,6 +1032,7 @@ foreach ($scenario in $scenarios) {
                     $passed.Dispose()
                 }
             }
+            elseif ($scenario -like 'Split*') { Test-BackgroundSplit $scenario }
             elseif ($scenario -like 'Background*') { Test-BackgroundPads $scenario }
             elseif ($scenario -like 'Pad*') { Test-ManualPad $scenario }
             elseif ($ColdBind) { Test-ColdFrame }

@@ -66,6 +66,7 @@ namespace TerminalAppUnitTests
         TEST_METHOD(OwnerClaimRetention);
         TEST_METHOD(OwnerClaimInvalidation);
         TEST_METHOD(OwnerClaimLayout);
+        TEST_METHOD(OwnerSplitAnchorAndStaleClose);
         TEST_METHOD(OwnerBoundExit);
         TEST_METHOD(OwnerBoundResize);
         void _claimCompetition(bool bindBeforeExit);
@@ -1684,6 +1685,68 @@ namespace TerminalAppUnitTests
             VERIFY_ARE_EQUAL(S_FALSE, owner.manager->AbortIndependent(claim));
         });
         VERIFY_IS_TRUE(record.released.wait(8000));
+    }
+
+    void HeadlessContentTests::OwnerSplitAnchorAndStaleClose()
+    {
+        Owner owner;
+        Manager::IndependentStart receipt;
+        wil::shared_event ready;
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            receipt = owner.manager->StartIndependent(*settings, recipe(L"final screen"), 120, 40);
+            VERIFY_ARE_EQUAL(S_OK, receipt.launch.result);
+            ready = finalized(owner.manager->TryLookupIndependent(receipt.launch.sessionId));
+        });
+        VERIFY_IS_TRUE(ready.wait(8000));
+        owner.run([&] {
+            const auto id = receipt.launch.sessionId;
+            const auto window = owner.manager->CreateIndependentWindow(42);
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            const winrt::Windows::Foundation::Collections::ValueSet args;
+            const TerminalConnection::ConptyConnection original;
+            original.Initialize(args);
+            const auto anchor = owner.manager->CreateCore(*settings, *settings, original);
+            auto target = newTab(window);
+            Claim claim;
+            Binding binding;
+            const auto retry = HRESULT_FROM_WIN32(ERROR_RETRY);
+            target.anchor = Manager::SplitAnchor{ 7, receipt.contentId, id };
+            VERIFY_ARE_EQUAL(retry, owner.manager->ClaimIndependent(id, target, claim));
+            target.anchor = Manager::SplitAnchor{ 0, anchor.Id(), original.SessionId() };
+            VERIFY_ARE_EQUAL(retry, owner.manager->ClaimIndependent(id, target, claim));
+            target.anchor->paneContentId = 7;
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, target, claim));
+            auto different = target;
+            ++different.anchor->paneContentId;
+            VERIFY_ARE_EQUAL(retry, owner.manager->CommitIndependent(claim, different, binding));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, target, claim));
+            args.Insert(L"sessionId", winrt::box_value(original.SessionId()));
+            const TerminalConnection::ConptyConnection replacement;
+            replacement.Initialize(args);
+            owner.manager->RestartNativeAgentConnectionTracking(anchor.Id(), replacement);
+            anchor.Core().Connection(replacement);
+            VERIFY_ARE_EQUAL(retry, owner.manager->CommitIndependent(claim, target, binding));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, target, claim));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->CommitIndependent(claim, target, binding));
+            owner.manager->MarkAgentHelper(anchor.Id());
+            VERIFY_ARE_EQUAL(binding.generation, owner.manager->IndependentViewGeneration(id));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->DetachIndependent(binding));
+            target.revision = window->Revision();
+            VERIFY_ARE_EQUAL(retry, owner.manager->ClaimIndependent(id, target, claim)); // No helper anchors.
+            anchor.Close();
+            VERIFY_ARE_EQUAL(retry, owner.manager->ClaimIndependent(id, target, claim)); // No gone anchors.
+            const auto old = binding;
+            VERIFY_IS_FALSE(owner.manager->CloseIndependentView(old));
+            target = newTab(window);
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->ClaimIndependent(id, target, claim));
+            VERIFY_ARE_EQUAL(S_OK, owner.manager->CommitIndependent(claim, target, binding));
+            VERIFY_IS_FALSE(owner.manager->CloseIndependentView(old));
+            VERIFY_ARE_EQUAL(binding.generation, owner.manager->IndependentViewGeneration(id));
+            VERIFY_IS_TRUE(owner.manager->CloseIndependentView(binding));
+            VERIFY_IS_FALSE(owner.manager->CloseIndependentView(binding));
+        });
+        VERIFY_IS_TRUE(receipt.released.wait(8000));
     }
 
     void HeadlessContentTests::OwnerClaimLayout()

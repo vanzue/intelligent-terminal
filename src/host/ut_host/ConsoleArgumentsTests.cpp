@@ -31,6 +31,7 @@ public:
 
     TEST_METHOD(HeadlessArgTests);
     TEST_METHOD(SignalHandleTests);
+    TEST_METHOD(ClientConnectionAcknowledgement);
     TEST_METHOD(FeatureArgTests);
 };
 
@@ -962,6 +963,28 @@ void ConsoleArgumentsTests::HeadlessArgTests()
                                     false, // inheritCursor
                                     false), // runAsComServer
                    true); // successful parse?
+}
+
+void ConsoleArgumentsTests::ClientConnectionAcknowledgement()
+{
+    const std::wstring headless{ L"OpenConsole.exe --headless --signal 0x10 --server 0x20" };
+    auto line = headless;
+    auto ordinary = CreateAndParse(line, nullptr, nullptr);
+    VERIFY_IS_NULL(ordinary.TakeClientConnectedEvent());
+
+    line = headless + L" --clientConnected 0x30";
+    auto managed = CreateAndParse(line, nullptr, nullptr);
+    VERIFY_ARE_EQUAL(ULongToHandle(0x30), managed.TakeClientConnectedEvent());
+    VERIFY_IS_NULL(managed.TakeClientConnectedEvent());
+    VERIFY_IS_TRUE(managed.GetClientCommandline().empty());
+
+    for (const auto* invalid : { L" --clientConnected", L" --clientConnected 0x0", L" --clientConnected 0x10", L" --clientConnected 0x20", L" --clientConnected 0x30 --clientConnected 0x40" })
+    {
+        line = headless + invalid;
+        CreateAndParseUnsuccessfully(line, nullptr, nullptr);
+    }
+    line = L"OpenConsole.exe --clientConnected 0x30";
+    CreateAndParseUnsuccessfully(line, nullptr, nullptr);
 }
 
 void ConsoleArgumentsTests::SignalHandleTests()

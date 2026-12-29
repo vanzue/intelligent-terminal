@@ -147,6 +147,24 @@ resource cleanup, not root or process-tree exit. A process exit code is a
 separate observation. This private one-shot connection cannot establish owner
 registration, approval or logical request idempotency.
 
+### Close during first-client connection
+
+On the managed path, a private [static-library entry](../../../src/inc/ConptySession.h)
+gives the matching side-by-side OpenConsole a single acknowledgement event.
+[The host](../../../src/server/IoDispatchers.cpp) signals it **after** completing
+the first console connection request. The terminal application does not inherit
+this event. Neither the public pseudoconsole handle layout nor the public
+creation methods change. This path requires the matching OpenConsole, not the
+inbox fallback.
+
+`CloseIndependent` still withdraws the record immediately. On the cleanup
+worker, [CancelAndWait](../../../src/cascadia/TerminalConnection/ConptyConnection.cpp)
+keeps the reader and writer available for the initial device-attributes
+exchange until attach is acknowledged or the reader ends. The wait consumes
+the existing cancellation budget. It does not block launch or require a
+prompt, first byte from the application or painted frame. A timeout is not
+proof of process exit. See the [startup-close regression](12-validation-and-proof.md#u1-one-terminal-in-a-split-or-a-tab).
+
 ### Separate launch from session readiness
 
 For a cooperating agent, establish the return route before assigning work.

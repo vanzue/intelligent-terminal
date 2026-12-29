@@ -207,7 +207,9 @@ timestamp, claim/binding phase and generation. These are observations, not
 an input route, a wait result or an atomic snapshot of the OS and parser.
 The [B9 list](../../../src/cascadia/ut_app/HeadlessContent/ColdBindBackground.h)
 uses this snapshot for PID and binding state; its controls still only operate
-on its own fixed pads.
+on its own fixed pads. [U1](08-system-architecture.md#the-first-shared-split-adapter)
+lets the same record borrow a real split or a new tab. The pane host can be
+hidden and restored without changing the binding or restarting the process.
 
 ## Migration and exit tests
 

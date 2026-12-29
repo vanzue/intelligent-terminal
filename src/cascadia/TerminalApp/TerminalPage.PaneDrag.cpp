@@ -327,6 +327,7 @@ namespace winrt::TerminalApp::implementation
             _changingTabLayout || _rearranging || _removing || _mutatingTabCollections || _receivingContentTransfer ||
             _windowCloseAccepted || _windowPanesShutdown || !_GetTabIndex(*sourceTab) || !_GetTabIndex(*destination) ||
             *sourceTab == _settingsTab || *destination == _settingsTab || sourceTab->OrdinaryPaneCount() < 2 ||
+            sourceTab->HasIndependentPane() || destination->HasIndependentPane() ||
             source->IsAgentPane() || target.anchor->IsAgentPane() || (sourceTab == destination && target.tabHeader) ||
             sourceTab->IsChangingPaneVisibility() || destination->IsChangingPaneVisibility() ||
             !sourceTab->OwnsPane(source) || !destination->OwnsPane(target.anchor))

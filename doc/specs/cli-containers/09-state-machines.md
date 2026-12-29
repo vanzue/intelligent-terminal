@@ -98,7 +98,7 @@ same record and ticket again before publication. An expired or superseded
 ticket cannot withdraw the current reservation. The [pin model](13-interleavings.md#owner-only-bind-experiment-retention-and-stale-tickets)
 checks the ordering even if a sweep is split across two dispatcher turns.
 
-The [access probe](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2046)
+The [access probe](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2143)
 requires a connected transport and pending parser, or a sealed screen for the
 same session. If a live claim becomes final, fail the old commit and require
 a fresh read-only selection. If a bound session later seals, resolving the
@@ -115,6 +115,12 @@ cleanup is deferred. EOF during the unresolved handoff does not certify the
 new grid as a complete final screen. A production adapter must
 fence all UI callbacks at delivery, including the interval between transport
 termination and owner notification.
+
+[U1](12-validation-and-proof.md#u1-one-terminal-in-a-split-or-a-tab) adds a
+layout transition **within** Bound. Hide keeps the slot, control and engine;
+restoration must paint again but does not increase the binding generation.
+Detach is valid from either visible or hidden. A delayed pane close must
+match the currently bound generation before it can retire content.
 
 ## Thread and I/O rules
 

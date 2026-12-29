@@ -104,6 +104,8 @@ namespace winrt::TerminalApp::implementation
             verify(shown);
 
             stage(L"Independent");
+            const auto directory = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(nullptr) }.parent_path();
+            const auto early = std::filesystem::is_regular_file(directory / L".cold-bind-startup-close");
             const auto receipt = IndependentPreview::StartCounter(*owner, page->_settings, true);
             THROW_IF_FAILED(receipt.launch.result);
             const auto managed = receipt.launch.sessionId;
@@ -115,7 +117,7 @@ namespace winrt::TerminalApp::implementation
                 const auto core = owner->TryLookupIndependent(managed).Core();
                 THROW_IF_FAILED(core.Connection().as<Microsoft::Terminal::TerminalConnection::IConptyLaunch>()->DuplicateRootProcess(root.addressof()));
                 const auto marker = fmt::format(L"PID {}", receipt.launch.rootPid);
-                while (std::wstring_view{ core.ReadBufferTail(1, 96) }.find(marker) == std::wstring_view::npos)
+                while (!early && std::wstring_view{ core.ReadBufferTail(1, 96) }.find(marker) == std::wstring_view::npos)
                 {
                     THROW_HR_IF(E_ABORT, WaitForSingleObject(root.get(), 0) != WAIT_TIMEOUT);
                     THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_TIMEOUT), GetTickCount64() >= deadline);
@@ -128,15 +130,20 @@ namespace winrt::TerminalApp::implementation
             THROW_HR_IF(E_UNEXPECTED, !snapshot || !snapshot->independent || snapshot->process.root.pid != receipt.launch.rootPid);
             THROW_HR_IF(E_FAIL, snapshot->independent->presentation != ContentManager::Presentation::Unbound || absent.SessionId != guid{});
             THROW_HR_IF(E_FAIL, snapshot->process.state != State::Connected || snapshot->process.root.hasExitCode);
-            stage(L"Closing independent counter");
             THROW_HR_IF(E_FAIL, !owner->CloseIndependent(managed));
             close.release();
+            THROW_HR_IF(E_UNEXPECTED, owner->TryGetSessionSnapshot(managed).has_value());
+            report.Text(fmt::format(L"Closing PID {} early={}", receipt.launch.rootPid, early));
             // Resource release does not mean process exit. The brief counter
             // runs for ten seconds; do not accept its natural expiry as Close.
             const auto stopping = GetTickCount64() + 6000;
             while (!receipt.released.wait(0) || WaitForSingleObject(root.get(), 0) != WAIT_OBJECT_0)
             {
-                THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_TIMEOUT), GetTickCount64() >= stopping);
+                if (GetTickCount64() >= stopping)
+                {
+                    report.Text(fmt::format(L"Closing PID {} early={} released={} wait={}", receipt.launch.rootPid, early, receipt.released.wait(0), WaitForSingleObject(root.get(), 0)));
+                    THROW_HR(HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+                }
                 co_await winrt::resume_after(std::chrono::milliseconds{ 50 });
                 co_await ui;
             }
@@ -153,12 +160,14 @@ namespace winrt::TerminalApp::implementation
             passed.create(wil::EventOptions::None, (prefix + L"passed").c_str());
             const guid retained{ restoredTab->StableId() };
             restoredTab->KeepRunning(true);
-            report.Text(fmt::format(L"READY visible/hidden/kept/restored pid={} session={} count={}->{} independent={} not a pane",
+            report.Text(fmt::format(L"READY visible/hidden/kept/restored pid={} session={} count={}->{} independent={} not a pane early={} exit={:08X}",
                                     visible.Pid,
                                     to_hstring(id).c_str(),
                                     before,
                                     after,
-                                    receipt.launch.rootPid));
+                                    receipt.launch.rootPid,
+                                    early,
+                                    code));
             const auto closing = GetTickCount64() + 18000;
             while (!zero.wait(0))
             {

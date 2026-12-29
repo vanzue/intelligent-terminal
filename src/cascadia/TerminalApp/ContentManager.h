@@ -122,12 +122,22 @@ namespace winrt::TerminalApp::implementation
             uint64_t _number{};
             uint64_t _revision{}; // Zero after withdrawal.
         };
+        // A split is anchored to an existing ordinary terminal, not to
+        // whichever leaf happens to be active when the layout completes.
+        struct SplitAnchor
+        {
+            uint32_t paneContentId{};
+            uint64_t contentId{};
+            winrt::guid sessionId{};
+            bool operator==(const SplitAnchor&) const = default;
+        };
         struct IndependentTarget
         {
             std::weak_ptr<IndependentWindow> window;
             uint64_t revision{};
             winrt::guid tabId{};
             winrt::guid leafId{};
+            std::optional<SplitAnchor> anchor{}; // Empty for a new tab.
         };
         struct IndependentClaim
         {
@@ -147,6 +157,7 @@ namespace winrt::TerminalApp::implementation
         HRESULT AbortIndependent(const IndependentClaim& claim) noexcept;
         HRESULT CommitIndependent(const IndependentClaim& claim, const IndependentTarget& staged, IndependentBinding& binding) noexcept;
         HRESULT DetachIndependent(const IndependentBinding& binding) noexcept;
+        bool CloseIndependentView(const IndependentBinding& binding);
         // Internal only. The result describes the signal, not a permission to paint.
         [[nodiscard]] Windows::Foundation::IAsyncOperation<int32_t> ResizeIndependent(const IndependentBinding& binding, uint32_t columns, uint32_t rows);
         Microsoft::Terminal::Control::ControlInteractivity ResolveIndependentView(const IndependentBinding& binding, bool& readOnly) const;
@@ -412,6 +423,7 @@ namespace winrt::TerminalApp::implementation
             uint64_t ticket{};
             uint64_t claimedAtMs{};
             bool finalAtClaim{};
+            uint64_t anchorSequence{};
             IndependentTarget target;
             bool Pinned(uint64_t now) const noexcept;
             void Unbind() noexcept;
@@ -471,7 +483,8 @@ namespace winrt::TerminalApp::implementation
             Close,
             Sweep
         };
-        bool _retireIndependent(const winrt::guid& sessionId, Retirement reason, uint64_t contentId = 0);
+        bool _retireIndependent(const winrt::guid& sessionId, Retirement reason, uint64_t contentId = 0, const IndependentBinding* binding = nullptr);
+        uint64_t _anchorSequence(const SplitAnchor& anchor) const noexcept;
         static void _FenceReplacedNativeAgentProgress(TerminalContent& content);
         static void _ConfirmNativeAgentOwner(TerminalContent& content, const winrt::hstring& providerId, const std::string& sessionId, const std::string& location);
         bool _UsesNativeAgentFallback(const TerminalContent& content) const noexcept;

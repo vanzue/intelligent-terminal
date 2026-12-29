@@ -39,7 +39,7 @@ if ($Owner) {
     $expected = 'OrdinaryContent', 'SessionSnapshotIdentity', 'OwnerRetainsFastExit', 'OwnerRejectsBeforeLaunch', 'OwnerClosesDuringOutput', 'OwnerRecordLimit',
         'OwnerAutomaticExpiry', 'OwnerPressureOrder', 'OwnerClosesDuringObserver', 'OwnerResourceStress', 'OwnerQuitBarrier', 'OwnerResizeReservations',
         'OwnerRecoveryAdmission', 'IconRegistrationFailure', 'OwnerSequenceBudget', 'OwnerPageBudget', 'OwnerImageBudget', 'OwnerRowBudget',
-        'OwnerClaimCompetition', 'OwnerClaimRetention', 'OwnerClaimInvalidation', 'OwnerClaimLayout', 'OwnerBoundExit', 'OwnerBoundResize'
+        'OwnerClaimCompetition', 'OwnerClaimRetention', 'OwnerClaimInvalidation', 'OwnerClaimLayout', 'OwnerSplitAnchorAndStaleClose', 'OwnerBoundExit', 'OwnerBoundResize'
     if ($ReaderFailure) {
         $connection = 'HeadlessReaderFailure'
         $expected = 'OwnerReaderFailure'
@@ -61,7 +61,7 @@ if ($Owner) {
     $tests = 'UnitTests_Control'
     $library = 'Control.Unit.Tests.dll'
     $filter = '*ControlCoreTests::NativeConpty*'
-    $expected = 'ProjectedGrid', 'RoundTrip', 'LaunchFailure', 'InvalidLaunch', 'FastExit', 'RootExit', 'StalledObserver', 'Cancel', 'DrainDeadline' |
+    $expected = 'ProjectedGrid', 'RoundTrip', 'LaunchFailure', 'InvalidLaunch', 'FastExit', 'StartupClose', 'RootExit', 'StalledObserver', 'Cancel', 'DrainDeadline' |
         ForEach-Object { "NativeConpty$_" }
 }
 if (-not $SkipBuild) {

@@ -2657,7 +2657,9 @@ std::pair<std::shared_ptr<Pane>, std::shared_ptr<Pane>> Pane::_Split(SplitDirect
 
     _lastActive = false;
 
-    if (animate)
+    // A staged independent destination must be measured at its final size
+    // before the owner commits. Never measure an animation's zero-width frame.
+    if (animate && !newPane->ContainsIndependentPane())
     {
         _SetupEntranceAnimation();
     }

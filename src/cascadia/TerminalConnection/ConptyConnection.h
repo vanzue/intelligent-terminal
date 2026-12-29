@@ -108,6 +108,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         wil::unique_hfile _pipe;
         std::unique_ptr<ConptyInput> _inputWriter;
         wil::unique_event _readOverlappedEvent;
+        wil::unique_event _clientConnected; // Managed only; never inherited by the terminal application.
         wil::unique_handle _hOutputThread;
         wil::unique_process_information _piClient;
         std::atomic<bool> _processStarted{ false };

@@ -12,13 +12,18 @@
 # fresh copy using fixed test input, then removes it like the automated probes.
 # -Background and -BackgroundSmoke are the B9 equivalents. Reopen the same
 # printed executable to find the original owner, not a second staged layout.
+# -SplitSmoke mounts one fixed pad beside the real guide and drives pane chrome.
+# Add -Mismatch for rollback in a deliberately too-short tab. -StageOnly creates
+# a fresh manual layout without opening it; reuse the printed executable.
 # -SessionSmoke checks process snapshots across hide, keep and restore using
 # only fixed counters. It does not start a COM client or require a visible frame.
+# Add -CloseAtLaunch to retire the independent client without waiting for output.
 # -BackgroundSmoke -LifetimeOnly checks process/view identity without requiring
 # a visible swap chain or submitting input, for occluded desktops.
 [CmdletBinding()]
 param(
     [switch] $SkipBuild,
+    [switch] $StageOnly,
     [switch] $Mismatch,
     [switch] $Rebind,
     [switch] $Reflow,
@@ -28,23 +33,27 @@ param(
     [switch] $ManualSmoke,
     [switch] $Background,
     [switch] $BackgroundSmoke,
+    [switch] $SplitSmoke,
     [switch] $SessionSmoke,
+    [switch] $CloseAtLaunch,
     [switch] $LifetimeOnly,
     [ValidateSet('CloseWindow', 'Exit', 'Retry')][string] $Lifecycle,
     [ValidateRange(1, 24)][int] $Repeat = 1
 )
 
 $ErrorActionPreference = 'Stop'
+if ($CloseAtLaunch -and !$SessionSmoke) { throw 'Use -CloseAtLaunch only with -SessionSmoke.' }
 if ($LifetimeOnly -and !$BackgroundSmoke) { throw 'Use -LifetimeOnly only with -BackgroundSmoke.' }
-$shelf = $Background -or $BackgroundSmoke
+$shelf = $Background -or $BackgroundSmoke -or $SplitSmoke
 $pad = $Manual -or $ManualSmoke -or $shelf
 $handsOn = $Manual -or $Background
+if ($StageOnly -and !$handsOn) { throw 'Use -StageOnly with -Manual or -Background.' }
 if ($SessionSmoke -and ($pad -or $Focus -or $Interaction -or $Lifecycle -or $Reflow -or $Rebind -or $Mismatch)) {
     throw 'Run -SessionSmoke on its own portable layout.'
 }
-if ($pad -and ((@($Manual, $ManualSmoke, $Background, $BackgroundSmoke | Where-Object { $_ }).Count -ne 1) -or
-    $Focus -or $Interaction -or $Lifecycle -or $Reflow -or $Rebind -or $Mismatch -or ($handsOn -and $Repeat -ne 1))) {
-    throw 'Choose one pad mode: -Manual, -Background, -ManualSmoke or -BackgroundSmoke. Only smoke modes support -Repeat.'
+if ($pad -and ((@($Manual, $ManualSmoke, $Background, $BackgroundSmoke, $SplitSmoke | Where-Object { $_ }).Count -ne 1) -or
+    $Focus -or $Interaction -or $Lifecycle -or $Reflow -or $Rebind -or ($Mismatch -and !$SplitSmoke) -or ($handsOn -and $Repeat -ne 1))) {
+    throw 'Choose one pad mode: -Manual, -Background, -ManualSmoke, -BackgroundSmoke or -SplitSmoke. Only smoke modes support -Repeat.'
 }
 if ($Focus) { $Interaction = $true }
 if ($Interaction) {
@@ -84,8 +93,10 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
     $verified = $false
     try {
         if ($SessionSmoke) { New-Item -ItemType File "$layout\.cold-bind-session-smoke" | Out-Null }
+        if ($CloseAtLaunch) { New-Item -ItemType File "$layout\.cold-bind-startup-close" | Out-Null }
         if ($shelf) { New-Item -ItemType File "$layout\.cold-bind-background" | Out-Null }
-        if ($BackgroundSmoke) { New-Item -ItemType File "$layout\.cold-bind-background-smoke" | Out-Null }
+        if ($BackgroundSmoke -or $SplitSmoke) { New-Item -ItemType File "$layout\.cold-bind-background-smoke" | Out-Null }
+        if ($SplitSmoke) { New-Item -ItemType File "$layout\.cold-bind-split-smoke" | Out-Null }
         if ($Manual -or $ManualSmoke) { New-Item -ItemType File "$layout\.cold-bind-manual" | Out-Null }
         if ($ManualSmoke) { New-Item -ItemType File "$layout\.cold-bind-manual-smoke" | Out-Null }
         if ($Mismatch) { New-Item -ItemType File "$layout\.cold-bind-mismatch" | Out-Null }
@@ -131,17 +142,22 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
         if ($pad) {
             # The ordinary first tab in each window is a static guide, not cmd.
             $null = $config.Remove('firstWindowPreference')
-            $config.initialCols = 106
-            $config.initialRows = if ($shelf) { 38 } else { 34 }
+            $config.initialCols = if ($shelf) { 160 } else { 106 }
+            $config.initialRows = if ($SplitSmoke -and $Mismatch) { 22 } elseif ($shelf) { 48 } else { 34 }
+            if ($shelf) {
+                # Leave room for both real pane headers, the guide and the 88x24 pad.
+                $config.tabLayout = 'horizontal'
+                $config.sidebarCollapsed = $true
+            }
             $config.profiles.list[0].name = if ($shelf) { 'B9 · 后台终端' } else { 'B8 · 使用说明' }
             $guide = if ($shelf) { 'background-guide' } else { 'guide' }
             $config.profiles.list[0].commandline = '"{0}\ColdBindPad.exe" {1}' -f $layout, $guide
             $config.profiles.list[0].startingDirectory = $layout
-            $config.profiles.list[0].font.size = 11
+            $config.profiles.list[0].font.size = if ($shelf) { 9 } else { 11 }
         }
         $config | ConvertTo-Json -Depth 6 | Set-Content -Encoding utf8NoBOM $settingsPath
         if ($handsOn) {
-            Start-Process -FilePath $exe -WorkingDirectory $layout
+            if (!$StageOnly) { Start-Process -FilePath $exe -WorkingDirectory $layout }
             $keep = $true
             if ($Background) {
                 Write-Host "B9: $exe"

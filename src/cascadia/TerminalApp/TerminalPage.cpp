@@ -16801,7 +16801,7 @@ namespace winrt::TerminalApp::implementation
 
         auto focusedTab{ _GetFocusedTabImpl() };
 
-        if (!focusedTab)
+        if (!focusedTab || focusedTab->HasIndependentPane())
         {
             return false;
         }
@@ -16838,7 +16838,7 @@ namespace winrt::TerminalApp::implementation
             auto targetTab = _GetTabImpl(_tabs.GetAt(tabIdx));
             // if the selected tab is not a host of terminals (e.g. settings)
             // don't attempt to add a pane to it.
-            if (!targetTab)
+            if (!targetTab || targetTab->HasIndependentPane())
             {
                 return false;
             }
@@ -16954,6 +16954,10 @@ namespace winrt::TerminalApp::implementation
                                     const std::shared_ptr<Pane>& sourcePane,
                                     const std::optional<winrt::Windows::Foundation::Point>& dragPoint)
     {
+        if (sourceTab->HasIndependentPane() || actions.empty())
+        {
+            return;
+        }
         const auto keepAlive = get_strong();
         const auto winRtActions{ winrt::single_threaded_vector<ActionAndArgs>(std::move(actions)) };
         const auto str{ ActionAndArgs::Serialize(winRtActions) };
@@ -17048,12 +17052,13 @@ namespace winrt::TerminalApp::implementation
                 return true;
             }
 
-            if (tab)
+            if (tab->HasIndependentPane())
             {
-                auto startupActions = tab->BuildStartupActions(BuildStartupKind::Content);
-                _MoveContent(std::move(startupActions), windowId, 0, tab, tab->GetRootPane());
-                return true;
+                return false;
             }
+            auto startupActions = tab->BuildStartupActions(BuildStartupKind::Content);
+            _MoveContent(std::move(startupActions), windowId, 0, tab, tab->GetRootPane());
+            return true;
         }
 
         const auto direction = args.Direction();
@@ -17540,7 +17545,7 @@ namespace winrt::TerminalApp::implementation
                                                  uint32_t tabIndex)
     {
         THROW_HR_IF(RPC_E_WRONG_THREAD, !Dispatcher().HasThreadAccess() || !source.Dispatcher().HasThreadAccess());
-        THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _receivingContentTransfer || !actions || actions.Size() == 0);
+        THROW_HR_IF(E_ILLEGAL_METHOD_CALL, _receivingContentTransfer || !actions || actions.Size() == 0 || sourceTab->HasIndependentPane());
         const auto keepAlive = get_strong();
         const auto previouslyFocused = _GetFocusedTab();
         const auto sourceSnapshot = ActionAndArgs::Serialize(actions);
@@ -17558,6 +17563,10 @@ namespace winrt::TerminalApp::implementation
         const auto targetTab = firstSplit && tabIndex < _tabs.Size() ? _GetTabImpl(_tabs.GetAt(tabIndex)) : nullptr;
         if (targetTab)
         {
+            if (targetTab->HasIndependentPane())
+            {
+                return false;
+            }
             // An older layout may have only the fixed assistant exposed. As
             // with a local move, reject it before suspending any controls or
             // creating a temporary tab that would steal the current selection.
@@ -18021,7 +18030,7 @@ namespace winrt::TerminalApp::implementation
         }
 
         // For now, prevent splitting the _settingsTab. We can always revisit this later.
-        if (*activeTab == _settingsTab)
+        if (*activeTab == _settingsTab || activeTab->HasIndependentPane())
         {
             return false;
         }

@@ -256,6 +256,7 @@ namespace ControlUnitTests
         TEST_METHOD(NativeConptyProjectedGrid);
         TEST_METHOD(NativeConptyInvalidLaunch);
         TEST_METHOD(NativeConptyFastExit);
+        TEST_METHOD(NativeConptyStartupClose);
         TEST_METHOD(NativeConptyStalledObserver);
         TEST_METHOD(NativeConptyLaunchFailure);
         TEST_METHOD(NativeConptyRoundTrip);
@@ -2205,6 +2206,39 @@ namespace ControlUnitTests
         VERIFY_FAILED(evidence->DuplicateRootProcess(late.addressof()));
         VERIFY_SUCCEEDED(evidence->GetLaunchEvidence(&facts));
         VERIFY_ARE_EQUAL(GetProcessId(root.get()), facts.rootPid);
+    }
+
+    void ControlCoreTests::NativeConptyStartupClose()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:0:45")
+        END_TEST_METHOD_PROPERTIES()
+        using namespace TerminalConnection;
+        const auto directory = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(wil::GetModuleInstanceHandle()) }.parent_path();
+        const auto settings = winrt::make_self<MockControlSettings>();
+        for (int i = 0; i < 4; ++i)
+        {
+            const ConptyConnection connection;
+            connection.Initialize(nativeLaunch(directory, L"silent close"));
+            const auto core = winrt::make_self<Control::implementation::ControlCore>(*settings, *settings, connection);
+            VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+            const auto evidence = connection.as<IConptyLaunch>();
+            const auto drain = connection.as<IConptyDrain>();
+            connection.Start();
+            wil::unique_handle root;
+            VERIFY_SUCCEEDED(evidence->DuplicateRootProcess(root.addressof()));
+            // No client output, layout, input or readiness delay. The host
+            // must finish attach before Close breaks the ConPTY signal pipe.
+            VERIFY_SUCCEEDED(drain->CancelAndWait(5000));
+            VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 6000));
+            DWORD code{};
+            VERIFY_WIN32_BOOL_SUCCEEDED(GetExitCodeProcess(root.get(), &code));
+            VERIFY_ARE_EQUAL(static_cast<DWORD>(STATUS_CONTROL_C_EXIT), code);
+            VERIFY_IS_TRUE(drain->TransportEnd() == DrainStatus::Cancelled);
+            core->Close();
+        }
     }
 
     void ControlCoreTests::NativeConptyStalledObserver()

@@ -43,6 +43,7 @@ public:
 
     bool HasSignalHandle() const;
     HANDLE GetSignalHandle() const;
+    HANDLE TakeClientConnectedEvent() noexcept;
 
     std::wstring GetOriginalCommandLine() const;
     std::wstring GetClientCommandline() const;
@@ -132,6 +133,7 @@ private:
     bool _createServerHandle = true;
     DWORD _serverHandle = 0;
     DWORD _signalHandle = 0;
+    DWORD _clientConnectedEvent = 0;
     bool _inheritCursor = false;
 
     [[nodiscard]] HRESULT _GetClientCommandline(_Inout_ std::vector<std::wstring>& args,

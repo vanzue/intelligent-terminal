@@ -532,10 +532,17 @@ PCONSOLE_API_MSG IoDispatchers::ConsoleHandleConnectionRequest(_In_ PCONSOLE_API
     pReceiveMsg->Complete.Write.Data = &ConnectionInformation;
     pReceiveMsg->Complete.Write.Size = sizeof(CD_CONNECTION_INFORMATION);
 
+    const wil::unique_handle connected{ Globals.launchArgs.TakeClientConnectedEvent() };
     if (FAILED(deviceComm->CompleteIo(&pReceiveMsg->Complete)))
     {
         CommandHistory::s_Free((HANDLE)ProcessData);
         gci.ProcessHandleList.FreeProcessData(ProcessData);
+    }
+    else if (connected)
+    {
+        // Notify the managed owner only after the actual attach reply. Closing
+        // the signal pipe during DA1 instead would abort client initialization.
+        LOG_IF_WIN32_BOOL_FALSE(SetEvent(connected.get()));
     }
 
     Tracing::s_TraceConsoleAttachDetach(ProcessData, true);

@@ -642,7 +642,13 @@ namespace winrt::TerminalApp::implementation
         return _retireIndependent(sessionId, Retirement::Close);
     }
 
-    bool ContentManager::_retireIndependent(const winrt::guid& sessionId, const Retirement reason, const uint64_t contentId)
+    bool ContentManager::CloseIndependentView(const IndependentBinding& binding)
+    {
+        _CheckThread();
+        return _retireIndependent(binding.sessionId, Retirement::Close, binding.contentId, &binding);
+    }
+
+    bool ContentManager::_retireIndependent(const winrt::guid& sessionId, const Retirement reason, const uint64_t contentId, const IndependentBinding* binding)
     {
         const auto expected = reason == Retirement::StartupFailure ? IndependentPhase::Starting : IndependentPhase::Available;
         const auto now = _now();
@@ -657,7 +663,8 @@ namespace winrt::TerminalApp::implementation
                 return false;
             }
             auto& slot = it->second;
-            if (slot.phase != expected || (contentId && slot.contentId != contentId))
+            if (slot.phase != expected || (contentId && slot.contentId != contentId) ||
+                (binding && (!slot.Matches(*binding) || !slot.view.Pinned(now))))
             {
                 return false;
             }
@@ -2159,6 +2166,19 @@ namespace winrt::TerminalApp::implementation
         return S_OK;
     }
 
+    uint64_t ContentManager::_anchorSequence(const SplitAnchor& anchor) const noexcept
+    {
+        // Called with _mutex held. Restart can reuse both the content ID and
+        // a profile-supplied session GUID but always changes this registration.
+        const auto it = _content.find(anchor.contentId);
+        if (!anchor.paneContentId || it == _content.end() || it->second.independent || it->second.agentHelper ||
+            anchor.sessionId == winrt::guid{} || it->second.sessionId != anchor.sessionId)
+        {
+            return 0;
+        }
+        return it->second.paneCreationSequence;
+    }
+
     HRESULT ContentManager::ClaimIndependent(const winrt::guid& sessionId, const IndependentTarget& target, IndependentClaim& claim) noexcept
     try
     {
@@ -2190,7 +2210,10 @@ namespace winrt::TerminalApp::implementation
         RETURN_HR_IF(RO_E_CLOSED, _admission != Admission::Open);
         RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_RETRY), window->_revision != target.revision || (!readOnly && slot.finalizedAtMs));
         RETURN_HR_IF(E_BOUNDS, _lastClaim == UINT64_MAX || view.generation >= UINT64_MAX - 1 || window->_revision == UINT64_MAX);
+        const auto anchorSequence = target.anchor ? _anchorSequence(*target.anchor) : 0;
+        RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_RETRY), target.anchor && !anchorSequence);
         view.phase = Presentation::Claimed;
+        view.anchorSequence = anchorSequence;
         view.ticket = ++_lastClaim;
         view.claimedAtMs = now;
         view.finalAtClaim = readOnly;
@@ -2247,9 +2270,10 @@ namespace winrt::TerminalApp::implementation
         constexpr auto retry = HRESULT_FROM_WIN32(ERROR_RETRY);
         RETURN_HR_IF(retry, !window || window != expected.window.lock() || window->_revision != expected.revision);
         RETURN_HR_IF(retry, staged.revision != expected.revision || staged.tabId != expected.tabId || staged.leafId != expected.leafId);
+        RETURN_HR_IF(retry, staged.anchor != expected.anchor || (staged.anchor && _anchorSequence(*staged.anchor) != view.anchorSequence));
         RETURN_HR_IF(retry, readOnly != view.finalAtClaim || (!readOnly && slot.finalizedAtMs));
-        // This experiment admits new tabs only. Neither a tab nor a leaf can
-        // be shared with another committed binding, even after a revision bump.
+        // New tabs and splits share one exclusive slot per terminal. This
+        // profile also limits each tab to one independently owned leaf.
         for (const auto& [id, other] : _independent)
         {
             const auto& bound = other.view;
@@ -2259,8 +2283,8 @@ namespace winrt::TerminalApp::implementation
                 return HRESULT_FROM_WIN32(ERROR_ALREADY_ASSIGNED);
             }
         }
-        // This publishes owner metadata only. A future layout adapter must
-        // supply the actual staged leaf and undo its own failed preparation.
+        // The anchor is a placement precondition, not a lifetime parent. The
+        // adapter verifies the staged tree and rolls back only its own leaf.
         view.phase = Presentation::Bound;
         view.ticket = 0;
         ++window->_revision;

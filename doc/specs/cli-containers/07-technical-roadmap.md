@@ -83,10 +83,9 @@ No new product entry point, UI attachment, CLI or application adapter is needed.
   The [isolated transport tests](12-validation-and-proof.md#m12a-native-conpty)
   cover stalled writes, cancellation, output drain status, bounded VT observer
   delivery, creation-time root evidence and literal CRT argument round trips.
-  The launch evidence is not a registry receipt. Before general launch,
-  qualify [Close during initial client connection](12-validation-and-proof.md#ts3-process-status)
-  separately from Close after the first application output. Check the original
-  root and console host, not just registry withdrawal.
+  The launch evidence is not a registry receipt. [Close during initial client connection](01-launch.md#close-during-first-client-connection)
+  has its own fixed-client regression. Continue to check the original root and
+  console host, not just registry withdrawal, before admitting new workloads.
 - **M1.2b — independent ownership.** The [private owner tests](12-validation-and-proof.md#m12b-handoff)
   exercise the real `ContentManager`, exact session lookup, bounded final
   text snapshots, timed retirement, delayed refunds and [reader setup failure](12-validation-and-proof.md#reader-setup-failure-after-creation).
@@ -147,6 +146,7 @@ as feasibility evidence, not M1 exit or a partial G3 pass.
 | [B7: focus and selection](12-validation-and-proof.md#b7-focus-and-selection) | B6 plus explicit XAML focus after the silent first frame. Verify local drag selection, switch to the shell and back, then detach the focused control. | Stop on the wrong focus or text provider, active composition, extra input, missing focus reports or incorrect shell restoration. No global keys, language switching or real IME automation. |
 | [B8: hands-on input pad](12-validation-and-proof.md#b8-hands-on-input-pad) | Dedicated instrumented Debug layout, one fixed line editor, two windows, same 88 × 24 size, 15 minutes. Check unfinished input, explicit detach, new window and return. | Stop on a second pad, stale input, a queued detach during composition, changed PID, lost line or orphaned work. Manual candidate checks are not automated evidence. |
 | [B9: background list](12-validation-and-proof.md#b9-background-list) | Separate instrumented layout, up to three fixed pads and one borrowed view. Window X explicitly detaches the B9 view first. Reopen through the original executable with no auto-attach. | Stop on a new owner, extra pad, lost unfinished line, stale view, incorrect clock or termination of another row. No recovery across owner death. |
+| [U1: one terminal in a split or a tab](12-validation-and-proof.md#u1-one-terminal-in-a-split-or-a-tab) | Reuse the real pane tree and visibility controls. Hide and restore without rebinding; detach while hidden, attach in a tab, then show in another window. | Reject a stale anchor or a split that cannot fit. Check exact leaf promotion, stale close, zero-window recovery and startup cancellation separately. |
 | Local interactive preview | G2 reviewed and passed for the intended workload. Verify claim, first frame, input revocation, local recovery, close and postcommit failure handling on that exact path. | Keep the entry hidden if any required path is missing. A fixed counter is not qualification for user-selected executables. |
 | General command admission | Qualify actual whole-process costs and pressure policy for the broader workload. Public control also requires G3 and G4. | Do not treat test budgets, a GUID or a successful preview as permission to launch. |
 

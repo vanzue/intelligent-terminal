@@ -392,6 +392,13 @@ int wmain(int argc, wchar_t** argv)
     {
         return 37;
     }
+    if (role == L"silent close")
+    {
+        // No prompt or readiness byte. Bound a missed cancellation without
+        // letting natural exit masquerade as a successful console close.
+        Sleep(10000);
+        return 71;
+    }
     if (role == L"resize fixture")
     {
         const auto result = resizeFixture();

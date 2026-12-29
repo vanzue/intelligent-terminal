@@ -5,7 +5,7 @@
 
 #include "ColdBindTrace.h"
 #include "ColdBindInteraction.h"
-#include "../../TerminalApp/BasicPaneEvents.h"
+#include "../../TerminalApp/IndependentSplit.h"
 #include "../../TerminalApp/Tab.h"
 
 extern "C" {
@@ -25,7 +25,7 @@ namespace winrt::TerminalApp::implementation
         using Queue = Windows::System::DispatcherQueue;
         using Button = Windows::UI::Xaml::Controls::Button;
         using Automation = Windows::UI::Xaml::Automation::AutomationProperties;
-        using Settings = Microsoft::Terminal::Settings::Model::CascadiaSettings;
+        using Leaf = IndependentPaneContent;
 
         enum class Lifecycle
         {
@@ -35,26 +35,6 @@ namespace winrt::TerminalApp::implementation
             Retry
         };
         static constexpr unsigned retryCycles = 6;
-
-        struct Leaf : implements<Leaf, IPaneContent>, BasicPaneEvents
-        {
-            guid id{ ::Microsoft::Console::Utils::CreateGuid() };
-            Windows::UI::Xaml::Controls::Grid root;
-            Windows::UI::Xaml::FrameworkElement GetRoot() const { return root; }
-            void UpdateSettings(const Settings&) {}
-            Windows::Foundation::Size MinimumSize() const { return {}; }
-            void Focus(Windows::UI::Xaml::FocusState) {}
-            void Close() { root.Children().Clear(); }
-            Microsoft::Terminal::Settings::Model::INewContentArgs GetNewTerminalArgs(BuildStartupKind) const { return nullptr; }
-            hstring title{ L"Cold bind" };
-            hstring Title() const { return title; }
-            uint64_t TaskbarState() const { return 0; }
-            uint64_t TaskbarProgress() const { return 0; }
-            bool ReadOnly() const { return false; }
-            hstring Icon() const { return {}; }
-            Windows::Foundation::IReference<Windows::UI::Color> TabColor() const { return nullptr; }
-            Windows::UI::Xaml::Media::Brush BackgroundBrush() const { return nullptr; }
-        };
 
         struct Manual;
         struct Background;
@@ -227,6 +207,28 @@ namespace winrt::TerminalApp::implementation
             THROW_HR_IF(E_UNEXPECTED, trace.starts != 1 || trace.grids != 1 || trace.resizes != (trace.reflowed ? 2u : 1u) || trace.writes != writes);
         }
 
+        // Split/close may promote a surviving leaf into a different Pane.
+        // Resolve by the layout's content key and the original IPaneContent.
+        std::shared_ptr<Pane> installedLeaf() const
+        {
+            if (!tab || !leaf || !tab->GetRootPane())
+            {
+                return nullptr;
+            }
+            if (target.anchor)
+            {
+                return IndependentSplit::Find(tab, layoutId, leaf);
+            }
+            const auto current = tab->GetRootPane();
+            return current->GetContent() == *leaf ? current : nullptr;
+        }
+
+        bool hidden() const
+        {
+            const auto current = installedLeaf();
+            return current && current->IsHidden();
+        }
+
         void verifyTarget(TerminalPage& page)
         {
             DWORD pid{};
@@ -263,6 +265,14 @@ namespace winrt::TerminalApp::implementation
                 THROW_HR_IF(E_UNEXPECTED, owner.DetachIndependent(binding) != S_OK);
                 binding = {};
             }
+            if (leaf)
+            {
+                leaf->Disarm();
+                if (leaf->Closed())
+                {
+                    view = nullptr; // Explicit pane close already released this presentation.
+                }
+            }
             if (view)
             {
                 view.CursorVisibility(Microsoft::Terminal::Control::CursorDisplayState::Default);
@@ -288,8 +298,16 @@ namespace winrt::TerminalApp::implementation
             }
             else if (tab && page._GetTabIndex(*tab))
             {
-                page._RemoveTab(*tab, true);
+                if (target.anchor)
+                {
+                    IndependentSplit::Remove(page, tab, layoutId, leaf);
+                }
+                else
+                {
+                    page._RemoveTab(*tab, true);
+                }
             }
+            layoutId = 0;
             tab = nullptr;
             pane.reset();
             leaf = nullptr;
@@ -1010,6 +1028,7 @@ namespace winrt::TerminalApp::implementation
         ContentManager::IndependentClaim claim;
         ContentManager::IndependentBinding binding, previousBinding;
         ContentManager::IndependentTarget target;
+        uint32_t layoutId{};
         std::shared_ptr<ContentManager::IndependentWindow> window;
         com_ptr<Tab> shell, tab;
         std::shared_ptr<Pane> pane;

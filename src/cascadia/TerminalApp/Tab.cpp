@@ -857,7 +857,9 @@ namespace winrt::TerminalApp::implementation
     {
         ASSERT_UI_THREAD();
 
-        if (kind == BuildStartupKind::Persist && !persistAgentPanes && _rootPane->IsAgentPane())
+        // A borrowed leaf has no restart recipe. Serializing a null argument
+        // would silently launch a default profile on restore or transfer.
+        if (HasIndependentPane() || (kind == BuildStartupKind::Persist && !persistAgentPanes && _rootPane->IsAgentPane()))
         {
             return {};
         }
@@ -2713,7 +2715,7 @@ namespace winrt::TerminalApp::implementation
 
     bool Tab::CanKeepRunning() const
     {
-        return _rootPane && _rootPane->WalkTree([](const auto& pane) -> std::shared_ptr<Pane> {
+        return _rootPane && !HasIndependentPane() && _rootPane->WalkTree([](const auto& pane) -> std::shared_ptr<Pane> {
             return pane->GetTerminalControl() ? pane : nullptr;
         });
     }
@@ -2721,6 +2723,10 @@ namespace winrt::TerminalApp::implementation
     void Tab::KeepRunning(const bool enabled)
     {
         ASSERT_UI_THREAD();
+        if (enabled && HasIndependentPane())
+        {
+            return; // An independent session cannot also belong to a kept group.
+        }
         if (enabled && !_keepRunning)
         {
             _keepRunningTelemetryId = winrt::hstring{ ::Microsoft::Console::Utils::GuidToString(::Microsoft::Console::Utils::CreateGuid()) };

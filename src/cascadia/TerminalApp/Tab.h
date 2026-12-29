@@ -115,6 +115,7 @@ namespace winrt::TerminalApp::implementation
         void HidePane();
         void ShowPane();
         bool HasHiddenPane() const;
+        bool HasIndependentPane() const noexcept { return _rootPane && _rootPane->ContainsIndependentPane(); }
         using PaneAction = ::Microsoft::Terminal::PanePresentation::Action;
         using PaneActivity = ::Microsoft::Terminal::PanePresentation::Activity;
         using PaneVisibility = ::Microsoft::Terminal::PanePresentation::Hidden;

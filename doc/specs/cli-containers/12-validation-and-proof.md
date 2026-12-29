@@ -1607,7 +1607,7 @@ the last query. Discard the group, require a lookup miss, normal host exit and
 no surviving fixture processes. Three fresh layouts passed; the hidden
 counters advanced from 1 to 2 on PIDs 59080, 54268 and 10972.
 
-**Open case: cancellation during startup.** An earlier version of this test
+**Initial failure: cancellation during startup.** An earlier version of this test
 closed a 15-minute counter immediately after reader setup without waiting for
 any application output. All three runs reported a successful lookup but left
 an active-layout warning. On inspection, two still had the counter and its
@@ -1615,8 +1615,8 @@ OpenConsole process after reservation release and owner exit. Those runs do
 not count. The driver now includes `HeadlessCounter` in its per-layout check
 and fails if an automated run leaves processes behind. The successful reruns
 prove close **after** the client is running, not arbitrary early cancellation.
-Qualify that race separately before general launch. Do not infer process exit
-from `Ready`, lookup withdrawal, or a zero resource charge.
+[U1](#u1-one-terminal-in-a-split-or-a-tab) tests the startup race separately.
+Do not infer process exit from `Ready`, lookup withdrawal, or a zero resource charge.
 
 | ARM64 Debug suite | Merged baseline | With the read-only slice |
 | --- | ---: | ---: |
@@ -1653,3 +1653,79 @@ server process was involved.
 | Lab | `TerminalPage.cpp` `8920406bb`, `ColdBindHost.h` `d0f943020`, `ColdBindSessions.h` `41843490e`, `ColdBindBackground.h` `72789b357` |
 | Tests | `HeadlessContentTests.cpp` `d78dadbe4`, `ControlCoreTests.cpp` `9262a40cd`, `PaneStatusTests.cpp` `9bf1c84c2`, `TerminalApp.UnitTests.vcxproj` `0deefac9e`, `ListenerConnection.Tests.cpp` `c8221c2c1` |
 | Drivers | `Test-ColdBind.ps1` `f8ce5a52a`, `Test-HeadlessPreview.ps1` `e1cf2527c`, `New-HeadlessPreview.ps1` `9b6db29d5`, `Run-HeadlessConpty.ps1` `ed555050a` |
+
+### U1 one terminal in a split or a tab
+
+**Scope:** isolated ARM64 Debug, Windows 11 build 26300. No new `wtcli`
+command, package registration, legacy pane endpoint for a borrowed terminal,
+or independent server process. The [split adapter](08-system-architecture.md#the-first-shared-split-adapter)
+uses the existing B9 launcher and a fixed 88 × 24 pad. Run serially from a
+native VS developer PowerShell 7. The split cases need a visible desktop.
+
+```powershell
+$probe = '.\src\cascadia\ut_app\HeadlessContent\Test-ColdBind.ps1'
+& $probe -SessionSmoke -CloseAtLaunch -Repeat 3
+& $probe -SkipBuild -SessionSmoke
+& $probe -SkipBuild -SplitSmoke -Repeat 3
+& $probe -SkipBuild -SplitSmoke -Mismatch -Repeat 3
+# Optional hands-on layout, not a test target:
+$exe = & $probe -SkipBuild -Background -StageOnly
+```
+
+**Startup close.** Before the [first-client acknowledgement](01-launch.md#close-during-first-client-connection),
+the new no-output-wait variant reproduced a released reservation with the
+original root still unsignaled after six seconds (`wait=258`, `0x800705B4`).
+The disposable counter was in loader error handling, not its application
+loop. The matching OpenConsole remained alive. That run was rejected. The
+same check now requires the original root to signal with `0xC000013A`,
+not initialization failure, expiry or a missing registry row. The
+[separate native test](../../../src/cascadia/UnitTests_Control/ControlCoreTests.cpp#L2211)
+cancels four silent clients immediately after launch without a GUI or first
+output delay. There is no new termination fallback or change to the normal
+interactive startup protocol.
+
+**Split round trip.** Invoke the real exercise pane's Hide button via UIA.
+Require a hidden row, advancing client clock, no sample button and the same
+content, leaf, anchor, binding, view and engine counts. Restore requires a
+new successful submission from that same engine. Detach while hidden and
+require the original guide to reclaim the space. Reattach in a tab, detach,
+return to a split beside the original guide, close the window and reopen the
+same executable. Require the same pad beside a **different** guide. Close the
+managed pane via its real header and verify only that client exits.
+
+One run held PID 81156 and content ID 2 throughout: binding generations
+`2 → 2 → 4 → 6 → 8`, one launch and one grid. The second `2` is restoration,
+not another attach. The final view showed `中文中文` without Enter. This is a
+fixed text-provider check, not acceptance of physical IME composition.
+
+**Promotion and rollback.** Close the last visible guide while the pad is
+hidden. The surviving leaf must become visible without a new binding. In a
+separate 22-row layout, the inert split was inserted but measured 200 DIPs
+high for a 345.6-DIP pad. Require rejection before commit, no leftover header
+or control, an intact guide and a still-stoppable background client. The
+[owner tests](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp#L1690)
+also reject a different anchor, same-GUID replacement, helper or gone anchor,
+and close callbacks from a superseded presentation.
+
+**ARM64 Debug qualification.** The 199 distinct TAEF cases passed: Control
+92, owner 25, native ConPTY 10, reader failure 1, program status and layout
+17, pane status 3, protocol parsing 20, console arguments 11, VT I/O 16 and
+legacy pseudoconsole creation 4. The ten native cases ran three times,
+including twelve immediate cancellations of silent clients. Repeated runs
+are not extra cases. The `wtcli` mock suite passed separately.
+
+The 42 portable scenarios passed: Reopen/Quit 2, startup close 3, post-output
+close 1, split round trip 3, promotion 3, rejected placement 3, B2–B7 13,
+B8 6, B9 lifetime-only 2 and B9 full round trip with empty restart 6. No
+automated fixture directories or clients remained. A separate, unlaunched
+hands-on layout does not count as a test. These cases cover fixed clients
+on a matching host, not a stalled or mismatched host, process-tree
+termination, arbitrary shell adoption or the G2/G3 gates.
+
+| U1 component | Source blobs over TS3 |
+| --- | --- |
+| First attach | `ConptySession.h` `df8290f02`, `winconpty.cpp` `8d8ee502b`, `ConsoleArguments.cpp` `08b66fe93`, `ConsoleArguments.hpp` `d32374357`, `IoDispatchers.cpp` `aa0199e04`, `ConptyConnection.cpp` `4ec7076e0`, `ConptyConnection.h` `ebc4fa7b6` |
+| Owner and adapter | `ContentManager.cpp` `ec6b09346`, `ContentManager.h` `34b99d7d2`, `IndependentPaneContent.h` `6e9f90f3a`, `IndependentSplit.h` `164abb8ff` |
+| Tree | `Pane.cpp` `778f2e85b`, `Pane.h` `9c4ff8dc7`, `Tab.cpp` `dbbfe83ca`, `Tab.h` `b59d0715c`, `TabManagement.cpp` `3153faf8e`, `TerminalPage.PaneDrag.cpp` `15775e62a`, `TerminalPage.cpp` `35355090c`, `TerminalPage.h` `c38b4aabf` |
+| Lab | `ColdBindBackground.h` `febf5b87e`, `ColdBindHost.h` `f196550f7`, `ColdBindManual.h` `6c2376af3`, `ColdBindPad.cpp` `e06e2965c`, `ColdBindSessions.h` `c244e54dc` |
+| Tests | `ConsoleArgumentsTests.cpp` `07809245e`, `ControlCoreTests.cpp` `d5c46a472`, `HeadlessConptyClient.cpp` `b005e7b98`, `Run-HeadlessConpty.ps1` `5fa7ee739`, `HeadlessContentTests.cpp` `0820c8e60`, `Test-ColdBind.ps1` `6e93552e1`, `Test-HeadlessPreview.ps1` `1e4d4b698` |

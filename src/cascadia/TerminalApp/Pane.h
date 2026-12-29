@@ -23,6 +23,9 @@
 #include "TaskbarState.h"
 #include "PanePresentation.h"
 #include "TerminalPaneContent.h"
+#ifdef WT_TEST_COLD_BIND
+#include "IndependentPaneContent.h"
+#endif
 
 // fwdecl unittest classes
 namespace TerminalAppLocalTests
@@ -174,6 +177,18 @@ public:
     bool ContainsReadOnly() const;
 
     bool ContainsAgentPane() const noexcept;
+    bool ContainsIndependentPane() const noexcept
+    {
+#ifdef WT_TEST_COLD_BIND
+        if (_IsLeaf())
+        {
+            return _content && _content.try_as<winrt::TerminalApp::implementation::IIndependentPane>();
+        }
+        return _firstChild->ContainsIndependentPane() || _secondChild->ContainsIndependentPane();
+#else
+        return false;
+#endif
+    }
     bool IsAgentPane() const noexcept;
     void IsAgentPane(bool value) noexcept;
     bool IsSourceOfAgentPane() const noexcept;

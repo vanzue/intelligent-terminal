@@ -9,6 +9,7 @@
 #endif
 
 #include <conpty-static.h>
+#include <ConptySession.h>
 #include <winmeta.h>
 
 #include "CTerminalHandoff.h"
@@ -558,7 +559,15 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
             // Check the final escaped length before even starting OpenConsole.
             auto cmdline = _nativeLaunch ? _nativeLaunch->EncodeCommandLine() : std::wstring{ _commandline };
             auto pipe = Utils::CreateOverlappedPipe(PIPE_ACCESS_DUPLEX, 128 * 1024);
-            THROW_IF_FAILED(ConptyCreatePseudoConsole(til::unwrap_coord_size(dimensions), pipe.client.get(), pipe.client.get(), _flags, &_hPC));
+            if (_applicationOutputOnly)
+            {
+                _clientConnected.create(wil::EventOptions::ManualReset);
+                THROW_IF_FAILED(::Microsoft::Console::CreateSessionPseudoConsole(til::unwrap_coord_size(dimensions), pipe.client.get(), pipe.client.get(), _flags, _clientConnected.get(), &_hPC));
+            }
+            else
+            {
+                THROW_IF_FAILED(ConptyCreatePseudoConsole(til::unwrap_coord_size(dimensions), pipe.client.get(), pipe.client.get(), _flags, &_hPC));
+            }
             _pipe = std::move(pipe.server);
             if (_applicationOutputOnly)
             {
@@ -972,6 +981,16 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         }
 
         const auto start = GetTickCount64();
+        if (_clientConnected && _transportEnd.load() == DrainStatus::Pending)
+        {
+            // CreateProcess and reader setup can both precede the client's
+            // console attach. Keep both directions alive for DA1 until the
+            // host has replied to that request. Do not wait for application
+            // output: a silent program must be just as cancellable. This wait
+            // is on the cleanup worker and consumes the existing timeout.
+            const HANDLE milestones[]{ _clientConnected.get(), _hOutputThread.get() };
+            RETURN_LAST_ERROR_IF(WaitForMultipleObjects(ARRAYSIZE(milestones), milestones, FALSE, timeout) == WAIT_FAILED);
+        }
         auto expected = DrainStatus::Pending;
         if (_transportEnd.compare_exchange_strong(expected, DrainStatus::Cancelling))
         {
@@ -1026,6 +1045,7 @@ namespace winrt::Microsoft::Terminal::TerminalConnection::implementation
         }
 
         _hOutputThread.reset();
+        _clientConnected.reset();
         _readOverlappedEvent.reset();
         _pipe.reset();
         {

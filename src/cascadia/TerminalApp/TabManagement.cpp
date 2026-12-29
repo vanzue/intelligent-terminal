@@ -637,6 +637,10 @@ namespace winrt::TerminalApp::implementation
     // - tab: tab to duplicate
     void TerminalPage::_DuplicateTab(const Tab& tab)
     {
+        if (tab.HasIndependentPane())
+        {
+            return;
+        }
         try
         {
             // TODO: GH#5047 - We're duplicating the whole profile, which might
@@ -1737,16 +1741,17 @@ namespace winrt::TerminalApp::implementation
         // This doesn't handle refocusing anything in particular, the
         // result will be that the last pane created is focused. In the
         // case of a single pane that is the desired behavior anyways.
-        auto state = pane->BuildStartupActions(0, 1, BuildStartupKind::None);
+        if (!pane->ContainsIndependentPane())
         {
+            auto state = pane->BuildStartupActions(0, 1, BuildStartupKind::None);
             ActionAndArgs splitPaneAction{};
             splitPaneAction.Action(ShortcutAction::SplitPane);
             SplitPaneArgs splitPaneArgs{ SplitDirection::Automatic, state.firstPane->GetTerminalArgsForPane(BuildStartupKind::None) };
             splitPaneAction.Args(splitPaneArgs);
 
             state.args.emplace(state.args.begin(), std::move(splitPaneAction));
+            _AddPreviouslyClosedPaneOrTab(std::move(state.args));
         }
-        _AddPreviouslyClosedPaneOrTab(std::move(state.args));
 
         winrt::com_ptr<Tab> owningTab;
         for (const auto& tab : _RuntimeTabs())

@@ -56,7 +56,7 @@ namespace winrt::TerminalApp::implementation
         size_t source{};
         weak_ref<TerminalPage> sourcePage;
         uint64_t sourceGeneration{};
-        bool smoke{}, needsFocus{}, prepared{};
+        bool smoke{}, needsFocus{}, prepared{}, hiddenSinceFrame{};
         unsigned samples{};
         uint64_t expires{}, transitionDeadline{};
         std::wstring note;
@@ -148,14 +148,14 @@ namespace winrt::TerminalApp::implementation
             RETURN_HR_IF(RO_E_CLOSED, !page || !host.binding.generation || !cookie || cookie != host.trace.binding || !host.tab || !host.pane || !host.leaf);
             RETURN_HR_IF(RO_E_CLOSED, host.binding.contentId != host.trace.presentingContent);
             RETURN_HR_IF(RO_E_CLOSED, page->_hostingHwnd != host.hwnd || page->_WindowProperties.WindowId() != host.number || !page->_GetTabIndex(*host.tab));
-            RETURN_HR_IF(RO_E_CLOSED, host.tab->GetRootPane() != host.pane || host.pane->GetContent() != *host.leaf);
+            RETURN_HR_IF(RO_E_CLOSED, host.leaf->Closed() || guid{ host.tab->StableId() } != host.target.tabId || !host.installedLeaf());
             bool readOnly{};
             const auto content = owner->ResolveIndependentView(host.binding, readOnly);
             return content && content == host.original && !readOnly ? S_OK : RO_E_CLOSED;
         }
         CATCH_RETURN()
 
-        void attach(TerminalPage& page, const hstring& title = L"B8 · 输入练习", const hstring& automationId = L"B8Pad")
+        void attach(TerminalPage& page, const hstring& title = L"B8 · 输入练习", const hstring& automationId = L"B8Pad", const std::optional<IndependentSplit>& split = std::nullopt)
         {
             THROW_HR_IF(E_UNEXPECTED, host.binding.generation || host.view || host.trace.atlas.load() || page._tabs.Size() != 1);
             host.hwnd = *page._hostingHwnd;
@@ -171,13 +171,29 @@ namespace winrt::TerminalApp::implementation
             const auto pixels = Control::GetProposedDimensions(core.Settings(), dpi, columns, rows);
             host.leaf = make_self<Leaf>();
             host.leaf->title = title;
-            host.target = { witness, witness->Revision(), ::Microsoft::Console::Utils::CreateGuid(), host.leaf->id };
+            host.target = { witness, witness->Revision(), split ? split->tabId : guid{ ::Microsoft::Console::Utils::CreateGuid() }, host.leaf->id };
+            if (split)
+            {
+                THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_RETRY), !split->Matches(page));
+                host.target.anchor = split->anchor;
+                host.leaf->minimum = { pixels.Width * 96.0f / dpi, pixels.Height * 96.0f / dpi };
+            }
             THROW_IF_FAILED(owner->ClaimIndependent(host.receipt.launch.sessionId, host.target, host.claim));
             host.pane = std::make_shared<Pane>(*host.leaf, true);
-            host.tab = make_self<Tab>(host.pane, to_hstring(host.target.tabId));
-            page._InitializeTab(host.tab, 1, true);
-            host.verifyTarget(page);
-            THROW_IF_FAILED(owner->CommitIndependent(host.claim, host.target, host.binding));
+            host.layoutId = host.pane->ContentId().value();
+            auto staged = host.target;
+            if (split)
+            {
+                host.tab = page._GetFocusedTabImpl();
+                staged = split->Stage(page, host.tab, host.target, host.pane, host.leaf);
+            }
+            else
+            {
+                host.tab = make_self<Tab>(host.pane, to_hstring(host.target.tabId));
+                page._InitializeTab(host.tab, 1, true);
+                host.verifyTarget(page);
+            }
+            THROW_IF_FAILED(owner->CommitIndependent(host.claim, staged, host.binding));
             // Different records can both be at generation 2. A late callback
             // from the first must never validate against the second one.
             THROW_HR_IF(E_BOUNDS, host.trace.binding == UINT64_MAX);
@@ -193,16 +209,24 @@ namespace winrt::TerminalApp::implementation
             host.view.Height(pixels.Height * 96.0 / dpi);
             host.view.OwningHwnd(reinterpret_cast<uint64_t>(host.hwnd));
             Automation::SetAutomationId(host.view, automationId);
-            host.leaf->root.Children().Append(host.view);
-            host.tab->Focused([weak = weak_from_this(), generation = host.binding.generation] {
-                if (const auto self = weak.lock(); self && self->host.binding.generation == generation)
+            host.leaf->Mount(host.view, [weak = owner->get_weak(), binding = host.binding] {
+                if (const auto manager = weak.get())
                 {
-                    self->needsFocus = true;
+                    manager->CloseIndependentView(binding);
                 }
             });
             phase = Phase::Presenting;
             transitionDeadline = GetTickCount64() + 15000;
-            THROW_HR_IF(E_FAIL, !page._SelectTab(1));
+            if (!split)
+            {
+                host.tab->Focused([weak = weak_from_this(), generation = host.binding.generation] {
+                    if (const auto self = weak.lock(); self && self->host.binding.generation == generation)
+                    {
+                        self->needsFocus = true;
+                    }
+                });
+                THROW_HR_IF(E_FAIL, !page._SelectTab(1));
+            }
         }
 
         void detach(TerminalPage& page, const bool closingWindow = false)
@@ -395,6 +419,22 @@ namespace winrt::TerminalApp::implementation
         void updatePresentation(TerminalPage& page, uint64_t now)
         {
             THROW_IF_FAILED(validate(host.trace.binding));
+            if (host.target.anchor && host.hidden())
+            {
+                // Hide is a layout change, not a detach. Keep the same Atlas
+                // engine and binding. A restored control must paint again.
+                hiddenSinceFrame = true;
+                needsFocus = false;
+                return;
+            }
+            if (std::exchange(hiddenSinceFrame, false))
+            {
+                host.trace.afterPanel = E_PENDING;
+                host.view.IsHitTestVisible(false);
+                host.view.IsTabStop(false);
+                phase = Phase::Presenting;
+                transitionDeadline = now + 15000;
+            }
             if (phase == Phase::Presenting)
             {
                 const auto& t = host.trace;

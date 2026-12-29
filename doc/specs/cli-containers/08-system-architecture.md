@@ -65,7 +65,7 @@ second public execution address.
 
 ### Internal ownership experiment
 
-The M1.2b [owner entry](../../../src/cascadia/TerminalApp/ContentManager.cpp#L290)
+The M1.2b [owner entry](../../../src/cascadia/TerminalApp/ContentManager.cpp#L380)
 is C++ only. It runs on the `ContentManager` dispatcher, not through the shell,
 a protocol verb or the kept-tab UI. Reserve record and grid capacity before
 allocation. Activate `ControlInteractivity` and query the [private grid interface](../../../src/cascadia/TerminalControl/HeadlessControl.h)
@@ -83,7 +83,7 @@ is released. This accounts for the grid, an executing observer, an outstanding
 final-screen reference and deferred connection destruction. It is not a process
 keep-alive or a byte quota.
 
-The [owner sweep](../../../src/cascadia/TerminalApp/ContentManager.cpp#L458)
+The [owner sweep](../../../src/cascadia/TerminalApp/ContentManager.cpp#L548)
 orders finalized, detached records by monotonic seal time, then content ID.
 Lookup enforces the original deadline even if the dispatcher tick is late.
 A timer reclaims expired records; an explicit pressure target can retire older
@@ -95,17 +95,17 @@ preview does not use this slot.
 
 ### Owner-only binding experiment
 
-A [claim](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2072) carries
+A [claim](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2182) carries
 only the session, content ID and an owner-issued ticket. Its target is stored
 by the owner. The ticket is not a reference to the control, a grant or a view
 generation. Aborting preparation discards that ticket without changing the
 unbound interval. A competing claim cannot steal it. Only a matching
-[commit](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2130) publishes
-a binding and increments the generation. [Detach](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2209)
+[commit](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2243) publishes
+a binding and increments the generation. [Detach](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2323)
 increments it again. A stale completion, abort, detach or lookup cannot change
 or resolve a successor.
 
-Each [window witness](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1967)
+Each [window witness](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2064)
 belongs to one manager. The slot keeps only a weak reference. Before commit
 compare the exact object, layout revision and planned tab and leaf identities
 with the staged destination. A layout change invalidates pending plans, not
@@ -116,20 +116,20 @@ real window, advance it on every relevant change, report close before releasing
 it and derive staged facts from the actual tree. A test witness cannot prove
 the existence, eligibility or layout of a real window.
 
-Both [live claims and bindings](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2018)
+Both [live claims and bindings](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2115)
 protect final content against expiry and pressure. The 30-second claim deadline
 is independent of the retention deadline. Lookups use the pin even if the
 retention timer is late. Check it at candidate selection and again at
-[retirement](../../../src/cascadia/TerminalApp/ContentManager.cpp#L555).
+[retirement](../../../src/cascadia/TerminalApp/ContentManager.cpp#L651).
 Unpinning never restarts retention. Explicit Close wins over either pin.
 Starting Quit cancels pending placements; cancelling Quit permits fresh claims
 without reviving an old ticket.
 
 ### Resize lifetime
 
-The internal [bound resize](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2183)
+The internal [bound resize](../../../src/cascadia/TerminalApp/ContentManager.cpp#L2297)
 reserves the exact binding on the owner dispatcher. The record keeps a weak
-reference to one [operation](../../../src/cascadia/TerminalApp/ContentManager.cpp#L519).
+reference to one [operation](../../../src/cascadia/TerminalApp/ContentManager.cpp#L609).
 While it is live, a second resize or detach returns busy and view resolution
 returns no control. No UI object travels to the worker. It holds the grid
 interface and a weak window witness, not the manager or a tab. The caller
@@ -142,6 +142,29 @@ pipe and the dispatcher does not wait for the resize. An issued resize cannot
 be undone. Dropping a completed async result is not required to unpin the
 record. The [B5 test](12-validation-and-proof.md#b5-resize-lifecycle) separates
 window close, natural EOF and a recoverable presentation error.
+
+### The first shared split adapter
+
+The [U1 adapter](../../../src/cascadia/TerminalApp/IndependentSplit.h) is
+compiled into the instrumented host only. It accepts one ordinary visible
+terminal as the sole anchor of a non-kept tab. Selection captures the tab,
+layout content key, runtime content ID, session GUID and a weak reference to
+the original connection. The owner also checks its registration sequence at
+claim and commit: even reusing the same GUID on restart does not match.
+
+The normal split operation places an [inert pane host](../../../src/cascadia/TerminalApp/IndependentPaneContent.h)
+to the right. Verify actual available space, the installed leaf and the
+original sibling before borrowing a control. Rollback removes only that leaf.
+The foreground guide can reflow during staging; this is not an invisible
+background placement API. The pad remains at 88 × 24. No launch recipe,
+broadcast writer or legacy protocol target is created for it.
+
+Hide and restore use the existing Tab visibility plan, not owner detach. The
+same control, Atlas engine and binding survive. After sibling removal, look up
+the promoted content rather than caching its old Pane pointer. Explicit pane
+close consumes the exact binding generation. Detach disarms close first and
+keeps the terminal. Group retention, duplicate, drag transfer and further
+ordinary splits of the mixed tab are not supported in this profile.
 
 ### Three different retention rules
 
@@ -311,7 +334,7 @@ admission. Reclaiming content removes the screen, not the separate, bounded
 operation outcome. Explicit close removes access to the screen without waiting
 for expiry. Removal from lookup is not proof of disposal:
 [`ControlInteractivity::Close`](../../../src/cascadia/TerminalControl/ControlInteractivity.cpp#L143)
-raises `Closed` before closing the core, and the [ordinary close handler](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1509)
+raises `Closed` before closing the core, and the [ordinary close handler](../../../src/cascadia/TerminalApp/ContentManager.cpp#L1606)
 can remove the table entry then. For managed content keep the lifetime reference
 and charges until callbacks, I/O and presentation resources are released.
 
