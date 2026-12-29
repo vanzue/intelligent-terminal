@@ -234,7 +234,11 @@ namespace winrt::TerminalApp::implementation
             DWORD pid{};
             THROW_HR_IF(RO_E_CLOSED, page._hostingHwnd != hwnd || !GetWindowThreadProcessId(hwnd, &pid) || pid != GetCurrentProcessId());
             THROW_HR_IF(RO_E_CLOSED, page._WindowProperties.WindowId() != number || !page.IsLoaded());
-            THROW_HR_IF(E_BOUNDS, page._tabs.Size() != 2 || page._GetTabIndex(*tab) != 1u || tab->GetRootPane() != pane || tab->GetLeafPaneCount() != 1);
+            const auto index = page._GetTabIndex(*tab);
+            THROW_HR_IF(E_BOUNDS, !index || tab->GetRootPane() != pane || tab->GetLeafPaneCount() != 1);
+            // The exact two-tab topology is a B2–B7 test assertion, not an
+            // admission rule for interactive windows or the background list.
+            THROW_HR_IF(E_BOUNDS, !trace.manual && (page._tabs.Size() != 2 || *index != 1u));
             THROW_HR_IF(E_UNEXPECTED, pane->GetContent() != *leaf || guid{ tab->StableId() } != target.tabId || leaf->id != target.leafId);
         }
 

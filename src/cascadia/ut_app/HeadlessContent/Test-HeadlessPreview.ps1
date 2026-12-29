@@ -1029,7 +1029,7 @@ if ($ColdBind -and (Test-Path "$layout\.cold-bind-background")) {
 if ($ColdBind -and (Test-Path "$layout\.cold-bind-split-smoke")) {
     $scenarios = if (Test-Path "$layout\.cold-bind-mismatch") { 'SplitRollback' } else { 'SplitRoundTrip', 'SplitPromotion' }
 }
-if ($shellLab) { $scenarios = 'PowerShellRoundTrip', 'PowerShellWindowlessExit', 'PowerShellStop' }
+if ($shellLab) { $scenarios = 'PowerShellMultiTab', 'PowerShellRoundTrip', 'PowerShellWindowlessExit', 'PowerShellStop' }
 if ($WaitForExpiry) { $scenarios += 'Expiry' }
 foreach ($scenario in $scenarios) {
     $shellRoots = [Collections.Generic.List[Diagnostics.Process]]::new()

@@ -155,9 +155,16 @@ namespace winrt::TerminalApp::implementation
         }
         CATCH_RETURN()
 
+        static bool canAttach(TerminalPage& page)
+        {
+            return page.IsLoaded() && page._hostingHwnd && page._WindowProperties.WindowId() && page._tabs.Size() != 0 &&
+                   !page._windowPanesShutdown && !page._windowCloseAccepted && !page._changingTabLayout &&
+                   !page._mutatingTabCollections && !page._removing && !page._rearranging && !page._receivingContentTransfer;
+        }
+
         void attach(TerminalPage& page, const hstring& title = L"B8 · 输入练习", const hstring& automationId = L"B8Pad", const std::optional<IndependentSplit>& split = std::nullopt)
         {
-            THROW_HR_IF(E_UNEXPECTED, host.binding.generation || host.view || host.trace.atlas.load() || page._tabs.Size() != 1);
+            THROW_HR_IF(E_UNEXPECTED, host.binding.generation || host.view || host.trace.atlas.load() || !canAttach(page));
             host.hwnd = *page._hostingHwnd;
             host.number = page._WindowProperties.WindowId();
             auto& witness = windows[active].witness;
@@ -190,7 +197,7 @@ namespace winrt::TerminalApp::implementation
             else
             {
                 host.tab = make_self<Tab>(host.pane, to_hstring(host.target.tabId));
-                page._InitializeTab(host.tab, 1, true);
+                page._InitializeTab(host.tab, page._tabs.Size(), true);
                 host.verifyTarget(page);
             }
             THROW_IF_FAILED(owner->CommitIndependent(host.claim, staged, host.binding));
@@ -225,7 +232,10 @@ namespace winrt::TerminalApp::implementation
                         self->needsFocus = true;
                     }
                 });
-                THROW_HR_IF(E_FAIL, !page._SelectTab(1));
+                // Layout and focus callbacks can reorder tabs. Select the
+                // installed tab by identity, never an assumed second slot.
+                const auto index = page._GetTabIndex(*host.tab);
+                THROW_HR_IF(E_FAIL, !index || !page._SelectTab(*index));
             }
         }
 
@@ -504,7 +514,7 @@ namespace winrt::TerminalApp::implementation
                     button.IsEnabled(enabled);
                 };
                 show(slot.detach, selected, selected && !busy);
-                show(slot.here, detached, detached && page->_tabs.Size() == 1);
+                show(slot.here, detached, detached && canAttach(*page));
                 show(slot.other, canOpen, canOpen);
                 show(slot.stop, selected || detached, !busy);
                 if (slot.sample)

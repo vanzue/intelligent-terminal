@@ -62,8 +62,19 @@ function Resume-ShellWork($Barrier) {
     if (!$Barrier.done.WaitOne(10000)) { throw 'No acknowledgement from the original PowerShell runspace.' }
 }
 
-function Test-PowerShellSession([ValidateSet('PowerShellRoundTrip','PowerShellWindowlessExit','PowerShellStop')][string]$Scenario) {
+function Test-PowerShellSession([ValidateSet('PowerShellMultiTab','PowerShellRoundTrip','PowerShellWindowlessExit','PowerShellStop')][string]$Scenario) {
     $list = Wait-BackgroundList 0
+    if ($Scenario -eq 'PowerShellMultiTab') {
+        # Reopening this exact executable with a visible window creates a
+        # second guide tab, not another PowerShell session or another owner.
+        $handoff = Start-Process $Executable -WorkingDirectory $layout -ArgumentList 'new-tab' -PassThru
+        if (!$handoff.WaitForExit(15000) -or $handoff.ExitCode) { throw 'Guide handoff failed.' }
+        $guides = @(Wait-Preview 'two guide tabs in this owner' {
+            $items = @(Get-Process ColdBindPad -ErrorAction SilentlyContinue | Where-Object Path -eq "$layout\ColdBindPad.exe")
+            if ([PreviewWindows]::Hosts($owner.Id).Count -ne 1) { throw 'Expected one window with two guides.' }
+            if ($items.Count -eq 2) { $items }
+        })
+    }
     Invoke-PadAction $list.Window 'B9Start'
     $list = Wait-BackgroundList 1
     $id = @($list.Rows.Keys)[0]
@@ -71,12 +82,31 @@ function Test-PowerShellSession([ValidateSet('PowerShellRoundTrip','PowerShellWi
     $workers = @{ $id = $child }
     $identity = 'U2-READY-' + $child.Id + '-' + ([guid]$id).ToString('D') + '-Workspace-65001'
     Write-Host "PowerShell owner=$($owner.Id) session=$id PID=$($child.Id)"
-    if ($Scenario -eq 'PowerShellStop') {
+    if ($Scenario -in 'PowerShellStop','PowerShellMultiTab') {
         Invoke-PadAction $list.Window 'B9Start'
         $list = Wait-BackgroundList 2
         $other = @($list.Rows.Keys | Where-Object { $_ -ne $id })[0]
         $workers[$other] = Get-ShellRoot $list $other
         if ($workers[$other].Id -eq $child.Id) { throw 'Two rows resolved to one shell.' }
+        if ($Scenario -eq 'PowerShellMultiTab') {
+            foreach ($target in $id, $other) {
+                $show = (Find-Preview "B9Show-$target").Current.IsEnabled
+                $split = (Find-Preview "B9Split-$target").Current.IsEnabled
+                Write-Host "Two guides and two shells: open=$show split=$split"
+                if (!$show -or !$split) {
+                    $list = Stop-BackgroundPad $list $workers $other
+                    $list = Stop-BackgroundPad $list $workers $id
+                    throw 'Extra guide tab disabled an eligible action.'
+                }
+            }
+            Invoke-PadAction $list.Window "B9Show-$other"
+            $list = Wait-BackgroundList 2 $other
+            $null = Wait-ShellText ('U2-READY-' + $workers[$other].Id + '-' + ([guid]$other).ToString('D')) -Prompt
+            if ((Find-Preview "B9Show-$id").Current.IsEnabled -or (Find-Preview "B9Split-$id").Current.IsEnabled) { throw 'A second simultaneous view was offered.' }
+            Invoke-PadAction $list.Window "B9Detach-$other"
+            $list = Wait-BackgroundList 2
+            if ($guides | Where-Object HasExited) { throw 'Detach closed a guide instead of the new tab.' }
+        }
         $list = Stop-BackgroundPad $list $workers $other
         Invoke-PadAction $list.Window "B9Split-$id"
         $list = Wait-BackgroundList 1 $id
@@ -84,6 +114,7 @@ function Test-PowerShellSession([ValidateSet('PowerShellRoundTrip','PowerShellWi
         Invoke-SplitHeader Close $list.Window
         if (!$child.WaitForExit(12000)) { throw 'Pane close left PowerShell alive.' }
         $list = Wait-BackgroundList 0
+        if ($Scenario -eq 'PowerShellMultiTab' -and ($guides | Where-Object HasExited)) { throw 'Split close damaged a sibling tab.' }
     } else {
         $hidden = New-ShellBarrier $id H
         $zero = New-ShellBarrier $id W

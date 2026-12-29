@@ -1799,3 +1799,24 @@ shells, host crash recovery, external input or general launch.
 | Launch | `NativeLaunch.h` `e4ccf8152`, `ConptyConnection.cpp` `dd724f9d9`, `ColdBindPowerShell.h` `2557c2b30` |
 | UI and workload | `ColdBindBackground.h` `9ca2bf7a4`, `ColdBindPad.cpp` `d7d20a355`, `ColdBindShellView.h` `d20eef038` |
 | Tests | `ControlCoreTests.cpp` `70de644ea`, `ColdBindShellSmoke.ps1` `a5dc51f85`, `Test-ColdBind.ps1` `b56a1047b`, `Test-HeadlessPreview.ps1` `eb13a70e1` |
+
+### U2 multiple guide tabs
+
+The original UI mistook a one-guide fixture assumption for a window-wide
+restriction. With two ordinary guide tabs and two unbound sessions the
+`PowerShellMultiTab` case reproduced `open=False split=False`. The list and
+activation path now share a window readiness check. A new tab is appended,
+verified by identity and selected by its current index. Only the selected
+tab must be a valid anchor for a split. The strict B2–B7 topology assertions
+remain confined to the scripted frame probes.
+
+Reran `Test-ColdBind.ps1 -SkipBuild -PowerShellSmoke` after rebuilding the
+instrumented host. Both rows reported `open=True split=True`. Open the second
+shell in a third tab, verify its own prompt, reject a second simultaneous
+view, detach, then split and close the first shell. Both guide processes must
+survive. All four PowerShell cases passed on ARM64 Debug. This follow-up is
+separate from the original U2 counts above.
+
+Changed source blobs: `ColdBindBackground.h` `6d05d6eba`, `ColdBindHost.h`
+`026b7db9e`, `ColdBindManual.h` `863c8fb49`, `ColdBindShellSmoke.ps1`
+`93bc934f6`, `Test-HeadlessPreview.ps1` `91186f1f5`.

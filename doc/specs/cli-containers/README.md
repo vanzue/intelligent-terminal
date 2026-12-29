@@ -92,8 +92,11 @@ $exe = & $probe -PowerShell -StageOnly # add -SkipBuild if binaries are current
 ```
 
 1. Choose **新建 PowerShell**. The new shell starts in this layout's `Workspace`
-   directory without opening a view. Choose **分屏打开** beside the guide, or
-   **打开** to use a new tab. Enlarge the window if the split cannot fit.
+   directory without opening a view. **打开** opens a new tab regardless of
+   the number of other tabs. **分屏打开** uses the selected ordinary single-pane
+   tab, not the first guide. Enlarge the window if the split cannot fit.
+   If a different shell already has a view (even a hidden one), choose
+   **回到后台** on that row before switching.
 2. In the shell, run `$x = 42; $PID`. Hide the pane via its header, then choose
    **恢复**. Choose **回到后台** and open the same row in the other placement.
 3. Run `Start-Sleep 10; $x++; $x` and close the **window** with X. Reopen

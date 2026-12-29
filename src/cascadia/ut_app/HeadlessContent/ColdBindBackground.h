@@ -294,7 +294,7 @@ namespace winrt::TerminalApp::implementation
 
         void show(TerminalPage& page, Window& window, Session& session, const std::optional<IndependentSplit>& destination)
         {
-            THROW_HR_IF(E_ILLEGAL_METHOD_CALL, display || !page.IsLoaded() || !page._hostingHwnd || !page._WindowProperties.WindowId() || page._tabs.Size() != 1);
+            THROW_HR_IF(E_ILLEGAL_METHOD_CALL, display || !Manual::canAttach(page));
             if (!window.witness)
             {
                 window.witness = owner->CreateIndependentWindow(page._WindowProperties.WindowId());
@@ -551,8 +551,21 @@ namespace winrt::TerminalApp::implementation
                     window.closeReview();
                 }
                 window.start.IsEnabled(reachable && !busy && owner->IndependentCharges().records < limit);
-                const auto closeHint = display ? L"关窗口会先解绑 · 关闭窗格或标签会终止" : L"关闭窗口后仍运行 · 重开同一程序可找回";
-                const auto hint = busy ? L"请先确认或取消候选词" : closeHint;
+                const auto canOpen = !display && Manual::canAttach(*page);
+                const auto canSplit = canOpen && IndependentSplit::Capture(*page).has_value();
+                auto hint = display ? L"关窗口会先解绑 · 关闭窗格或标签会终止" : L"关闭窗口后仍运行 · 重开同一程序可找回";
+                if (busy)
+                {
+                    hint = L"请先确认或取消候选词";
+                }
+                else if (display && ids.size() > 1)
+                {
+                    hint = L"一次显示一个会话 · 切换前请先点「回到后台」";
+                }
+                else if (canOpen && !canSplit && !ids.empty())
+                {
+                    hint = L"可点「打开」新建标签 · 分屏需要单窗格且未开启保持运行的终端标签";
+                }
                 const auto name = powerShell ? L"U2  ·  PowerShell 7" : L"B9  ·  后台终端";
                 const auto heading = fmt::format(L"{} {}/{}    {}    {}", name, ids.size(), limit, reachable ? hint : L"当前无法重新打开，已暂停新建", note);
                 if (window.heading.Text() != heading)
@@ -614,9 +627,9 @@ namespace winrt::TerminalApp::implementation
                         row.text.Text(text);
                     }
                     row.show.Visibility(mounted || finished ? Visibility::Collapsed : Visibility::Visible);
-                    row.show.IsEnabled(!display && page->_tabs.Size() == 1);
+                    row.show.IsEnabled(canOpen);
                     row.split.Visibility(mounted || finished ? Visibility::Collapsed : Visibility::Visible);
-                    row.split.IsEnabled(!display && page->_tabs.Size() == 1 && IndependentSplit::Capture(*page).has_value());
+                    row.split.IsEnabled(canSplit);
                     row.restore.Visibility(hidden ? Visibility::Visible : Visibility::Collapsed);
                     row.restore.IsEnabled(hidden && !busy);
                     row.detach.Visibility(local ? Visibility::Visible : Visibility::Collapsed);
