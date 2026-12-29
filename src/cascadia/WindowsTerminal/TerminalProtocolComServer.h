@@ -6,15 +6,13 @@
 #include <memory>
 #include <mutex>
 #include <string>
-#include <vector>
 
 #include <wrl/implements.h>
 #include <wrl/client.h>
 #include <wil/resource.h>
 
 #include "ITerminalProtocol.h"
-#include "../inc/BoundedDispatchQueue.h"
-#include "../TerminalProtocol/PaneDirectory.h"
+#include "../TerminalProtocol/TerminalServices.h"
 
 namespace Json
 {
@@ -33,14 +31,12 @@ namespace Json
 #define __CLSID_TerminalProtocolServer "D5B7C9E1-4F6A-4B8C-D9E0-F1A2B3C4D5E6"
 #endif
 
-class WindowEmperor;
-
 // Classic-COM server for ITerminalProtocol. Marshaled by the OpenConsoleProxy
 // proxy/stub (NOT WinRT Metadata-Based Marshaling), so activation/marshaling
 // never goes through the combase WinRT activation catalog
 // (CWinRTActivationStoreCatalog) implicated in the 0xc0000005 / 0x80010105
-// failures. Complex results cross the wire as JSON (BSTR); the per-method logic
-// and the UI-thread-marshaled page queries are unchanged from the WinRT server.
+// failures. Complex results cross the wire as JSON (BSTR); the installed
+// in-process services route queries, commands and UI event delivery.
 struct __declspec(uuid(__CLSID_TerminalProtocolServer))
 TerminalProtocolComServer : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::RuntimeClassType::ClassicCom>, ITerminalProtocol, ITerminalProtocolNativeAgent>
 {
@@ -73,14 +69,14 @@ TerminalProtocolComServer : public Microsoft::WRL::RuntimeClass<Microsoft::WRL::
     STDMETHODIMP CreateNativeProfileResumeTab(unsigned __int64 windowId, BSTR eventJson, BSTR* json) override;
 
     // Static setup — must be called before s_StartListening().
-    static void s_setEmperor(WindowEmperor* emperor, Microsoft::Terminal::Protocol::PaneDirectory panes) noexcept;
+    static void s_InstallServices(Microsoft::Terminal::Protocol::PaneDirectory panes, Microsoft::Terminal::Protocol::PaneEvents::Track track);
 
     static HRESULT s_StartListening();
     [[nodiscard]] static HRESULT s_StopHookListening() noexcept;
     static HRESULT s_StopListening();
 
-    // Re-runs per-window page event registration after a new AppHost is added.
-    static void s_OnWindowAdded(class AppHost* host);
+    // Retry VT registration on window insertion and UI readiness.
+    static void s_OnWindowAdded();
 
     // Deliver an event to all connected COM clients.
     static void s_NotifyEventToComClients(const std::string& eventJson);
@@ -91,9 +87,8 @@ private:
     // ── Per-subscriber asynchronous event delivery (issue #239) ──
     //
     // Each connected client (= one instance) owns a bounded FIFO queue drained
-    // by a dedicated MTA worker thread. The producer (s_NotifyEventToComClients,
-    // raised on the UI/STA thread for VT events and on a COM MTA thread for
-    // SendEvent broadcasts) only ever ENQUEUES and returns immediately. The
+    // by a dedicated MTA worker thread. The subscriptions service only
+    // enqueues, from either the UI/STA or a COM MTA producer. The
     // worker resolves the agile sink reference and makes the SYNCHRONOUS
     // cross-process OnEvent call on its own thread — so a slow or blocked
     // subscriber (e.g. wtcli's stdout pipe full because wta isn't draining it)
@@ -112,57 +107,26 @@ private:
     // The bounded-queue / back-pressure / subscribe-gate logic lives in the
     // dependency-free Microsoft::Terminal::BoundedDispatchQueue (unit-tested in
     // ut_app); only the COM resolve + OnEvent + thread shell lives here.
-    static constexpr size_t s_maxQueuedEvents = 4096;
-
     struct _DeliveryState
     {
-        explicit _DeliveryState(size_t cap) :
-            queue{ cap } {}
-        Microsoft::Terminal::BoundedDispatchQueue<std::string> queue;
+        const Microsoft::Terminal::Protocol::EventSubscriptions::Listener queue{ Microsoft::Terminal::Protocol::EventSubscriptions::CreateListener() };
         std::mutex mutex; // guards sinkRef + workerStarted
         Microsoft::WRL::ComPtr<IAgileReference> sinkRef;
         bool workerStarted{ false };
     };
 
-    std::mutex _deliveryMutex; // guards the _delivery shared_ptr swap
-    std::shared_ptr<_DeliveryState> _delivery{ std::make_shared<_DeliveryState>(s_maxQueuedEvents) };
+    std::mutex _deliveryMutex; // serializes subscription and retirement of this client's queue
+    std::shared_ptr<_DeliveryState> _delivery{ std::make_shared<_DeliveryState>() };
 
-    void _enqueueEvent(const std::string& eventJson);
+    void _retireDelivery(std::shared_ptr<_DeliveryState> replacement) noexcept;
     static void _runDeliveryWorker(std::shared_ptr<_DeliveryState> state);
 
-    // Static tracking of live COM instances for event delivery.
-    static std::mutex s_instancesMutex;
-    static std::vector<TerminalProtocolComServer*> s_instances;
-
-    bool _instanceRegistered{ false };
-
-    void _addInstance();
-    void _removeInstance();
-    static void _ensurePageEventsRegistered();
-
-    // Per-method UI-thread dispatch helpers (unchanged from the WinRT server;
-    // they marshal SendEvent payloads onto each window's TerminalPage).
-    static void _dispatchAutofixStateToPage(const winrt::hstring& eventJson);
-    static void _dispatchAgentStatusToPage(const winrt::hstring& eventJson);
-    static void _dispatchAgentAvailabilityToPage(const winrt::hstring& eventJson);
-    static void _dispatchAgentSwitchToPage(const winrt::hstring& eventJson);
-    static void _dispatchCloseAgentPaneToPage(const winrt::hstring& eventJson);
-    static void _dispatchDefaultPasteToPage(const winrt::hstring& eventJson);
-    static void _dispatchAgentContextMenuToPage(const winrt::hstring& eventJson);
-    static void _dispatchAgentStateChangedToPage(const winrt::hstring& eventJson);
-    static void _dispatchResumeInNewAgentTabToPage(const winrt::hstring& eventJson);
     struct NativeHookOrigin
     {
         wil::unique_handle root;
         wil::unique_handle agent;
     };
     static std::shared_ptr<NativeHookOrigin> _verifyNativeHookOrigin(const Json::Value& params) noexcept;
-    static void _dispatchPaneAgentSessionToPage(const winrt::hstring& eventJson, winrt::guid paneId = {}, const std::shared_ptr<NativeHookOrigin>& origin = {});
-    static void _dispatchAgentChipTargetToPage(const winrt::hstring& eventJson);
-    static void _dispatchRestartAgentStackToPage(const winrt::hstring& eventJson);
-    static void _dispatchAgentSessionsRetiredToPage(const winrt::hstring& eventJson);
-    static void _dispatchSessionRegistryChangedToPage(const winrt::hstring& eventJson);
 
-    static WindowEmperor* s_emperor;
-    static Microsoft::Terminal::Protocol::PaneDirectory s_panes;
+    static Microsoft::Terminal::Protocol::TerminalServices s_services;
 };

@@ -1059,13 +1059,31 @@ foreach ($scenario in $scenarios) {
         if (!$owner.WaitForInputIdle(20000)) { throw 'Preview did not initialize its message loop.' }
         if ($ColdBind -or $scenario -like 'Recovery*' -or $Capacity) {
             if ($scenario -eq 'SessionSmoke') {
+                $pair = Wait-Preview 'session event delivery in two windows' {
+                    $windows = [PreviewWindows]::Hosts($owner.Id)
+                    if ($windows.Count -gt 2) { throw 'Unexpected third session test window.' }
+                    foreach ($window in $windows) {
+                        $text = (Find-Preview 'SessionResult' -Window $window).Current.Name
+                        if ($text -like 'FAIL *') { throw $text }
+                        if ($text -like 'READY *') { throw 'Expected the two-window fixture. Rebuild the instrumented DLLs.' }
+                        if ($text -match '^PEER main=(\d+) other=(\d+) windows=(\d+)/(\d+)$') {
+                            $other = [IntPtr][long]$Matches[2]
+                            if ($windows.Count -ne 2 -or $window -ne [IntPtr][long]$Matches[1] -or $other -eq $window -or
+                                $other -notin $windows -or $Matches[3] -eq $Matches[4]) { throw 'Wrong protocol test window pair.' }
+                            return [pscustomobject]@{ Main = $window; Other = $other; Text = $text }
+                        }
+                    }
+                }
+                Write-Host $pair.Text
+                Assert-Owner
+                if (![PreviewWindows]::CloseHost($owner.Id, $pair.Other)) { throw 'Could not close the peer window.' }
                 $report = Wait-Preview 'session lookup, hide, keep and restore' {
-                    $text = (Find-Preview 'SessionResult').Current.Name
+                    $text = (Find-Preview 'SessionResult' -Window $pair.Main).Current.Name
                     if ($text -like 'FAIL *') { throw $text }
                     if ($text -like 'READY *') { $text }
                 }
                 Write-Host $report
-                if ($report -notmatch '\bdirectory=9 commands=6\b') { throw 'Expected the query and command fixture. Rebuild the instrumented DLLs.' }
+                if ($report -notmatch '\bdirectory=9 commands=6 events=H/K/R ACK-H ACK-K focus=3 late=\d+\b') { throw 'Expected the query, command and event fixture with the focus probe. Rebuild the instrumented DLLs.' }
                 if ((Test-Path "$layout\.cold-bind-startup-close") -and $report -notmatch 'early=true exit=C000013A') {
                     throw 'Expected a normal CTRL_CLOSE termination, not an aborted client initialization.'
                 }
@@ -1074,11 +1092,11 @@ foreach ($scenario in $scenarios) {
                 $zero = [Threading.EventWaitHandle]::OpenExisting($prefix + 'zero')
                 $passed = [Threading.EventWaitHandle]::OpenExisting($prefix + 'passed')
                 try {
-                    if (!$owner.CloseMainWindow()) { throw 'Could not close session test window.' }
+                    if ([PreviewWindows]::Hosts($owner.Id).Count -ne 1 -or ![PreviewWindows]::CloseHost($owner.Id, $pair.Main)) { throw 'Could not close session test window.' }
                     Wait-Preview 'kept group with zero hosting HWNDs' { [PreviewWindows]::Hosts($owner.Id).Count -eq 0 } | Out-Null
                     $null = $zero.Set()
-                    if (!$passed.WaitOne(10000)) { throw 'Kept-only queries, input receipt or final group cleanup failed.' }
-                    Write-Host 'Kept-only ACK-Z and group release verified.'
+                    if (!$passed.WaitOne(10000)) { throw 'Kept-only queries, event round trip, input receipt or final group cleanup failed.' }
+                    Write-Host 'Kept-only event, ACK-Z and group release verified.'
                 } finally {
                     $zero.Dispose()
                     $passed.Dispose()

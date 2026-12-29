@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Opt-in Debug test executable. Use the host's projected headers and COM
+     implementation, but no GUI entry point or class registration. -->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Condition="'$(ProjectName)' == 'WindowsTerminal' and '$(Configuration)' == 'Debug'">
+    <ProtocolEventsTest>true</ProtocolEventsTest>
+    <TargetName>ProtocolEvents.Tests</TargetName>
+    <OutDir>$(OpenConsoleCommonOutDir)$(TargetName)\</OutDir>
+    <OutputPath>$(OutDir)</OutputPath>
+    <TargetPath>$(OutDir)$(TargetName)$(TargetExt)</TargetPath>
+    <IntDir>$(SolutionDir)obj\$(Platform)\$(Configuration)\$(TargetName)\</IntDir>
+    <IntermediateOutputPath>$(IntDir)</IntermediateOutputPath>
+    <GeneratedFilesDir>$(IntDir)Generated\</GeneratedFilesDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(ProtocolEventsTest)' == 'true'">
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(MSBuildProjectDirectory);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup Condition="'$(ProtocolEventsTest)' == 'true'">
+    <ClCompile Remove="@(ClCompile)" />
+    <ClCompile Include="pch.cpp">
+      <PrecompiledHeader>Create</PrecompiledHeader>
+    </ClCompile>
+    <ClCompile Include="TerminalProtocolComServer.cpp" />
+    <ClCompile Include="$(MSBuildThisFileDirectory)ProtocolEvents.Tests.cpp" />
+    <Manifest Remove="WindowsTerminal.manifest" />
+    <ResourceCompile Remove="WindowsTerminal.rc" />
+  </ItemGroup>
+</Project>

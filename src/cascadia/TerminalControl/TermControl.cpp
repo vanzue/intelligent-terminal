@@ -3,6 +3,7 @@
 
 #include "pch.h"
 #include "TermControl.h"
+#include "TerminalFocus.h"
 #ifdef WT_TEST_COLD_BIND
 #include "../ut_app/HeadlessContent/ColdBindTrace.h"
 #endif
@@ -2723,9 +2724,10 @@ namespace winrt::Microsoft::Terminal::Control::implementation
     //   - start blinking the cursor when the window is focused
     //   - update the number of lines to scroll to the value set in the system
     void TermControl::_GotFocusHandler(const Windows::Foundation::IInspectable& /* sender */,
-                                       const RoutedEventArgs& /* args */)
+                                       const RoutedEventArgs& args)
     {
-        if (_IsClosing())
+        // Do not reassign TSF or enable the old view's UIA engine on a late gain.
+        if (_IsClosing() || IsStaleTerminalFocus(args))
         {
             return;
         }

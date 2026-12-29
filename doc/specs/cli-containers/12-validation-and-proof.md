@@ -2141,3 +2141,129 @@ paint to precede both its presentation and its frame wait.
 | Tests | `PaneStatusTests.cpp` `db7076c8f`, `ColdBindSessions.h` `bb745907d`, `HeadlessCounter.cpp` `a36b349bb`, `Test-ColdBind.ps1` `5d3cdc5bf`, `Test-HeadlessPreview.ps1` `97a5b5067` |
 | Engine lifetime | `renderer.cpp` `7db2da4a4`, `renderer.hpp` `6ed124465`, `ControlCore.cpp` `9d1cb3ded`, `ControlCore.h` `8be0415c9`, `ControlInteractivity.cpp` `c1e657753`, `ControlInteractivity.h` `50d874e54`, `TermControl.h` `d164685e7` |
 | Engine tests | `ControlCoreTests.cpp` `eb2047fb7`, `ControlInteractivityTests.cpp` `fc10279db` |
+
+Two post-fix runs each passed three normal `-SessionSmoke` cases and three
+`-SessionSmoke -CloseAtLaunch` cases. All twelve owners exited normally
+after `ACK-Z`. The independent client in each startup-close run exited with
+`0xC000013A`. These repeats bound the regression check, not the probability
+of all possible shutdown races.
+
+### TS4d event routing and subscriptions
+
+[Event routing](17-terminal-server.md#ts4d-event-routing-and-subscriptions)
+has three complementary tests. None needs an installed Terminal, a registered
+test factory, real agents or a desktop-wide input action.
+
+1. [Recording targets](../../../src/cascadia/ut_app/PaneStatusTests.cpp)
+   check the protocol-page, live-only and exact-window destination sets.
+   Exercise a missing page, absent or changed window, 64-bit identity,
+   confirmed installation, restart ID reuse and the two broadcast orders.
+   An adapter exception stops the operation. A delayed
+   association checks the original source at delivery, not during enumeration.
+   Subscription tests check separate backlogs, repeat subscribe, teardown,
+   selective replay and two concurrent producers. For 4,098 publications,
+   two idle consumers must each lose exactly the two oldest entries and see
+   the same order without duplicates.
+2. The [native test executable](../../../src/cascadia/WindowsTerminal/tests/ProtocolEvents.Tests.cpp)
+   links the actual COM implementation and constructs it directly with an
+   empty GUI directory. It exercises `SendEvent`, `Subscribe`, `Unsubscribe`
+   and agile `OnEvent` sinks on real MTA workers. Block one sink while a
+   second receives ordered events; replace a sink during a failed call;
+   unsubscribe from inside a callback; release the last client reference
+   before a blocked callback returns. Use bounded waits, not a performance
+   threshold. This is an in-process transport test, not cross-process activation.
+3. The portable [session fixture](../../../src/cascadia/ut_app/HeadlessContent/ColdBindSessions.h)
+   supplies host membership and activation order to the same adapters while
+   using real pages, tabs, dispatcher calls and counters. The second window
+   ranks newer. Require an implicit read from it, an explicit tab creation
+   on the first, and independent values under the same variable name. Target
+   the second tab and then a nonexistent tab. An event for the first window's
+   kept tab must change neither the neighboring foreground tab nor the second
+   window. Inspect the actual tab override after a dispatcher fence. The
+   driver independently matches both HWNDs to the test PID before closing
+   the second window and later the first.
+
+The fixture retries observation from a worker and from the UI thread and
+subscribes the same queue twice. Raise one synthetic `vt_sequence` envelope
+at the page boundary and require exactly one delivery with the original tab
+and pane IDs. The hidden, second-window and restored tabs use the live bridge;
+the kept and zero-window cases must use `DetachedSessionEvent` instead.
+The event is not shell output. The three independent `ACK-H/K/Z` checks
+still require real application input. The first two-window run used HWNDs
+41158652 and 41420908 (window IDs 1 and 2); the counter in the first window
+kept PID 23428 and the separate independent counter had PID 65476.
+
+Run the [native adapter fixture](../../../src/cascadia/WindowsTerminal/tests/ProtocolEvents.Tests.targets)
+after a normal Debug build, from the repository root in a native VS developer
+PowerShell. The executable, intermediates and generated files are separate
+from the normal host. The following uses ARM64; match the built platform.
+
+```powershell
+$fixture = Resolve-Path 'src\cascadia\WindowsTerminal\tests\ProtocolEvents.Tests.targets'
+msbuild src\cascadia\WindowsTerminal\WindowsTerminal.vcxproj `
+    /p:Configuration=Debug /p:Platform=arm64 /p:PreferredToolArchitecture=arm64 `
+    /p:BuildProjectReferences=false "/p:SolutionDir=$PWD\" "/p:ForceImportBeforeCppTargets=$fixture"
+if ($LASTEXITCODE) { throw 'Protocol event test build failed.' }
+& '.\bin\arm64\Debug\ProtocolEvents.Tests\ProtocolEvents.Tests.exe'
+if ($LASTEXITCODE) { throw 'Protocol event test failed.' }
+& '.\src\cascadia\ut_app\HeadlessContent\Test-ColdBind.ps1' -SessionSmoke
+```
+
+The `wtcli` native mocks cover listener filtering, publisher discovery,
+profiles and status/wait compatibility. The explicit Windows x64 WTA test
+binary passed the nine `wt_protocol_events::tests` and nineteen
+`shell::wt_channel::cli_channel::tests` cases. These cover the publisher,
+listener, retry behavior, context validation and resume receipts, not a
+running WTA master/helper conversation.
+
+ARM64 Debug: 237 TAEF checks passed (17 presentation, 25 directory/command/
+event, 20 parsing, 10 queue, 97 control, 26 owner, 10 native ConPTY, one
+reader failure, 11 argument, 16 VT I/O and four legacy ConPTY creation).
+The three native adapter scenarios passed in eleven separate processes.
+
+**Focus regression.** One early two-window run stopped with `FAIL Focus
+hidden leaf hr=80004005`. That label covered both the command and subsequent
+reads. After splitting the diagnostics without changing layout between reads,
+the next twelve focused runs and the 75-case portable matrix passed. This
+was not enough to show that the problem was gone.
+
+Require three successive hide/reveal cycles on the same restored leaf. Check
+selection immediately, the connection and selection after the nine reads,
+and a variable seeded only on the first reveal. No failed action is retried.
+Two fresh owners then failed on pass 2 during implicit context and pass 3
+after the reads. Both reported `member=true hidden=false selected=false
+loaded=true`. A third run traced XAML and `ActivePaneChanged`: window focus
+was already on terminal B when a delayed `GotFocus` for A changed the tab's
+active pane back to A. A's `FocusState` was `Unfocused`, B's was
+`Programmatic` and the XAML focus manager still reported B.
+
+The [focus check](../../../src/cascadia/TerminalControl/TerminalFocus.h) is
+shared by `Pane` and `TermControl`. A queued gain whose original terminal
+is now unfocused and no longer owns XAML focus must not update pane
+selection, TSF or UI automation. The check leaves bubbled events from a
+search box alone. The fixture switches A → B in one UI turn, observes both
+real focus notifications, and checks that even a late notification for A
+never temporarily selects it over the already focused B.
+
+After the fix, six dedicated two-window runs and four integrated runs each
+reported `focus=3 late=1`: all 30 reveals selected the intended leaf and
+all ten runs observed the delayed gain itself without a wrong selection.
+The extra switch measures XAML events, not a physical IME composition.
+
+The final build passed the 237 TAEF checks and all eleven native adapter
+runs again. It passed all 75 portable cases: four two-window session cases,
+two ordinary previews, 33 PowerShell cases, nine split cases, eight background
+cases, six input-pad cases and thirteen frame, interaction and lifetime cases.
+Both B7 focus cases recorded eight focus reports and two view retirements.
+The automated layouts were reclaimed and no `pwsh.exe` child remained for
+the 33 PowerShell test owners. This is not a packaged COM end-to-end run or
+an independent-server recovery test.
+
+| TS4d component | Source blobs over TS4c |
+| --- | --- |
+| Services | `TerminalServices.h` `a4eaca4f0`, `PaneDirectory.h` `c66b3d53d`, `PaneEvents.h` `3eaeb2f8a`, `EventSubscriptions.h` `019d97799` |
+| GUI | `ProtocolPageEvents.h` `e8bfe55e7`, `ProtocolPageSource.h` `cb43cdd74`, `ProtocolWindowSource.h` `c7278ab6a`, `WindowEmperor.cpp` `b62932104`, `AppHost.cpp` `be1d9c47f` |
+| Transport | `TerminalProtocolComServer.cpp` `2e8d1a7a7`, `TerminalProtocolComServer.h` `19efa5f2b` |
+| Routing and delivery tests | `PaneStatusTests.cpp` `df92175e6`, `ProtocolEvents.Tests.cpp` `608cdf014`, `ProtocolEvents.Tests.targets` `8f6f63907` |
+| Focus | `TerminalFocus.h` `8ebef08ac`, `TermControl.cpp` `7f76514b3`, `Pane.cpp` `b74d1a0e2` |
+| Session fixture | `Tab.h` `f94a2bb3d`, `ColdBindSessions.h` `134ed2c09`, `Test-ColdBind.ps1` `5d297e6dd`, `Test-HeadlessPreview.ps1` `7e68da493` |

@@ -7,9 +7,10 @@ Terminal Server per instance scope. It owns the WT Protocol endpoint and the
 managed terminal runtime. A GUI client owns windows and renders views. `wtcli`
 and WTA use the same protocol; the runtime must also work without WTA.
 
-**Status:** The first in-process slice shares a [read-only process snapshot](#ts22-read-only-session-lookup)
-between the content owner and the legacy pane adapter. It does not move the
-server to another process. B9 demonstrates a living `WindowsTerminal.exe`
+**Status:** The in-process [services](#ts4d-event-routing-and-subscriptions)
+route legacy reads, commands and events without looking up GUI objects in COM.
+The content owner and the pane adapter share a [read-only process snapshot](#ts22-read-only-session-lookup).
+The server is not a separate process. B9 demonstrates a living `WindowsTerminal.exe`
 with zero windows, not a surviving server after that process exits. The
 [existing release gates](12-validation-and-proof.md#evidence-required-to-advance)
 still apply. TS numbers distinguish this work from the S1–S10 scenarios.
@@ -32,8 +33,8 @@ focus a pane must not succeed merely because a connection is alive.
 ## TS1: Current protocol inventory
 
 The [client](../../../src/tools/wtcli/main.cpp#L88) discovers a per-brand CLSID
-through `WT_COM_CLSID`. [WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L2168)
-sets up the [classic COM factory](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L258)
+through `WT_COM_CLSID`. [WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L2169)
+sets up the [classic COM factory](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L249)
 in `WindowsTerminal.exe`. The wire contract is [ITerminalProtocol.idl](../../../src/host/proxy/ITerminalProtocol.idl)
 with `OpenConsoleProxy.dll`, not the `IProtocolServer` declaration alongside the
 [WinRT result types](../../../src/cascadia/TerminalProtocol/TerminalProtocol.idl).
@@ -42,7 +43,7 @@ registers the interfaces, proxy and executable. Moving just the class would
 not move activation or instance discovery.
 
 There are two different searches today. `GetWindows()` snapshots live hosts.
-[GetProtocolPages](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1313)
+[GetProtocolPages](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1314)
 also includes retained pages. On a page, [_RuntimeTabs](../../../src/cascadia/TerminalApp/TabManagement.cpp#L1032)
 includes kept tabs. Neither search is the independent session registry.
 Preserve that distinction during extraction, including with zero visible windows.
@@ -50,7 +51,7 @@ Preserve that distinction during extraction, including with zero visible windows
 The table covers the 23 command registrations, the 21 `ITerminalProtocol`
 methods, three `ITerminalProtocolNativeAgent` methods and the client callback.
 It lists primary calls, not every handshake or helper lookup. **Today** refers
-to the [COM implementation](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L775)
+to the [COM implementation](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L623)
 and [page operations](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L158).
 The last column is a target responsibility, not a change to old verbs.
 
@@ -92,7 +93,7 @@ The last column is a target responsibility, not a change to old verbs.
   version/capability checks and interface IDs/order. `--raw` does not remove
   [page-side normalization](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L902).
   An empty `SendInput` with a valid nonzero target remains a no-op.
-- [SendEvent](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L1530)
+- [SendEvent](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L1050)
   is not just pub/sub. Preserve directed UI notifications, broadcasts and
   request results as distinct paths. Do not block producers on a slow sink.
   Disconnecting a subscriber ends its delivery, not its terminal.
@@ -240,13 +241,13 @@ retains a distinct connection, binding, input route and resize lease.
 
 [Tests and limits](12-validation-and-proof.md#ts3-process-status)
 
-`pane-status` and `wait-for` both use [GetProcessStatus](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L976).
-[WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L2176)
+`pane-status` and `wait-for` both use [GetProcessStatus](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L834).
+[WindowEmperor](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L2169)
 installs a [value-only directory](../../../src/cascadia/TerminalProtocol/PaneDirectory.h)
 before COM activation. The adapter searches live and retained pages. Each
 [page](../../../src/cascadia/TerminalApp/TerminalPage.Protocol.cpp#L596) still
 resolves the exact leaf on its dispatcher before sampling the leaf's connection.
-COM keeps argument checking and [JSON encoding](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L547).
+COM keeps argument checking and [JSON encoding](../../../src/cascadia/WindowsTerminal/TerminalProtocolComServer.cpp#L493).
 A pane miss never calls `TryGetSessionSnapshot`. A detached B9 session is not
 a legacy pane, even if a caller knows its GUID.
 
@@ -338,3 +339,46 @@ and result encoding. There is no new control surface for independent records.
 A negative lookup may advance the search. A thrown error does not. No action
 can turn an unbound runtime GUID into an implicit legacy pane. See the
 [command tests](12-validation-and-proof.md#ts4c-pane-commands).
+
+### TS4d: event routing and subscriptions
+
+[TerminalServices](../../../src/cascadia/TerminalProtocol/TerminalServices.h)
+combines the directory, command and event routes with a subscription broker.
+It is installed before the class factory starts listening. The COM adapter
+still decodes the BSTR, uses the original classifier, normalizes broadcasts
+and owns the agile sink references and MTA delivery workers. It no longer
+searches windows, holds page identities or dispatches a XAML callback.
+
+[PaneEvents](../../../src/cascadia/TerminalProtocol/PaneEvents.h) chooses a
+single destination set per operation. The [GUI adapter](../../../src/cascadia/TerminalApp/ProtocolPageEvents.h)
+posts a copy of the message to each selected page. Tab lookup by stable ID
+remains on the page, never in the transport. A successful post does not mean
+the UI processed it; the page can close before dispatch.
+
+| Route | Destination and ordering |
+| --- | --- |
+| Autofix, status, availability, switch, close agent pane, agent state, chip target, sessions retired | Protocol pages, including kept pages. No subscriber broadcast. Confirmed installation also publishes the original payload once after posting. |
+| Pane/session association | Track once before posting to protocol pages. A direct association is not a broadcast. |
+| Paste request, context menu, registry refresh | Live hosts only. No activation-order selection or kept-only destination. |
+| Resume in a new agent tab | Only the matching live window. A missing, zero or unresolved ID does not redirect to the active window. This is not the native resume receipt path. |
+| Restart | Stamp a missing request ID once before posting to all live windows. Preserve a supplied nonempty ID. |
+| Normalized broadcast | Mirror the association before publishing, except for a qualified native hook: enqueue that association first, before a possible GUI Reset. Recheck the original evidence at UI delivery. |
+
+Window insertion, XAML readiness and subscription all retry VT observation.
+The adapter deduplicates by weak page identity, not an address or numeric
+window ID. The [page event path](../../../src/cascadia/TerminalApp/TerminalPage.cpp#L3250)
+selects **either** the live page bridge **or** the [detached-session bridge](../../../src/cascadia/WindowsTerminal/WindowEmperor.cpp#L1309),
+including while a kept group is the only reason the process remains alive.
+
+[EventSubscriptions](../../../src/cascadia/TerminalProtocol/EventSubscriptions.h)
+orders publication, subscription changes and the existing master-only replay
+under one lock. It stores queues, not COM instances. Each subscriber gets
+its own 4,096-entry FIFO with drop-oldest backpressure. Repeated subscription
+replaces the sink on the same queue. Unsubscribe removes and stops that
+queue without joining a worker. An in-flight callback may finish, but a later
+subscription gets a fresh queue. No subscriber callback runs under the broker
+lock. See the [routing and delivery tests](12-validation-and-proof.md#ts4d-event-routing-and-subscriptions).
+
+This completes the in-process routing change, not a switch to a different
+endpoint or an independent server. The next process-boundary experiment is
+screen synchronization in TS5, not moving the COM registration.

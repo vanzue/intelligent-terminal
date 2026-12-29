@@ -3,7 +3,9 @@
 
 #include "precomp.h"
 #include "../TerminalProtocol/PaneStatus.h"
-#include "../TerminalProtocol/PaneCommands.h"
+#include "../TerminalProtocol/TerminalServices.h"
+#include <array>
+#include <thread>
 
 using namespace WEX::TestExecution;
 namespace PaneStatus = Microsoft::Terminal::Protocol::PaneStatus;
@@ -14,6 +16,9 @@ namespace TerminalAppUnitTests
 {
     using Directory = Microsoft::Terminal::Protocol::PaneDirectory;
     using Commands = Microsoft::Terminal::Protocol::PaneCommands;
+    using EventRouter = Microsoft::Terminal::Protocol::PaneEvents;
+    using Subscriptions = Microsoft::Terminal::Protocol::EventSubscriptions;
+    namespace Parsing = Microsoft::Terminal::Protocol::Parsing;
 
     namespace
     {
@@ -31,6 +36,8 @@ namespace TerminalAppUnitTests
             bool kept{};
             const Commands::Target* writer{};
             const Commands::Target* Writer() const noexcept override { return writer; }
+            const EventRouter::Target* eventTarget{};
+            const EventRouter::Target* Events() const noexcept override { return eventTarget; }
             mutable Directory::ContextRequest contextRequest{};
             mutable winrt::guid membershipId{};
             mutable uint32_t profilesRead{}, activeRead{}, contextsRead{}, membershipRead{};
@@ -147,6 +154,85 @@ namespace TerminalAppUnitTests
             }
         };
 
+        struct TestEvents final : EventRouter::Target
+        {
+            TestEvents(TestPage& page, std::string& log, char marker) :
+                order{ log }, tag{ marker }
+            {
+                page.eventTarget = this;
+            }
+
+            std::string& order;
+            char tag;
+            HRESULT error{ S_OK };
+            mutable Message last{ Route::Invalid, {} };
+            mutable Publish observed;
+
+            void Post(const Message& message) const override
+            {
+                order += tag;
+                THROW_IF_FAILED(error);
+                last = message;
+            }
+            void Observe(const Publish& publish) const override
+            {
+                order += tag;
+                observed = publish;
+            }
+        };
+
+        struct EventFixture
+        {
+            static constexpr uint64_t high = (1ull << 33) + 9;
+            std::string order, published;
+            winrt::hstring tracked;
+            TestPage a, b, kept;
+            TestEvents first{ a, order, 'A' }, second{ b, order, 'B' }, retained{ kept, order, 'K' };
+            TestWindows windows;
+            std::vector<const TestPage*> pages{ &a, &b, &kept };
+            unsigned pageReads{}, hostReads{};
+            const Directory directory{
+                [this](const auto& visit) {
+                    ++pageReads;
+                    for (const auto page : pages)
+                    {
+                        if (visit(*page))
+                        {
+                            break;
+                        }
+                    }
+                },
+                [this](const auto& visit) {
+                    ++hostReads;
+                    visit(windows);
+                }
+            };
+            const EventRouter::Channels channels{
+                [this](const auto& json) {
+                    order += 'T';
+                    tracked = json;
+                },
+                [this](const auto& json) {
+                    order += 'P';
+                    published = json;
+                }
+            };
+            const EventRouter events{ directory, channels };
+
+            EventFixture()
+            {
+                windows.hosts = { { 9, 20, &a }, { 10, 30, nullptr }, { high, 8, &b } };
+            }
+
+            HRESULT dispatch(const std::string& raw)
+            {
+                order.clear();
+                Json::Value parsed;
+                const auto route = Parsing::ClassifySendEvent(raw, parsed);
+                return events.Dispatch(route, winrt::to_hstring(raw), parsed);
+            }
+        };
+
         struct TestCommands final : Commands::Target
         {
             TestCommands(TestPage& page, std::string& log, char marker) :
@@ -235,6 +321,14 @@ namespace TerminalAppUnitTests
         TEST_METHOD(SplitAndFocusUseDistinctLiveOrders);
         TEST_METHOD(KeptCommandsUsePaneIdentity);
         TEST_METHOD(CommandFailureNeverRetries);
+        TEST_METHOD(NotificationsUseProtocolPages);
+        TEST_METHOD(OnlyLiveWindowsReceiveUiRequests);
+        TEST_METHOD(ResumeEventNeverRetargets);
+        TEST_METHOD(RestartHasOneIdPerFanout);
+        TEST_METHOD(BroadcastPreservesAssociationOrder);
+        TEST_METHOD(SubscriptionsIsolateBacklogAndRetirement);
+        TEST_METHOD(ConcurrentPublishersHaveOneOrder);
+        TEST_METHOD(ReplayIsOrderedAndMasterOnly);
         TEST_METHOD(ConnectionStateIsNotRootOrStreamCompletion);
         TEST_METHOD(AbsentExitCodeIsNotSuccess);
     };
@@ -735,6 +829,232 @@ namespace TerminalAppUnitTests
         a.writer = nullptr;
         VERIFY_ARE_EQUAL(E_NOTIMPL, commands.ClosePane(id));
         VERIFY_ARE_EQUAL(winrt::guid{}, last.requested);
+    }
+
+    void PaneStatusTests::NotificationsUseProtocolPages()
+    {
+        using Route = EventRouter::Route;
+        EventFixture fixture;
+        for (const auto& [method, route] : { std::pair{ "autofix_state", Route::AutofixState },
+                                             { "agent_status", Route::AgentStatus },
+                                             { "agent_availability_changed", Route::AgentAvailability },
+                                             { "switch_agent", Route::AgentSwitch },
+                                             { "close_agent_pane", Route::CloseAgentPane },
+                                             { "agent_state_changed", Route::AgentState },
+                                             { "set_agent_chip_target", Route::AgentChipTarget },
+                                             { "agent_sessions_retired", Route::AgentSessionsRetired } })
+        {
+            const auto raw = std::string{ R"({ "method": ")" } + method + R"(", "params":{"tab_id":"tab-a"}})";
+            VERIFY_ARE_EQUAL(S_OK, fixture.dispatch(raw));
+            VERIFY_IS_TRUE(fixture.order == "ABK");
+            VERIFY_ARE_EQUAL(route, fixture.retained.last.route);
+            VERIFY_ARE_EQUAL(winrt::to_hstring(raw), fixture.retained.last.json);
+        }
+        const std::string install{ R"({ "method":"agent_availability_changed", "params":{"installation_completed":true}})" };
+        VERIFY_ARE_EQUAL(S_OK, fixture.dispatch(install));
+        VERIFY_IS_TRUE(fixture.order == "ABKP");
+        VERIFY_ARE_EQUAL(Route::AgentAvailability, fixture.first.last.route);
+        VERIFY_ARE_EQUAL(install, fixture.published);
+        fixture.pages = { &fixture.kept };
+        VERIFY_ARE_EQUAL(S_OK, fixture.dispatch(R"({"method":"pane_agent_session_changed","params":{"pane_id":"p"}})"));
+        VERIFY_IS_TRUE(fixture.order == "TK");
+        VERIFY_ARE_EQUAL(fixture.tracked, fixture.retained.last.json);
+        VERIFY_ARE_EQUAL(0u, fixture.hostReads);
+        VERIFY_ARE_EQUAL(10u, fixture.pageReads);
+        fixture.pages = { &fixture.a, &fixture.b };
+        fixture.first.error = E_ABORT;
+        VERIFY_ARE_EQUAL(E_ABORT, fixture.dispatch(install));
+        VERIFY_IS_TRUE(fixture.order == "A");
+        VERIFY_ARE_EQUAL(E_INVALIDARG, fixture.dispatch("[]"));
+        VERIFY_IS_TRUE(fixture.order.empty());
+    }
+
+    void PaneStatusTests::OnlyLiveWindowsReceiveUiRequests()
+    {
+        EventFixture fixture;
+        fixture.events.Observe();
+        VERIFY_IS_TRUE(fixture.order == "AB");
+        VERIFY_IS_FALSE(static_cast<bool>(fixture.retained.observed));
+        fixture.second.observed("vt");
+        VERIFY_IS_TRUE(fixture.order == "ABP" && fixture.published == "vt");
+        for (const auto raw : { R"({"method":"request_default_paste"})", R"({"method":"agent_context_menu"})", R"({"method":"session_registry_changed"})" })
+        {
+            VERIFY_ARE_EQUAL(S_OK, fixture.dispatch(raw));
+            VERIFY_IS_TRUE(fixture.order == "AB");
+            VERIFY_ARE_EQUAL(winrt::to_hstring(raw), fixture.second.last.json);
+        }
+        fixture.windows.hosts.clear();
+        VERIFY_ARE_EQUAL(S_OK, fixture.dispatch(R"({"method":"session_registry_changed"})"));
+        fixture.events.Observe();
+        VERIFY_IS_TRUE(fixture.order.empty());
+        VERIFY_ARE_EQUAL(0u, fixture.pageReads);
+        VERIFY_ARE_EQUAL(6u, fixture.hostReads);
+        VERIFY_ARE_EQUAL(0u, fixture.windows.descriptions);
+    }
+
+    void PaneStatusTests::ResumeEventNeverRetargets()
+    {
+        EventFixture fixture;
+        const auto resume = [&](const std::string& id) {
+            return fixture.dispatch(R"({"method":"resume_in_new_agent_tab","params":{"window_id":)" + id + "}}");
+        };
+        for (const auto window : { "null", "9", R"("bad")", R"("0")", R"("18446744073709551616")" })
+        {
+            VERIFY_ARE_EQUAL(S_OK, resume(window));
+            VERIFY_IS_TRUE(fixture.order.empty());
+        }
+        VERIFY_ARE_EQUAL(0u, fixture.hostReads);
+        for (const auto window : { R"("10")", R"("11")" })
+        {
+            VERIFY_ARE_EQUAL(S_OK, resume(window));
+            VERIFY_IS_TRUE(fixture.order.empty());
+        }
+        const auto high = '"' + std::to_string(EventFixture::high) + '"';
+        VERIFY_ARE_EQUAL(S_OK, resume(high));
+        VERIFY_IS_TRUE(fixture.order == "B");
+        fixture.windows.hosts.back().changedId = 9;
+        VERIFY_ARE_EQUAL(S_OK, resume(high));
+        VERIFY_IS_TRUE(fixture.order.empty());
+        VERIFY_ARE_EQUAL(0u, fixture.pageReads);
+    }
+
+    void PaneStatusTests::RestartHasOneIdPerFanout()
+    {
+        EventFixture fixture;
+        const auto restart = [&](const std::string& raw) {
+            VERIFY_ARE_EQUAL(S_OK, fixture.dispatch(raw));
+            VERIFY_IS_TRUE(fixture.order == "AB");
+            VERIFY_ARE_EQUAL(fixture.first.last.json, fixture.second.last.json);
+            Json::Value parsed;
+            VERIFY_IS_TRUE(Parsing::ParseJson(winrt::to_string(fixture.first.last.json), parsed));
+            return parsed["params"]["request_id"].asString();
+        };
+        const auto raw = R"({"method":"restart_agent_stack"})";
+        const auto first = restart(raw);
+        VERIFY_IS_TRUE(!first.empty() && first != restart(raw));
+        VERIFY_IS_TRUE(restart(R"({"method":"restart_agent_stack","params":{"request_id":"provided"}})") == "provided");
+        VERIFY_ARE_EQUAL(0u, fixture.pageReads);
+    }
+
+    void PaneStatusTests::BroadcastPreservesAssociationOrder()
+    {
+        EventFixture fixture;
+        const std::string normalized{ R"({"method":"agent_event","params":{"event":"agent.session.start"},"type":"event"})" };
+        VERIFY_ARE_EQUAL(E_INVALIDARG, fixture.dispatch(normalized)); // The direct path cannot broadcast.
+        VERIFY_ARE_EQUAL(S_OK, fixture.events.Broadcast(normalized, {}));
+        VERIFY_IS_TRUE(fixture.order == "TABKP");
+        VERIFY_ARE_EQUAL(normalized, fixture.published);
+        VERIFY_ARE_EQUAL(winrt::to_hstring(normalized), fixture.tracked);
+        VERIFY_ARE_EQUAL(fixture.tracked, fixture.second.last.json);
+        VERIFY_IS_FALSE(static_cast<bool>(fixture.second.last.hook.rootIfLive));
+        fixture.order.clear();
+        const winrt::guid pane{ L"{13f7aa41-8837-473e-92a3-f1e682ab1014}" };
+        unsigned calls{};
+        VERIFY_ARE_EQUAL(S_OK, fixture.events.Broadcast(normalized, { pane, [&] { return ++calls == 1 ? 7ull : 0ull; } }));
+        VERIFY_IS_TRUE(fixture.order == "PTABK");
+        VERIFY_ARE_EQUAL(0u, calls); // Recheck on delivery, not during fan-out.
+        VERIFY_ARE_EQUAL(pane, fixture.first.last.hook.paneId);
+        VERIFY_ARE_EQUAL(7ull, fixture.first.last.hook.rootIfLive());
+        VERIFY_ARE_EQUAL(0ull, fixture.retained.last.hook.rootIfLive());
+        VERIFY_ARE_EQUAL(0u, fixture.hostReads);
+    }
+
+    void PaneStatusTests::SubscriptionsIsolateBacklogAndRetirement()
+    {
+        Subscriptions subscriptions;
+        const auto slow = std::make_shared<Subscriptions::Queue>(1);
+        const auto fast = Subscriptions::CreateListener();
+        subscriptions.Subscribe(slow, false);
+        subscriptions.Subscribe(fast, false);
+        subscriptions.Subscribe(fast, false);
+        subscriptions.Publish("a");
+        subscriptions.Publish("b");
+        VERIFY_ARE_EQUAL(1u, slow->size());
+        VERIFY_ARE_EQUAL(1ull, slow->dropped_count());
+        VERIFY_ARE_EQUAL(2u, fast->size());
+        std::string received;
+        VERIFY_IS_TRUE(fast->wait_pop(received) && received == "a");
+        subscriptions.Unsubscribe(slow);
+        VERIFY_IS_FALSE(slow->is_active());
+        VERIFY_IS_FALSE(slow->wait_pop(received));
+        const auto fresh = Subscriptions::CreateListener();
+        subscriptions.Subscribe(fresh, false);
+        subscriptions.Publish("c");
+        VERIFY_ARE_EQUAL(0u, slow->size());
+        VERIFY_ARE_EQUAL(1u, fresh->size());
+        VERIFY_IS_TRUE(fresh->wait_pop(received) && received == "c");
+        VERIFY_ARE_EQUAL(2u, fast->size());
+        VERIFY_IS_TRUE(fast->wait_pop(received) && received == "b");
+        VERIFY_IS_TRUE(fast->wait_pop(received) && received == "c");
+    }
+
+    void PaneStatusTests::ConcurrentPublishersHaveOneOrder()
+    {
+        Subscriptions subscriptions;
+        const auto a = Subscriptions::CreateListener();
+        const auto b = Subscriptions::CreateListener();
+        subscriptions.Subscribe(a, false);
+        subscriptions.Subscribe(b, false);
+        const auto publish = [&](unsigned parity) {
+            for (auto i = parity; i < 4098; i += 2)
+            {
+                subscriptions.Publish(std::to_string(i));
+            }
+        };
+        {
+            std::jthread even{ publish, 0u };
+            std::jthread odd{ publish, 1u };
+        }
+        VERIFY_ARE_EQUAL(4096u, a->size());
+        VERIFY_ARE_EQUAL(4096u, b->size());
+        VERIFY_ARE_EQUAL(2ull, a->dropped_count());
+        VERIFY_ARE_EQUAL(2ull, b->dropped_count());
+        std::string first, second;
+        std::array<bool, 4098> seen{};
+        while (a->size() && b->size())
+        {
+            if (!a->wait_pop(first) || !b->wait_pop(second) || first != second || std::exchange(seen.at(std::stoul(first)), true))
+            {
+                VERIFY_FAIL(L"Independent listeners disagreed on the order or received a duplicate.");
+                break;
+            }
+        }
+        VERIFY_ARE_EQUAL(0u, a->size() + b->size());
+    }
+
+    void PaneStatusTests::ReplayIsOrderedAndMasterOnly()
+    {
+        Subscriptions subscriptions;
+        const auto ordinary = Subscriptions::CreateListener();
+        const auto master = Subscriptions::CreateListener();
+        const auto replacement = Subscriptions::CreateListener();
+        const std::string start{ R"({"method":"agent_event","params":{"event":"agent.session.start","pane_id":"a"}})" };
+        const std::string end{ R"({"method":"connection_state","params":{"state":"closed","pane_id":"a"}})" };
+        subscriptions.Publish(start);
+        subscriptions.Publish(R"({"method":"connection_state","params":{"state":"closed","pane_id":"other"}})");
+        subscriptions.Publish(end);
+        subscriptions.Subscribe(ordinary, false);
+        VERIFY_ARE_EQUAL(0u, ordinary->size());
+        subscriptions.Subscribe(master, true);
+        subscriptions.Subscribe(master, true);
+        subscriptions.Publish("live");
+        VERIFY_ARE_EQUAL(3u, master->size());
+        VERIFY_ARE_EQUAL(1u, ordinary->size());
+        std::string received;
+        VERIFY_IS_TRUE(master->wait_pop(received) && received == start);
+        VERIFY_IS_TRUE(master->wait_pop(received) && received == end);
+        VERIFY_IS_TRUE(master->wait_pop(received) && received == "live");
+        subscriptions.Subscribe(replacement, true);
+        subscriptions.Unsubscribe(master);
+        subscriptions.Publish(start);
+        subscriptions.Subscribe(replacement, true);
+        VERIFY_ARE_EQUAL(1u, replacement->size()); // Old teardown did not reopen replay.
+        subscriptions.Unsubscribe(replacement);
+        subscriptions.Publish(start);
+        const auto next = Subscriptions::CreateListener();
+        subscriptions.Subscribe(next, true);
+        VERIFY_ARE_EQUAL(1u, next->size());
+        VERIFY_IS_TRUE(next->wait_pop(received) && received == start);
     }
 
     void PaneStatusTests::ConnectionStateIsNotRootOrStreamCompletion()

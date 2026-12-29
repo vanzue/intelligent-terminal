@@ -4,13 +4,14 @@
 #pragma once
 
 #include "../TerminalProtocol/PaneCommands.h"
+#include "ProtocolPageEvents.h"
 #include <winrt/TerminalApp.h>
 
 namespace Microsoft::Terminal::Protocol
 {
-    // COM worker side of the GUI adapter. Snapshot the live and kept pages
-    // before making any projected call. Each page marshals to its dispatcher;
-    // never run the synchronous visitor on that dispatcher.
+    // Borrow a page only for the current snapshot visit. Queries and commands
+    // wait for dispatcher work and must run off the UI thread. Event observation
+    // also runs during window creation and never waits for a dispatcher.
     class ProtocolPageSource final : public PaneDirectory::Reader, private PaneCommandTarget
     {
     public:
@@ -83,6 +84,7 @@ namespace Microsoft::Terminal::Protocol
         }
 
         const PaneCommandTarget* Writer() const noexcept override { return this; }
+        const PaneEventTarget* Events() const noexcept override { return &_events; }
 
     private:
         using Args = winrt::Microsoft::Terminal::Settings::Model::NewTerminalArgs;
@@ -143,6 +145,7 @@ namespace Microsoft::Terminal::Protocol
         explicit ProtocolPageSource(const winrt::TerminalApp::TerminalPage& page) noexcept :
             _page{ page } {}
         const winrt::TerminalApp::TerminalPage& _page;
+        const ProtocolPageEvents _events{ _page };
 
         template<typename List, typename Items>
         static List _copy(const Items& items)

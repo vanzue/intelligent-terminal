@@ -28,9 +28,10 @@ namespace Microsoft::Terminal::Protocol
             };
         }
 
-        static winrt::TerminalApp::TerminalPage PageOf(::AppHost* host)
+        void VisitUnaddressedPage(const size_t index, const PaneDirectory::Current& visit) const override
         {
-            return host ? _pageOf(host->Logic()) : nullptr;
+            const auto& host = _hosts.at(index);
+            ProtocolPageSource::VisitCurrent(0, host ? _pageOf(host->Logic()) : nullptr, visit);
         }
 
         size_t Count() const noexcept override { return _hosts.size(); }

@@ -36,10 +36,12 @@ inside `WindowsTerminal.exe`. [TS4a](17-terminal-server.md#ts4a-legacy-pane-dire
 extracts enumeration, output, status and variable reads for live and kept
 pages. [TS4b](17-terminal-server.md#ts4b-live-hosts-and-context) completes
 the GUI-dependent read side. [TS4c](17-terminal-server.md#ts4c-pane-commands)
-routes pane commands through those same snapshot providers. Event routing
-is a separate part of TS4. The process split depends on a rendering prototype
-and compatibility evidence. It is neither required for M1 nor a substitute
-for the M2/M3 gates.
+routes pane commands through those same snapshot providers.
+[TS4d](17-terminal-server.md#ts4d-event-routing-and-subscriptions) separates
+page selection, UI dispatch and bounded subscriber delivery. COM no longer
+traverses the GUI. TS5 must demonstrate screen synchronization and measure
+its cost before a process split. A separate executable is neither required
+for M1 nor a substitute for the M2/M3 gates.
 
 ## M0 — Architecture and feasibility
 

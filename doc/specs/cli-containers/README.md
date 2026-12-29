@@ -71,15 +71,18 @@ The [Terminal Server design](17-terminal-server.md) maps today's COM calls
 to their owners. All nine GUI-dependent reads share a presentation directory:
 [five pane reads](17-terminal-server.md#ts4a-legacy-pane-directory) and
 [four window and context reads](17-terminal-server.md#ts4b-live-hosts-and-context).
-[Legacy commands](17-terminal-server.md#ts4c-pane-commands) use the same
-snapshot providers, not a second index of sessions. The runtime and the
+[Legacy commands](17-terminal-server.md#ts4c-pane-commands) and
+[event routing](17-terminal-server.md#ts4d-event-routing-and-subscriptions)
+use the same snapshot providers, not a second index of sessions. COM no
+longer searches a window or dispatches to a page. The runtime and the
 legacy pane adapter share process observations. [Hide, Keep Running and Detach](17-terminal-server.md#ts21-pane-visibility-and-retention)
 retain different things; none creates a second execution record. There is no
 new public command or separate runtime executable. The [session smoke test](12-validation-and-proof.md#ts4c-pane-commands)
 checks the same counter in a visible split, hidden split, kept group and
 windowless owner, plus a separate unbound terminal that is not a pane.
 It verifies input using acknowledgements from the addressed counter, not
-just the return value of a dispatch call.
+just the return value of a dispatch call. The [event checks](12-validation-and-proof.md#ts4d-event-routing-and-subscriptions)
+verify per-tab delivery and distinguish live from kept notifications.
 
 Start with [the terminal and its view](attachable-terminals.md) and
 [agent interaction and scheduling](00-agent-interaction.md). A user showing

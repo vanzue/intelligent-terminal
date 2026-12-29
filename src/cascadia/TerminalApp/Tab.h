@@ -396,6 +396,7 @@ namespace winrt::TerminalApp::implementation
         winrt::Windows::UI::Xaml::DataTemplate _paneHeaderTemplate{ nullptr };
         std::function<PaneActivity(const winrt::Microsoft::Terminal::Control::TermControl&)> _resolvePaneActivity;
 #ifdef WT_TEST_COLD_BIND
+        friend struct ColdBindHost;
         winrt::Windows::UI::Xaml::Controls::MenuFlyoutItem _independentDetachItem{ nullptr };
 #endif
         winrt::Windows::UI::Xaml::Controls::MenuFlyoutItem _hideRunningItem{ nullptr };

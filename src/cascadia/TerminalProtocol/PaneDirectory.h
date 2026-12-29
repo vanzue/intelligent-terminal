@@ -13,7 +13,9 @@
 namespace Microsoft::Terminal::Protocol
 {
     struct PaneCommandTarget;
+    struct PaneEventTarget;
     class PaneCommands;
+    class PaneEvents;
 
     // The legacy presentation directory. Each operation visits one fresh
     // snapshot in GUI order. No host, page or control is returned,
@@ -65,6 +67,7 @@ namespace Microsoft::Terminal::Protocol
             // A command must target this exact page within the same visit.
             // Read-only sources cannot accidentally accept mutations.
             virtual const PaneCommandTarget* Writer() const noexcept { return nullptr; }
+            virtual const PaneEventTarget* Events() const noexcept { return nullptr; }
 
         protected:
             ~Reader() = default;
@@ -85,6 +88,9 @@ namespace Microsoft::Terminal::Protocol
             virtual uint64_t WindowId(size_t index) const = 0; // No title or tab-count query.
             virtual bool Describe(size_t index, Window& info) const = 0;
             virtual void VisitPage(size_t index, const Current& visit) const = 0;
+            // VT registration can run before a window has properties. Live
+            // fan-out needs only the page, not its ID or activation time.
+            virtual void VisitUnaddressedPage(size_t index, const Current& visit) const { VisitPage(index, visit); }
 
             std::optional<size_t> FindWindow(const uint64_t id) const
             {
@@ -124,6 +130,8 @@ namespace Microsoft::Terminal::Protocol
         PaneDirectory() = default;
         explicit PaneDirectory(Source source, LiveSource live = {}) :
             _source{ std::move(source) }, _live{ std::move(live) } {}
+
+        bool Installed() const noexcept { return _source && _live; }
 
         [[nodiscard]] HRESULT ListWindows(Windows& result) const noexcept
         try
@@ -255,6 +263,7 @@ namespace Microsoft::Terminal::Protocol
 
     private:
         friend class PaneCommands;
+        friend class PaneEvents;
         Source _source;
         LiveSource _live;
 

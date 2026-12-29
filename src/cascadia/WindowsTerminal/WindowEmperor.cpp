@@ -341,7 +341,7 @@ void WindowEmperor::CreateNewWindow(winrt::TerminalApp::WindowRequestedArgs args
     // (agent-pane attach_pane / detach_pane, autofix OSC 133;D, etc.)
     // actually reach connected wta clients. Without this, only the
     // first-opened window's events propagate.
-    TerminalProtocolComServer::s_OnWindowAdded(addedHost);
+    TerminalProtocolComServer::s_OnWindowAdded();
 
     if (_windowCount == 1)
     {
@@ -2173,7 +2173,8 @@ void WindowEmperor::_initializeProtocolServer()
     // reads with zero HWNDs, but never impersonate a live or active window.
     namespace Adapter = ::Microsoft::Terminal::Protocol;
     auto live = Adapter::ProtocolWindowSource::Bind([this] { return GetWindows(); });
-    TerminalProtocolComServer::s_setEmperor(this, Adapter::ProtocolPageSource::Bind([this] { return GetProtocolPages(); }, std::move(live)));
+    auto directory = Adapter::ProtocolPageSource::Bind([this] { return GetProtocolPages(); }, std::move(live));
+    TerminalProtocolComServer::s_InstallServices(std::move(directory), [this](const winrt::hstring& json) { TrackPaneAgentSession(json); });
     if (SUCCEEDED_LOG(TerminalProtocolComServer::s_StartListening()))
     {
         // Stringify the CLSID so child processes can discover us via CoCreateInstance.

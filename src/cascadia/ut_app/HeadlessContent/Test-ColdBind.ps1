@@ -17,8 +17,8 @@
 # -SplitSmoke mounts one fixed pad beside the real guide and drives pane chrome.
 # Add -Mismatch for rollback in a deliberately too-short tab. -StageOnly creates
 # a fresh manual layout without opening it; reuse the printed executable.
-# -SessionSmoke checks process snapshots across hide, keep and restore using
-# only fixed counters. It does not start a COM client or require a visible frame.
+# -SessionSmoke checks two-window snapshots, commands and per-tab events across
+# hide, keep, restore and zero windows using fixed counters. No COM client or agent.
 # Add -CloseAtLaunch to retire the independent client without waiting for output.
 # -BackgroundSmoke -LifetimeOnly checks process/view identity without requiring
 # a visible swap chain or submitting input, for occluded desktops.

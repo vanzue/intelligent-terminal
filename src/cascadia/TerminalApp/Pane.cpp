@@ -3,6 +3,7 @@
 
 #include "pch.h"
 #include "../inc/AgentPaneRestore.h"
+#include "../TerminalControl/TerminalFocus.h"
 #include "Pane.h"
 
 using namespace winrt::Windows::Foundation;
@@ -1077,8 +1078,12 @@ bool Pane::IsConnectionClosed() const
 // Return Value:
 // - <none>
 void Pane::_ContentGotFocusHandler(const winrt::Windows::Foundation::IInspectable& sender,
-                                   const RoutedEventArgs& /* args */)
+                                   const RoutedEventArgs& args)
 {
+    if (IsStaleTerminalFocus(args))
+    {
+        return;
+    }
     auto f = FocusState::Programmatic;
     if (const auto o = sender.try_as<winrt::Windows::UI::Xaml::Controls::Control>())
     {
