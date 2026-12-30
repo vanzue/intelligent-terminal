@@ -15,7 +15,7 @@ namespace winrt::TerminalApp::implementation
         {
             Starting,
             Opening,
-            Deferred, // Restored hidden or unselected leaf; not yet interactive.
+            Deferred, // Hidden or unselected before its first interactive frame.
             Presenting,
             Active,
             Detached,
@@ -54,6 +54,8 @@ namespace winrt::TerminalApp::implementation
         ColdBindHost host;
         com_ptr<ContentManager> owner;
         std::array<Destination, 2> windows;
+        std::weak_ptr<Workspace> surface;
+        bool popupOwnsFocus(TerminalPage& page) const;
         size_t active{};
         Phase phase{ Phase::Starting };
         Action pending{};
@@ -229,7 +231,7 @@ namespace winrt::TerminalApp::implementation
             if (split)
             {
                 host.tab = page._GetFocusedTabImpl();
-                staged = split->Stage(page, host.tab, host.target, host.pane, host.leaf, host.trace.measurePanel);
+                staged = split->Stage(page, host.tab, host.target, host.pane, host.leaf, host.trace.measurePanel, workspace);
             }
             else
             {
@@ -351,7 +353,10 @@ namespace winrt::TerminalApp::implementation
 
         bool composing() const
         {
-            return host.trace.textInput(host.view, ColdBindTrace::TextAction::Active) == HRESULT_FROM_WIN32(ERROR_BUSY);
+            // Mount and detach both reenter XAML. A display can be in the
+            // list without a bound control; it cannot own composition then.
+            return host.binding.generation && host.view && host.trace.textInput &&
+                   host.trace.textInput(host.view, ColdBindTrace::TextAction::Active) == HRESULT_FROM_WIN32(ERROR_BUSY);
         }
 
         void handle(Action action)
@@ -627,7 +632,7 @@ namespace winrt::TerminalApp::implementation
 
         void focusIfNeeded(TerminalPage& page)
         {
-            if (needsFocus && page._GetFocusedTabImpl() == host.tab && host.view.IsLoaded())
+            if (needsFocus && page._GetFocusedTabImpl() == host.tab && host.view.IsLoaded() && !popupOwnsFocus(page))
             {
                 needsFocus = false;
                 // A tab-level focus event can wake every retained sibling.

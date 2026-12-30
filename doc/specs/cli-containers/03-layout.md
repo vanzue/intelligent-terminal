@@ -83,7 +83,7 @@ be promoted to the root. Resolve the layout content key and original
 
 ### U6 workspace destinations
 
-[The workspace](README.md#try-the-u7-workspace) is a separate instrumented
+[The workspace](README.md#try-the-u8-workspace) is a separate instrumented
 layout. The unqualified first new-tab request gets a synchronous XAML-only
 landing tab. It has no terminal, process, binding or entry in the session
 registry. Once the page has an HWND and a stable layout, the first launch
@@ -153,6 +153,42 @@ plan for explicit retry in that chooser; a manual choice supersedes it. A
 changed generation, application exit, post-commit failure or cancelled
 window cannot silently retry. Rollback is of presentation only: it does not
 rewind application output or try to undo a resize already delivered.
+
+### U8 native actions
+
+**One local launch path.** In the instrumented workspace the tab-row plus,
+profile picker, split shortcuts, selected tab's split command and drawer
+split buttons go through `ShortcutActionDispatch` and the native new-tab or
+split handlers. The [adapter](../../../src/cascadia/ut_app/HeadlessContent/ColdBindActions.h)
+checks the sender, original tab or focused view, and the [placement and profile
+rules](../../../src/cascadia/TerminalApp/WorkspaceActions.h). The dedicated
+staged profile supplies presentation settings, not the executable. Its GUID
+must still be the active default, and a menu index must still resolve to it.
+A missing profile cannot qualify by falling back to the default. Explicit
+command lines, directories, transfer identities and agent payloads are not
+workspace launches. Command-line action replay is not a click. The only
+startup exception remains U6's plain initial window. No changes to the
+legacy protocol's pane set, normal profile admission or restart behavior.
+
+**Capture geometry and intent separately.** Resolve automatic direction
+using the native tab's `PreCalculateCanSplit` at the original selection.
+Before launch check the exact anchor, tree and *current* space on both sides.
+For a requested share `s` the new leaf is the first child for left/up and
+the second for right/down. As `Pane::_Split` assigns `1 - splitSize` to the
+first child, pass `1 - s` for left/up and `s` for right/down. Check order,
+ratio and membership again after insertion. Do not turn the request into a
+half split or choose a different edge on a later dispatcher turn.
+
+**Windows do not share a pending click.** Each window has a bounded queue.
+Only consecutive new-tab actions can queue together; no split, keystroke or
+stop confirmation is implicitly repeated. Closing a window cancels its own
+pending requests. An unpainted tab displaced by a second new tab is deferred,
+not input-ready. The tab row and the compact rail have distinct XAML buttons
+for the same window's list. Collapsing the list hides its entire panel, not
+just its rows; it does not detach any session. While no window is present,
+the presentation controller backs off until its next lifetime deadline or a
+30-second check, whichever comes first. A new page wakes it immediately.
+The owner's independent retention sweep and application I/O continue.
 
 ## Proposed operations
 

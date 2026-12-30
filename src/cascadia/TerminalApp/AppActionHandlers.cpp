@@ -299,6 +299,12 @@ namespace winrt::TerminalApp::implementation
     void TerminalPage::_HandleSplitPane(const IInspectable& sender,
                                         const ActionEventArgs& args)
     {
+#ifdef WT_TEST_COLD_BIND
+        if (_TryWorkspaceAction(sender, ShortcutAction::SplitPane, args))
+        {
+            return;
+        }
+#endif
         if (args == nullptr)
         {
             args.Handled(false);
@@ -553,9 +559,15 @@ namespace winrt::TerminalApp::implementation
         args.Handled(true);
     }
 
-    void TerminalPage::_HandleNewTab(const IInspectable& /*sender*/,
+    void TerminalPage::_HandleNewTab([[maybe_unused]] const IInspectable& sender,
                                      const ActionEventArgs& args)
     {
+#ifdef WT_TEST_COLD_BIND
+        if (_TryWorkspaceAction(sender, ShortcutAction::NewTab, args))
+        {
+            return;
+        }
+#endif
         if (args == nullptr)
         {
             LOG_IF_FAILED(_OpenNewTab(nullptr));

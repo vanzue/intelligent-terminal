@@ -11,6 +11,8 @@ param(
     [switch] $RecoverySoak,
     [switch] $Capacity,
     [switch] $LifetimeOnly,
+    [ValidateRange(0, 20)][int] $WorkspaceCycles = 0,
+    [switch] $PassiveViews,
     [switch] $ColdBind
 )
 $ErrorActionPreference = 'Stop'
@@ -31,6 +33,8 @@ if ($LifetimeOnly -and (!$ColdBind -or !(Test-Path "$layout\.cold-bind-backgroun
 $shellLab = Test-Path -LiteralPath "$layout\.cold-bind-powershell"
 $workspaceLab = Test-Path -LiteralPath "$layout\.cold-bind-workspace"
 if ($workspaceLab -and !$shellLab) { throw 'A workspace requires the fixed PowerShell workload.' }
+if ($PassiveViews -and $WorkspaceCycles -ne 6) { throw 'Passive sampling requires exactly six workspace cycles.' }
+if ($WorkspaceCycles -and (!$workspaceLab -or $WorkspaceCycles -lt 6)) { throw 'Cycles require an isolated workspace smoke and 6..20 iterations.' }
 if ($shellLab) {
     if (!$ColdBind -or $LifetimeOnly -or $WaitForExpiry -or !(Test-Path "$layout\.cold-bind-powershell-smoke") -or
         !(Test-Path "$layout\.cold-bind-background-smoke") -or !(Test-Path "$layout\.cold-bind-background") -or
@@ -39,7 +43,11 @@ if ($shellLab) {
     }
     . "$PSScriptRoot\ColdBindShellSmoke.ps1"
     . "$PSScriptRoot\ColdBindConcurrentSmoke.ps1"
-    if ($workspaceLab) { . "$PSScriptRoot\ColdBindWorkspaceSmoke.ps1" }
+    if ($workspaceLab) {
+        . "$PSScriptRoot\ColdBindWorkspaceSmoke.ps1"
+        . "$PSScriptRoot\ColdBindActionsSmoke.ps1"
+        if ($WorkspaceCycles) { . "$PSScriptRoot\ColdBindCycles.ps1" }
+    }
 }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 if (!('PreviewWindows' -as [type])) {
@@ -552,7 +560,7 @@ function Invoke-PadAction([IntPtr]$Window, [string]$Id) {
     # A generation change can replace a row under the same automation ID.
     # Invoke the enabled element itself, never a second lookup or a retry.
     $target = Wait-Preview "enabled $Id in $Window" {
-        $element = Find-Preview $Id -Window $Window
+        $element = if ($workspaceLab -and $Id -eq 'U6Sessions') { Get-WorkspaceButton $Window } else { Find-Preview $Id -Window $Window }
         if ($element -and $element.Current.IsEnabled) { $element }
     }
     Assert-Owner
@@ -746,7 +754,7 @@ function Wait-BackgroundList([int]$Count, [string]$Visible = '', [switch]$Hidden
         $heading = (Find-Preview 'B9Status').Current.Name
         if (!$heading) { return }
         if ($heading -match '失败|终端未就绪') { throw $heading }
-        if ($shellLab -and !$heading.StartsWith($(if ($workspaceLab) { 'U7' } else { 'U5' }))) { throw 'Expected the isolated PowerShell controller.' }
+        if ($shellLab -and !$heading.StartsWith($(if ($workspaceLab) { 'U8' } else { 'U5' }))) { throw 'Expected the isolated PowerShell controller.' }
         if (!$heading.Contains("$Count/3")) { return }
         $windows = [PreviewWindows]::Hosts($owner.Id)
         if ($windows.Count -ne 1) { return }
@@ -1065,13 +1073,15 @@ if ($ColdBind -and (Test-Path "$layout\.cold-bind-split-smoke")) {
     $scenarios = if (Test-Path "$layout\.cold-bind-mismatch") { 'SplitRollback' } else { 'SplitRoundTrip', 'SplitPromotion' }
 }
 if ($workspaceLab) {
-    $scenarios = 'WorkspacePeerExit', 'WorkspaceRetry', 'WorkspaceRestoreTabs', 'WorkspaceLayout', 'WorkspaceRollback',
+    $scenarios = 'WorkspaceChrome', 'WorkspaceReplay', 'WorkspaceNative', 'WorkspaceDirections', 'WorkspaceBurst', 'WorkspaceIsolation',
+        'WorkspacePeerExit', 'WorkspaceRetry', 'WorkspaceRestoreTabs', 'WorkspaceLayout', 'WorkspaceRollback',
         'WorkspaceAdmission', 'WorkspaceResume', 'WorkspaceWindows'
 } elseif ($shellLab) {
     $scenarios = 'PowerShellReflow', 'PowerShellPeerSplit', 'PowerShellParallelTabs', 'PowerShellParallelWindows',
         'PowerShellForeground', 'PowerShellResizeClose', 'PowerShellResizeStop', 'PowerShellMultiTab',
         'PowerShellRoundTrip', 'PowerShellWindowlessExit', 'PowerShellStop'
 }
+if ($WorkspaceCycles) { $scenarios = 'WorkspaceCycles' }
 if ($WaitForExpiry) { $scenarios += 'Expiry' }
 foreach ($scenario in $scenarios) {
     $shellRoots = [Collections.Generic.List[Diagnostics.Process]]::new()
@@ -1126,6 +1136,13 @@ foreach ($scenario in $scenarios) {
                     $passed.Dispose()
                 }
             }
+            elseif ($scenario -eq 'WorkspaceCycles') { Test-WorkspaceCycles $WorkspaceCycles -Passive:$PassiveViews }
+            elseif ($scenario -eq 'WorkspaceNative') { Test-WorkspaceNative }
+            elseif ($scenario -eq 'WorkspaceDirections') { Test-WorkspaceDirections }
+            elseif ($scenario -eq 'WorkspaceBurst') { Test-WorkspaceBurst }
+            elseif ($scenario -eq 'WorkspaceIsolation') { Test-WorkspaceIsolation }
+            elseif ($scenario -eq 'WorkspaceChrome') { Test-WorkspaceChrome }
+            elseif ($scenario -eq 'WorkspaceReplay') { Test-WorkspaceReplay }
             elseif ($scenario -eq 'WorkspaceAdmission') { Test-WorkspaceAdmission }
             elseif ($scenario -eq 'WorkspaceResume') { Test-WorkspaceResume }
             elseif ($scenario -eq 'WorkspaceLayout') { Test-WorkspaceLayout }

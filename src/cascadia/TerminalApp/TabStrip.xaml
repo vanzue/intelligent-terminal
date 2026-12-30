@@ -267,7 +267,8 @@
                       GotFocus="OnSidebarRowGotFocus"
                       Loaded="OnHistoryRowLoaded"
                       PointerEntered="OnSidebarRowPointerEntered"
-                      SizeChanged="OnSidebarRowSizeChanged">
+                      SizeChanged="OnSidebarRowSizeChanged"
+                      Unloaded="OnSidebarRowUnloaded">
                     <ToolTipService.ToolTip>
                         <ToolTip FlowDirection="LeftToRight">
                             <StackPanel MaxWidth="480"
@@ -860,7 +861,7 @@
                                           PointerPressed="OnTabHeaderPointerPressed"
                                           SizeChanged="OnSidebarRowSizeChanged"
                                           Tapped="OnTabHeaderTapped"
-                                          Unloaded="OnTabHeaderUnloaded">
+                                          Unloaded="OnSidebarRowUnloaded">
                                         <ToolTipService.ToolTip>
                                             <ToolTip AutomationProperties.Name="{x:Bind ToolTipText, Mode=OneWay}"
                                                      FlowDirection="LeftToRight">

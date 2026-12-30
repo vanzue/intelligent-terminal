@@ -45,6 +45,22 @@ namespace winrt::TerminalApp::implementation
         };
 
         struct Recovery;
+        struct Request;
+        struct RetiredView
+        {
+            weak_ref<TerminalPage> page;
+            weak_ref<Tab> tab;
+            std::weak_ptr<Pane> pane;
+            weak_ref<Leaf> leaf;
+            weak_ref<Control> view;
+            std::weak_ptr<Manual> host;
+            std::weak_ptr<Workspace> workspace;
+        };
+        std::vector<RetiredView> retired;
+        std::wstring retiredStatus;
+        unsigned placedHeaders{};
+        static bool hasLivePlacement(TerminalPage& page) noexcept;
+        void sampleRetirement();
         using LayoutPlan = ::Microsoft::Terminal::WorkspaceLayout::Plan;
 
         struct Window
@@ -54,6 +70,7 @@ namespace winrt::TerminalApp::implementation
             std::shared_ptr<Workspace> workspace;
             std::shared_ptr<Recovery> recovery;
             std::optional<LayoutPlan> retryLayout;
+            std::vector<Request> pending;
             Button retry{ nullptr };
             TextBlock heading;
             Button start{ nullptr };
@@ -105,7 +122,7 @@ namespace winrt::TerminalApp::implementation
             guid id;
             uint64_t generation;
             Action action;
-            bool below{};
+            WorkspaceSplit placement{};
             std::optional<IndependentSplit> destination{};
         };
 
@@ -113,7 +130,6 @@ namespace winrt::TerminalApp::implementation
         Windows::System::DispatcherQueueTimer timer{ nullptr };
         std::vector<Window> windows;
         std::vector<Session> sessions;
-        std::optional<Request> pending;
         std::optional<LayoutPlan> savedLayout;
         wil::unique_event splitGate;
         wil::unique_event failRestore, restoreGate, inputGate;
@@ -122,8 +138,15 @@ namespace winrt::TerminalApp::implementation
         void offerLayout(Window& window, LayoutPlan plan);
         void progressLayouts();
         bool cancelLayout(TerminalPage& page);
-        unsigned nextNumber{};
-        bool smoke{}, powerShell{}, workspaceLab{}, updating{}, fitting{};
+        static bool newTabButton(TerminalPage& page, const Microsoft::Terminal::Settings::Model::NewTerminalArgs& args, guid menuProfile, bool split);
+        static void connectWorkspaceButton(TerminalPage& page);
+        static void observeMenu(TerminalPage& page, const Windows::UI::Xaml::Controls::MenuFlyout& menu);
+        static void appendWorkspaceMenu(TerminalPage& page, const Windows::UI::Xaml::Controls::MenuFlyout& flyout);
+        bool canSplit(const std::shared_ptr<Manual>& view) const noexcept;
+        void addWorkspaceProbes(Window& window, const Panel& buttons);
+        unsigned nextNumber{}, quietTicks{};
+        uint32_t intervalMs{ 200 };
+        bool smoke{}, powerShell{}, workspaceLab{}, updating{}, wakeQueued{};
         std::wstring note;
 
         static bool install(TerminalPage& page)
@@ -188,6 +211,11 @@ namespace winrt::TerminalApp::implementation
             }
             THROW_HR_IF(E_UNEXPECTED, self->owner.get() != get_self<ContentManager>(page._manager) || ColdBindObservations.ownerThread != GetCurrentThreadId());
             self->addPage(page);
+            if (self->workspaceLab)
+            {
+                self->pace(true);
+                self->wake();
+            }
             return true;
         }
 
@@ -227,7 +255,13 @@ namespace winrt::TerminalApp::implementation
             {
                 return true;
             }
-            const auto restoring = std::ranges::any_of(self->windows, [&](const Window& window) { return window.recovery && window.page.get().get() == &page; });
+            const auto target = std::ranges::find_if(self->windows, [&](const Window& window) { return window.page.get().get() == &page; });
+            if (target == self->windows.end())
+            {
+                return true;
+            }
+            const auto restoring = target->recovery != nullptr;
+            target->pending.clear();
             if (!restoring && !std::ranges::any_of(self->sessions, [&](const Session& session) { return session.installedIn(page); }))
             {
                 return true;
@@ -238,10 +272,6 @@ namespace winrt::TerminalApp::implementation
             }
             self->updating = true;
             const auto reset = wil::scope_exit([&]() noexcept { self->updating = false; });
-            if (self->pending && self->pending->page.get().get() == &page)
-            {
-                self->pending.reset();
-            }
             if (restoring)
             {
                 return self->cancelLayout(page);
@@ -256,8 +286,19 @@ namespace winrt::TerminalApp::implementation
                 }
             }
             auto plan = self->captureLayout(page);
+            if (self->smoke && plan && hasLivePlacement(page))
+            {
+                ++self->placedHeaders;
+            }
             for (auto& session : self->sessions)
             {
+                // Smoke-only weak witnesses, bounded by the longest cycle test.
+                // No XAML object is kept alive for the sake of observing it.
+                if (self->smoke && plan && session.installedIn(page) && self->retired.size() < 20 * limit)
+                {
+                    const auto& host = session.display->host;
+                    self->retired.push_back({ target->page, host.tab->get_weak(), host.installedLeaf(), host.leaf->get_weak(), make_weak(host.view), session.display, target->workspace });
+                }
                 if (session.installedIn(page) && !self->unmount(session, page, true))
                 {
                     return false;
@@ -276,7 +317,8 @@ namespace winrt::TerminalApp::implementation
         static bool workspaceStartup(TerminalPage& page, const Workspace::ModelAction& action)
         {
             const auto self = current.lock();
-            if (!self || !self->workspaceLab || page._tabs.Size() || !Workspace::defaultStart(action))
+            if (!self || !self->workspaceLab || page._tabs.Size() || !Workspace::defaultStart(action) ||
+                !WorkspaceActions::matches(page._settings, Workspace::profileId, nullptr))
             {
                 return false;
             }
@@ -285,12 +327,17 @@ namespace winrt::TerminalApp::implementation
             {
                 return false;
             }
-            if (self->smoke && !self->nextNumber)
+            if (self->smoke)
             {
-                Workspace::checkStartupScope();
+                if (!self->nextNumber)
+                {
+                    Workspace::checkStartupScope(page._settings);
+                }
+                self->sampleRetirement();
             }
             const auto workspace = window->workspace;
             workspace->ensureHome(page);
+            self->wake(); // The page may not have had any tabs on the first turn.
             // A second window is a chooser, never an implicit transfer. Capture
             // the exact unbound interval on reentry, not the next available row.
             if (!std::ranges::any_of(self->windows, [&](const Window& other) {
@@ -328,12 +375,12 @@ namespace winrt::TerminalApp::implementation
             for (auto& item : windows)
             {
                 const auto workspace = item.workspace;
-                if (!workspace || (!workspace->launch && !workspace->generation))
+                if (!workspace || !item.pending.empty() || (!workspace->launch && !workspace->generation))
                 {
                     continue;
                 }
                 const auto page = item.page.get();
-                if (!page || !Manual::canAttach(*page))
+                if (!page || !Manual::canAttach(*page) || composing(page.get()))
                 {
                     continue;
                 }
@@ -359,40 +406,58 @@ namespace winrt::TerminalApp::implementation
             }
         }
 
-        static bool newTabButton(TerminalPage& page, const bool split)
+        // Dispatch once per turn, not once per polling interval. A wake carries
+        // no view, page or command. The timer remains a fallback for a missed
+        // wake, measurements, expiry and observing a natural exit.
+        void wake()
         {
-            const auto self = current.lock();
-            if (!self || !self->powerShell || self->owner.get() != get_self<ContentManager>(page._manager))
+            if (workspaceLab && timer && !wakeQueued)
             {
-                return false;
+                wakeQueued = Queue::GetForCurrentThread().TryEnqueue([weak = weak_from_this()] {
+                    if (const auto self = weak.lock(); self && self->timer)
+                    {
+                        self->wakeQueued = false;
+                        self->tick();
+                    }
+                });
             }
-            // A rejected native request must not fall through to another
-            // guide tab, replace a view or accidentally start a second client.
-            self->enqueue({ page.get_weak(), {}, 0, split ? Action::StartSplit : Action::StartTab });
-            return true;
         }
 
         void enqueue(Request request)
         {
             const auto page = request.page.get();
-            if (!page || page->_windowPanesShutdown || pending || updating || composing(page.get()))
+            if (!page || page->_windowPanesShutdown || page->_windowCloseAccepted || updating || composing(page.get()))
             {
                 return;
             }
-            if (std::ranges::any_of(windows, [&](const Window& window) { return window.recovery && window.page.get() == page; }))
+            const auto window = std::ranges::find_if(windows, [&](const Window& item) { return item.page.get() == page; });
+            if (window == windows.end() || window->recovery)
             {
+                return;
+            }
+            // A pending split must not block another window. Only consecutive
+            // new tabs can safely queue against the same destination: a split
+            // depends on current focus, and confirmation needs a visible arm.
+            auto& pending = window->pending;
+            if (!pending.empty() && (!workspaceLab || request.action != Action::StartTab || pending.back().action != Action::StartTab || pending.size() >= limit))
+            {
+                if (window->workspace)
+                {
+                    window->workspace->feedback = L"此窗口正在处理上一次操作，请稍后重试";
+                }
                 return;
             }
             if (request.action == Action::Split || request.action == Action::StartSplit)
             {
-                request.destination = IndependentSplit::Capture(*page, powerShell, request.below);
+                request.destination = IndependentSplit::Capture(*page, powerShell, request.placement);
                 if (!request.destination)
                 {
                     feedback(request.page) = L"请选择已连接且可分屏的终端窗格";
                     return;
                 }
             }
-            pending = std::move(request);
+            pending.emplace_back(std::move(request));
+            wake();
         }
 
         Button action(const Window& window, const wchar_t* label, const hstring& automationId, Action kind, guid id = {}, bool below = false)
@@ -400,10 +465,21 @@ namespace winrt::TerminalApp::implementation
             auto button = IndependentPreview::Action(label, automationId);
             button.AllowFocusOnInteraction(false);
             button.IsTabStop(false);
-            const Request request{ window.page, id, owner->IndependentViewGeneration(id), kind, below };
-            button.Click([weak = weak_from_this(), request](auto&&, auto&&) {
+            const WorkspaceSplit placement{ below ? Workspace::Direction::Down : Workspace::Direction::Right };
+            const Request request{ window.page, id, owner->IndependentViewGeneration(id), kind, placement };
+            button.Click([weak = weak_from_this(), request](const auto& sender, auto&&) {
                 if (const auto self = weak.lock())
                 {
+                    if (request.action == Action::StartSplit && self->workspaceLab)
+                    {
+                        using namespace Microsoft::Terminal::Settings::Model;
+                        if (const auto page = request.page.get())
+                        {
+                            const SplitPaneArgs split{ SplitType::Profile, request.placement.edge, request.placement.share, nullptr };
+                            page->_actionDispatch->DoAction(sender, ActionAndArgs{ ShortcutAction::SplitPane, split });
+                        }
+                        return;
+                    }
                     self->enqueue(request);
                 }
             });
@@ -419,7 +495,7 @@ namespace winrt::TerminalApp::implementation
             buttons.Spacing(6);
             workspace->right = action(window, L"右分屏", L"U6Right", Action::StartSplit);
             workspace->down = action(window, L"下分屏", L"U6Down", Action::StartSplit, {}, true);
-            workspace->toggle = action(window, L"会话", L"U6Sessions", Action::ToggleList);
+            workspace->drawer = panel;
             window.retry = action(window, L"重试恢复布局", L"U7Retry", Action::RetryLayout);
             window.retry.Visibility(Visibility::Collapsed);
             buttons.Children().Append(window.retry);
@@ -427,8 +503,7 @@ namespace winrt::TerminalApp::implementation
             Controls::ToolTipService::SetToolTip(workspace->right, box_value(L"在当前窗格右侧新建 PowerShell  ·  Alt+Shift++"));
             Controls::ToolTipService::SetToolTip(workspace->down, box_value(L"在当前窗格下方新建 PowerShell  ·  Alt+Shift+−"));
             Controls::ToolTipService::SetToolTip(window.start, box_value(L"新建后台 PowerShell，不改变当前布局"));
-            Controls::ToolTipService::SetToolTip(workspace->toggle, box_value(L"管理已打开、后台和已结束的会话"));
-            for (const auto& button : { workspace->right, workspace->down, window.start, workspace->toggle })
+            for (const auto& button : { workspace->right, workspace->down, window.start })
             {
                 button.IsEnabled(false);
                 button.Padding({ 10, 3, 10, 3 });
@@ -436,35 +511,7 @@ namespace winrt::TerminalApp::implementation
             }
             if (smoke)
             {
-                // Invoke the exact bindings installed on the selected control,
-                // not desktop keystrokes or a separate test launch path.
-                for (const auto vkey : std::array<int, 3>{ VK_OEM_MINUS, 'T', VK_RIGHT })
-                {
-                    const auto tab = vkey == 'T';
-                    const auto key = IndependentPreview::Action(tab ? L"T" : (vkey == VK_RIGHT ? L"→" : L"−"), tab ? L"U6KeyTab" : (vkey == VK_RIGHT ? L"U7Resize" : L"U6KeyDown"));
-                    key.AllowFocusOnInteraction(false);
-                    key.IsTabStop(false);
-                    key.Click([weak = weak_from_this(), tab, vkey, origin = window.page](auto&&, auto&&) {
-                        const auto self = weak.lock();
-                        const auto page = origin.get();
-                        if (!self || !page)
-                        {
-                            return;
-                        }
-                        for (const auto& session : self->sessions)
-                        {
-                            if (session.installedIn(*page) && ColdBindFocus::focused(session.display->host.view))
-                            {
-                                if (const auto keys = session.keys.get())
-                                {
-                                    keys->TryKeyChord(Workspace::Chord{ tab, !tab, true, false, vkey, 0 });
-                                }
-                                return;
-                            }
-                        }
-                    });
-                    buttons.Children().Append(key);
-                }
+                addWorkspaceProbes(window, buttons);
             }
             window.heading.TextWrapping(TextWrapping::NoWrap);
             window.heading.TextTrimming(TextTrimming::CharacterEllipsis);
@@ -614,9 +661,27 @@ namespace winrt::TerminalApp::implementation
         // queued rectangle or a reference to a control that might be retired.
         void pace(const bool fast)
         {
-            if (timer && std::exchange(fitting, fast) != fast)
+            uint32_t interval = fast ? 32 : 200;
+            if (workspaceLab && windows.empty())
             {
-                timer.Interval(std::chrono::milliseconds{ fast ? 32 : 200 });
+                // No view to measure or update. The owner has its own sweep;
+                // our next deadline is the earliest original lab expiration.
+                const auto now = GetTickCount64();
+                interval = 30000;
+                for (const auto& session : sessions)
+                {
+                    interval = static_cast<uint32_t>(std::min<uint64_t>(interval, session.expires > now ? session.expires - now : 1));
+                }
+            }
+            if (timer && intervalMs != interval)
+            {
+                // Changing Interval alone leaves the previous deadline armed.
+                // A just-opened window must not wait for the windowless tick
+                // (which can be later than the entire presentation deadline).
+                timer.Stop();
+                timer.Interval(std::chrono::milliseconds{ interval });
+                timer.Start();
+                intervalMs = interval;
             }
         }
 
@@ -640,6 +705,7 @@ namespace winrt::TerminalApp::implementation
             host.connection = host.original.Core().Connection();
             if (window.workspace)
             {
+                view->surface = window.workspace;
                 host.beforeLastDetach = [weak = std::weak_ptr{ window.workspace }](TerminalPage& target) {
                     if (const auto surface = weak.lock())
                     {
@@ -687,11 +753,9 @@ namespace winrt::TerminalApp::implementation
                 keys->page = window.page;
                 keys->view = view;
                 keys->cookie = host.trace.binding;
-                keys->request = [weak = weak_from_this(), origin = window.page](const Workspace::Shortcut key) {
-                    if (const auto self = weak.lock())
-                    {
-                        self->enqueue({ origin, {}, 0, key == Workspace::Shortcut::Tab ? Action::StartTab : Action::StartSplit, key == Workspace::Shortcut::Down });
-                    }
+                host.leaf->canSplit = [weak = weak_from_this(), target = std::weak_ptr{ view }] {
+                    const auto self = weak.lock();
+                    return self && self->canSplit(target.lock());
                 };
                 session.keys = keys->get_weak();
                 host.view.KeyBindings(*keys);
@@ -780,6 +844,17 @@ namespace winrt::TerminalApp::implementation
             if (!session.display->host.leaf->Closed())
             {
                 session.display->detach(page, closingWindow);
+                if (workspaceLab && smoke && !closingWindow)
+                {
+                    // Probe exactly the withdrawn interval before clearing the
+                    // display. No composition, focus or sizing may be reported.
+                    const auto& view = *session.display;
+                    const auto& host = view.host;
+                    Microsoft::Terminal::Control::PanelMeasurement measurement{};
+                    THROW_HR_IF(E_UNEXPECTED, host.view || view.composing() || !host.trace.textInput || !host.trace.fitPanel);
+                    THROW_HR_IF(E_UNEXPECTED, host.trace.textInput(host.view, ColdBindTrace::TextAction::Active) != RO_E_CLOSED);
+                    THROW_HR_IF(E_UNEXPECTED, host.trace.fitPanel(host.view, measurement) != RO_E_CLOSED);
+                }
             }
             session.display.reset();
             return true;
@@ -802,6 +877,10 @@ namespace winrt::TerminalApp::implementation
             message.clear();
             if (const auto& workspace = window->workspace)
             {
+                if (smoke)
+                {
+                    ++workspace->delivered;
+                }
                 workspace->launch = false;
                 workspace->generation = 0;
                 if (request.action == Action::RetryLayout)
@@ -839,9 +918,15 @@ namespace winrt::TerminalApp::implementation
                     message = L"目标窗格已改变，请重试";
                     return;
                 }
-                if (workspaceLab && request.action == Action::StartSplit && !IndependentSplit::FitsPair(*page, request.below))
+                if (workspaceLab && request.action == Action::StartSplit && !IndependentSplit::FitsPair(*page, request.destination->placement))
                 {
-                    return; // Refresh explains which axis lacks room. No StartIndependent call.
+                    message = L"分屏空间不足，请放大窗口";
+                    return;
+                }
+                if (workspaceLab && !WorkspaceActions::matches(page->_settings, Workspace::profileId, nullptr))
+                {
+                    message = L"工作区配置已改变，请重新选择";
+                    return;
                 }
                 if (!owner->PreviewReachable() || owner->IndependentCharges().records >= limit)
                 {
@@ -893,8 +978,9 @@ namespace winrt::TerminalApp::implementation
                     message = L"目标窗格已改变，请重试";
                     return;
                 }
-                if (workspaceLab && request.action == Action::Split && !IndependentSplit::FitsPair(*page, request.below))
+                if (workspaceLab && request.action == Action::Split && !IndependentSplit::FitsPair(*page, request.destination->placement))
                 {
+                    message = L"分屏空间不足，请放大窗口";
                     return;
                 }
                 show(*page, *window, *session, request.destination);
@@ -932,7 +1018,10 @@ namespace winrt::TerminalApp::implementation
                 THROW_IF_FAILED(display->validate(host.trace.binding));
                 if (host.tab->GetRootPane() == host.installedLeaf())
                 {
-                    host.tab->TabViewItem().ContextFlyout().ShowAt(host.view);
+                    // A point near the top leaves room for the full menu on
+                    // short desktops. Do not invoke an offscreen menu item.
+                    const auto menu = host.tab->TabViewItem().ContextFlyout().as<Windows::UI::Xaml::Controls::MenuFlyout>();
+                    menu.ShowAt(host.view, Windows::Foundation::Point{ 4, 4 });
                 }
             }
             else if (request.action == Action::Stop && (!display || mounted))
@@ -1056,6 +1145,13 @@ namespace winrt::TerminalApp::implementation
             }
             else
             {
+                if (workspaceLab && display->phase == Manual::Phase::Presenting && (host.hidden() || page->_GetFocusedTabImpl() != host.tab))
+                {
+                    // A second rapid new-tab action may win the race against
+                    // the first tab's initial frame. Keep the first binding
+                    // eligible for group capture without admitting input.
+                    display->phase = Manual::Phase::Deferred;
+                }
                 display->updatePresentation(*page, now);
                 if (display->phase == Manual::Phase::Detached)
                 {
@@ -1087,15 +1183,28 @@ namespace winrt::TerminalApp::implementation
                     window.start.IsEnabled(false);
                     window.retry.Visibility(Visibility::Collapsed);
                     window.workspace->toggle.IsEnabled(false);
+                    window.workspace->vertical.IsEnabled(false);
+                    window.workspace->compact.IsEnabled(false);
                     window.workspace->right.IsEnabled(false);
                     window.workspace->down.IsEnabled(false);
-                    window.heading.Text(L"U7  ·  正在恢复工作区…");
+                    window.heading.Text(L"U8  ·  正在恢复工作区…");
+                    window.workspace->setLabels(L"正在恢复…", L"恢复中", L"正在恢复工作区");
                     continue;
                 }
+                const auto queued = !window.pending.empty() && window.pending.front().destination.has_value();
+                if (const auto& workspace = window.workspace)
+                {
+                    if (!note.empty() || !workspace->feedback.empty() || !reachable)
+                    {
+                        workspace->expanded = true;
+                    }
+                    workspace->drawer.Visibility(workspace->expanded || workspace->atHome(*page) ? Visibility::Visible : Visibility::Collapsed);
+                }
+                const auto showRows = !window.workspace || window.workspace->drawer.Visibility() == Visibility::Visible;
                 // Bind callbacks to the interval that installed the row, not
                 // the interval that happens to be current on a delayed click.
-                if (!std::ranges::equal(window.rows, ids, {}, &Row::id) ||
-                    std::ranges::any_of(window.rows, [&](const Row& row) { return row.generation != owner->IndependentViewGeneration(row.id); }))
+                if (showRows && (!std::ranges::equal(window.rows, ids, {}, &Row::id) ||
+                                 std::ranges::any_of(window.rows, [&](const Row& row) { return row.generation != owner->IndependentViewGeneration(row.id); })))
                 {
                     rebuild(window, ids);
                 }
@@ -1108,13 +1217,13 @@ namespace winrt::TerminalApp::implementation
                 const auto canOpen = !busy && (powerShell || !bound) && Manual::canAttach(*page);
                 // Do not change the heading (and hence panel height) while
                 // restoring the only shell. No row needs a split target then.
-                const auto target = canOpen && (unbound || workspaceLab) ? IndependentSplit::Capture(*page, powerShell) : std::nullopt;
+                const auto target = showRows && canOpen && (unbound || workspaceLab) ? IndependentSplit::Capture(*page, powerShell) : std::nullopt;
                 const auto canSplit = target.has_value();
-                const auto rightRoom = canSplit && (!workspaceLab || IndependentSplit::FitsPair(*page, false));
-                const auto downRoom = canSplit && workspaceLab && IndependentSplit::FitsPair(*page, true);
+                const auto rightRoom = canSplit && (!workspaceLab || IndependentSplit::FitsPair(*page, { Workspace::Direction::Right }));
+                const auto downRoom = canSplit && workspaceLab && IndependentSplit::FitsPair(*page, { Workspace::Direction::Down });
                 if (powerShell && smoke && !workspaceLab)
                 {
-                    Automation::SetHelpText(window.heading, fmt::format(L"target={} queued={}", target ? to_hstring(target->anchor.sessionId).c_str() : L"-", pending && pending->destination.has_value()));
+                    Automation::SetHelpText(window.heading, fmt::format(L"target={} queued={}", target ? to_hstring(target->anchor.sessionId).c_str() : L"-", queued));
                 }
                 auto hint = bound ? L"关窗口会先解绑 · 关闭窗格或标签会终止" : L"关闭窗口后仍运行 · 重开同一程序可找回";
                 if (busy)
@@ -1129,7 +1238,7 @@ namespace winrt::TerminalApp::implementation
                 {
                     hint = powerShell ? L"分屏需选中可用终端 · 也可点「打开」新建标签" : L"可点「打开」新建标签 · 分屏需要单窗格且未开启保持运行的终端标签";
                 }
-                const auto name = workspaceLab ? L"U7  ·  PowerShell" : (powerShell ? L"U5  ·  PowerShell 7" : L"B9  ·  后台终端");
+                const auto name = workspaceLab ? L"U8  ·  PowerShell" : (powerShell ? L"U5  ·  PowerShell 7" : L"B9  ·  后台终端");
                 std::wstring activeStatus;
                 if (const auto& workspace = window.workspace)
                 {
@@ -1147,13 +1256,18 @@ namespace winrt::TerminalApp::implementation
                     window.list.Visibility(expanded ? Visibility::Visible : Visibility::Collapsed);
                     window.retry.Visibility(home && window.retryLayout ? Visibility::Visible : Visibility::Collapsed);
                     window.retry.IsEnabled(home && window.retryLayout && !busy);
-                    workspace->toggle.Visibility(home ? Visibility::Collapsed : Visibility::Visible);
-                    workspace->toggle.IsEnabled(!home && !busy && !ids.empty());
-                    const hstring label{ expanded ? L"收起会话" : L"展开会话" };
-                    if (unbox_value<hstring>(workspace->toggle.Content()) != label)
+                    for (const auto& entry : { workspace->toggle, workspace->vertical, workspace->compact })
                     {
-                        workspace->toggle.Content(box_value(label));
+                        entry.Visibility(home ? Visibility::Collapsed : Visibility::Visible);
+                        entry.IsEnabled(!home && !busy && !ids.empty());
                     }
+                    const auto now = GetTickCount64();
+                    const auto left = active == sessions.end() ? 0 : (std::max(now, active->expires) - now + 999) / 1000;
+                    const auto countdown = left ? fmt::format(L"{:02}:{:02}", left / 60, left % 60) : L"--:--";
+                    const auto verb = expanded ? L"收起" : L"会话";
+                    workspace->setLabels(page->_isVerticalLayout ? fmt::format(L"{} {}", verb, countdown) : fmt::format(L"{} {}/{}  ·  {}", verb, ids.size(), limit, countdown),
+                                         fmt::format(L"{}\n{}", verb, countdown),
+                                         fmt::format(L"{} {}/{}，{}，当前会话剩余 {}", name, ids.size(), limit, expanded ? L"收起会话" : L"展开会话", countdown));
                     workspace->right.Visibility(home ? Visibility::Collapsed : Visibility::Visible);
                     workspace->down.Visibility(home ? Visibility::Collapsed : Visibility::Visible);
                     workspace->right.IsEnabled(rightRoom && window.start.IsEnabled());
@@ -1178,16 +1292,26 @@ namespace winrt::TerminalApp::implementation
                         }
                         else if (active != sessions.end())
                         {
-                            const auto now = GetTickCount64();
-                            const auto left = (std::max(now, active->expires) - now + 999) / 1000;
                             activeStatus = fmt::format(L"PID {}  ·  剩余 {}:{:02}  ·  {}", active->receipt.launch.rootPid, left / 60, left % 60, unbound && !expanded ? L"有后台会话或已结束记录" : L"关窗口保留 · 关窗格结束");
                             hint = activeStatus.c_str();
                         }
                     }
                     if (smoke)
                     {
-                        Automation::SetHelpText(window.heading, fmt::format(L"tabs={} home={} expanded={} target={} queued={}", page->_tabs.Size(), home, expanded, target ? to_hstring(target->anchor.sessionId).c_str() : L"-", pending && pending->destination.has_value()));
+                        const auto menu = page->_newTabButton.Flyout();
+                        const auto mode = !page->_isVerticalLayout ? L"horizontal" : (page->_isVerticalRailCollapsed ? L"compact" : L"vertical");
+                        const auto facts = fmt::format(L"tabs={} home={} expanded={} ready={} idle={} mode={} changing={} menu={} delivered={} open={} opened={} closed={} deferredFocus={} target={} queued={}", page->_tabs.Size(), home, expanded, active != sessions.end(), quietTicks, mode, page->_changingTabLayout, workspace->menuRevision, workspace->delivered, menu && menu.IsOpen(), workspace->openings, workspace->closures, workspace->deferredFocus, target ? to_hstring(target->anchor.sessionId).c_str() : L"-", queued);
+                        Automation::SetHelpText(window.heading, facts);
+                        Automation::SetHelpText(workspace->toggle, facts);
+                        Automation::SetHelpText(workspace->vertical, facts);
+                        Automation::SetHelpText(workspace->compact, facts);
+                        const auto usage = owner->IndependentCharges();
+                        Automation::SetItemStatus(window.heading, fmt::format(L"records={} cells={} rowBytes={} imageBytes={}{}", usage.records, usage.cells, usage.rowBytes, usage.imageBytes, retiredStatus));
                     }
+                }
+                if (!showRows)
+                {
+                    continue; // No per-row XAML or UIA work for a closed drawer.
                 }
                 const auto status = reachable ? hint : L"当前无法重新打开，已暂停新建";
                 const auto& message = window.workspace && note.empty() ? window.workspace->feedback : note;
@@ -1196,10 +1320,6 @@ namespace winrt::TerminalApp::implementation
                 if (window.heading.Text() != heading)
                 {
                     window.heading.Text(heading);
-                }
-                if (workspaceLab && window.list.Visibility() == Visibility::Collapsed)
-                {
-                    continue; // No per-row text or UIA updates for a closed drawer.
                 }
                 for (auto& row : window.rows)
                 {
@@ -1370,17 +1490,29 @@ namespace winrt::TerminalApp::implementation
             const auto reset = wil::scope_exit([&]() noexcept { updating = false; });
             try
             {
+                if (windows.empty())
+                {
+                    ++quietTicks;
+                }
                 reconcile();
-                if (workspaceLab && !pending && !composing())
+                if (workspaceLab)
                 {
                     beginWorkspace();
                 }
-                // The smoke gate pauses between capture and delivery, without
-                // blocking the dispatcher or affecting the manual layout.
-                if (pending && (!pending->destination || !splitGate || splitGate.wait(0)))
+                for (auto& window : windows)
                 {
-                    const auto action = std::exchange(pending, std::nullopt);
-                    handle(*action);
+                    auto& queue = window.pending;
+                    if (queue.empty() || (queue.front().destination && splitGate && !splitGate.wait(0)))
+                    {
+                        continue;
+                    }
+                    auto action = std::move(queue.front());
+                    queue.erase(queue.begin());
+                    if (!queue.empty())
+                    {
+                        wake();
+                    }
+                    handle(action);
                 }
                 refresh();
                 if (powerShell)
@@ -1390,7 +1522,10 @@ namespace winrt::TerminalApp::implementation
                         const auto& display = session.display;
                         return display && display->host.resize && !display->host.hidden() && display->host.view.IsLoaded();
                     });
-                    pace(restoring || resizing);
+                    const auto presenting = workspaceLab && std::ranges::any_of(sessions, [](const Session& s) {
+                                                return s.display && s.display->phase == Manual::Phase::Presenting && s.display->host.view.IsLoaded() && !s.display->host.hidden();
+                                            });
+                    pace(restoring || resizing || presenting);
                 }
                 if (windows.empty() && sessions.empty())
                 {
@@ -1401,7 +1536,6 @@ namespace winrt::TerminalApp::implementation
             catch (...)
             {
                 const auto hr = wil::ResultFromCaughtException();
-                pending.reset();
                 note = fmt::format(L"操作失败 {:08X}", static_cast<unsigned>(hr));
                 // Per-view errors are handled at the owning record. A failed
                 // list action must never withdraw another terminal's binding.

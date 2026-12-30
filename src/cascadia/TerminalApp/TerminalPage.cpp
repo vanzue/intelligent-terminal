@@ -799,6 +799,7 @@ namespace winrt::TerminalApp::implementation
         registerNewTabButton(_horizontalNewTabButton);
         registerNewTabButton(_verticalNewTabButton);
 #ifdef WT_TEST_COLD_BIND
+        ColdBindHost::Background::connectWorkspaceButton(*this);
         if (const auto lab = ColdBindHost::Background::current.lock(); lab && lab->powerShell && lab->smoke)
         {
             ColdBindHost::Automation::SetAutomationId(_horizontalNewTabButton, L"U4NewTabHorizontal");
@@ -8693,7 +8694,7 @@ namespace winrt::TerminalApp::implementation
             }
 
 #ifdef WT_TEST_COLD_BIND
-            // U6 only: the empty first tab is a local session destination,
+            // Workspace only: the empty first tab is a local session destination,
             // not a second console process running the older guide profile.
             if (_startupState == StartupState::InStartup && actions.size() == 1 && ColdBindHost::Background::workspaceStartup(*this, actions[i]))
             {
@@ -9121,6 +9122,9 @@ namespace winrt::TerminalApp::implementation
             items.emplace_back(aboutFlyout);
         }
 
+#ifdef WT_TEST_COLD_BIND
+        ColdBindHost::Background::appendWorkspaceMenu(*this, flyout);
+#endif
         for (const auto& item : items)
         {
             menu.Append(item);
@@ -9131,6 +9135,9 @@ namespace winrt::TerminalApp::implementation
     {
         auto newTabFlyout = WUX::Controls::MenuFlyout{};
         newTabFlyout.Placement(WUX::Controls::Primitives::FlyoutPlacementMode::BottomEdgeAlignedLeft);
+#ifdef WT_TEST_COLD_BIND
+        ColdBindHost::Background::observeMenu(*this, newTabFlyout);
+#endif
 
         // Before opening the fly-out set focus on the current tab
         // so no matter how fly-out is closed later on the focus will return to some tab.
@@ -9396,7 +9403,13 @@ namespace winrt::TerminalApp::implementation
         toolTip.Content(textBlock);
         WUX::Controls::ToolTipService::SetToolTip(profileMenuItem, toolTip);
 
-        profileMenuItem.Click([profileIndex, weakThis{ get_weak() }](auto&&, auto&&) {
+#ifdef WT_TEST_COLD_BIND
+        if (profile.Guid() == ColdBindHost::Workspace::profileId)
+        {
+            ColdBindHost::Automation::SetAutomationId(profileMenuItem, L"U8MenuProfile");
+        }
+#endif
+        profileMenuItem.Click([profileIndex, profileId = profile.Guid(), weakThis{ get_weak() }](auto&&, auto&&) {
             if (auto page{ weakThis.get() })
             {
                 TraceLoggingWrite(
@@ -9409,7 +9422,7 @@ namespace winrt::TerminalApp::implementation
                     TelemetryPrivacyDataTag(PDT_ProductAndServiceUsage));
 
                 NewTerminalArgs newTerminalArgs{ profileIndex };
-                page->_OpenNewTerminalViaDropdown(newTerminalArgs);
+                page->_OpenNewTerminalViaDropdown(newTerminalArgs, false, profileId);
             }
         });
 
@@ -9451,6 +9464,9 @@ namespace winrt::TerminalApp::implementation
             actionMenuItem.Icon(icon);
         }
 
+#ifdef WT_TEST_COLD_BIND
+        ColdBindHost::Automation::SetAutomationId(actionMenuItem, L"U8Menu-" + actionId);
+#endif
         actionMenuItem.Click([action, weakThis{ get_weak() }](auto&&, auto&&) {
             if (auto page{ weakThis.get() })
             {
@@ -9463,6 +9479,15 @@ namespace winrt::TerminalApp::implementation
                     TraceLoggingKeyword(MICROSOFT_KEYWORD_MEASURES),
                     TelemetryPrivacyDataTag(PDT_ProductAndServiceUsage));
 
+#ifdef WT_TEST_COLD_BIND
+                // Preserve the local origin. Replay and external actions do
+                // not carry this page's tab-row control as their sender.
+                if (action.ActionAndArgs().Action() == ShortcutAction::SplitPane || action.ActionAndArgs().Action() == ShortcutAction::NewTab)
+                {
+                    page->_actionDispatch->DoAction(page->_newTabButton, action.ActionAndArgs());
+                    return;
+                }
+#endif
                 page->_actionDispatch->DoAction(action.ActionAndArgs());
             }
         });
@@ -9573,10 +9598,17 @@ namespace winrt::TerminalApp::implementation
     // Shows the dropdown flyout.
     void TerminalPage::_OpenNewTabDropdown()
     {
+#ifdef WT_TEST_COLD_BIND
+        if (const auto lab = ColdBindHost::Background::current.lock(); lab && lab->workspaceLab && _isVerticalLayout && _isVerticalRailCollapsed)
+        {
+            _newTabButton.Flyout().ShowAt(get_self<implementation::TabStrip>(_tabStrip)->CompactNewTabMenuButton());
+            return;
+        }
+#endif
         _newTabButton.Flyout().ShowAt(_newTabButton);
     }
 
-    void TerminalPage::_OpenNewTerminalViaDropdown(const NewTerminalArgs newTerminalArgs, [[maybe_unused]] const bool fromNewTabButton)
+    void TerminalPage::_OpenNewTerminalViaDropdown(const NewTerminalArgs newTerminalArgs, [[maybe_unused]] const bool fromNewTabButton, [[maybe_unused]] const winrt::guid menuProfile)
     {
         // if alt is pressed, open a pane
         const auto window = CoreWindow::GetForCurrentThread();
@@ -9607,9 +9639,10 @@ namespace winrt::TerminalApp::implementation
         const auto dispatchToElevatedWindow = ctrlPressed && !IsRunningElevated();
 
 #ifdef WT_TEST_COLD_BIND
-        // Only the two native '+' handlers request a foreground lab shell.
-        // Never reinterpret a profile, dropped path, startup action or command.
-        if (fromNewTabButton && !shiftPressed && !ctrlPressed && !debugTap && ColdBindHost::Background::newTabButton(*this, altPressed))
+        // An explicit profile menu item carries the GUID it displayed, not
+        // just a potentially recycled index. Dropped paths have neither tag.
+        if ((fromNewTabButton || menuProfile != guid{}) && !shiftPressed && !ctrlPressed && !debugTap &&
+            ColdBindHost::Background::newTabButton(*this, newTerminalArgs, menuProfile, altPressed))
         {
             return;
         }
@@ -12642,6 +12675,9 @@ namespace winrt::TerminalApp::implementation
             return;
         }
         const auto handled = (action.Action() == ShortcutAction::ToggleSidebar ||
+#ifdef WT_TEST_COLD_BIND
+                              action.Action() == ShortcutAction::NewTab || action.Action() == ShortcutAction::SplitPane ||
+#endif
                               action.Action() == ShortcutAction::SwitchToTab ||
                               action.Action() == ShortcutAction::OpenAgentSessions ||
                               action.Action() == ShortcutAction::TabSearch || sidebarFilter) ?

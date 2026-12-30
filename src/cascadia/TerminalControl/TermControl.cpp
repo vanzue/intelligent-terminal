@@ -301,7 +301,11 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             trace->textInput = [](const Control::TermControl& control, const ColdBindTrace::TextAction action) noexcept -> HRESULT {
                 try
                 {
-                    const auto self = get_self<TermControl>(control);
+                    // A layout callout can observe a retired view during
+                    // promotion. Pin the projection across any TSF callout.
+                    const auto keepAlive = control;
+                    RETURN_HR_IF(RO_E_CLOSED, !keepAlive);
+                    const auto self = get_self<TermControl>(keepAlive);
                     const auto& tsf = GetTSFHandle();
                     RETURN_HR_IF(E_NOTIMPL, !tsf);
                     const auto busy = [&] { return tsf.IsProvider(&self->_tsfDataProvider) && tsf.HasActiveComposition(); };
@@ -448,6 +452,7 @@ namespace winrt::Microsoft::Terminal::Control::implementation
             _testTrace->fitPanel = [](const Control::TermControl& control, PanelMeasurement& measurement) noexcept -> HRESULT {
                 try
                 {
+                    RETURN_HR_IF(RO_E_CLOSED, !control);
                     const auto self = get_self<TermControl>(control);
                     RETURN_HR_IF_NULL(RO_E_CLOSED, self->_testTrace);
                     RETURN_IF_FAILED(self->_testTrace->validate(self->_testBinding));

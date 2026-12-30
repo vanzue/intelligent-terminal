@@ -9,10 +9,53 @@ namespace winrt::TerminalApp::implementation
 {
     namespace WL = ::Microsoft::Terminal::WorkspaceLayout;
 
+    // Releasing old pages must not come at the expense of the real sidebar
+    // tooltip. Check its target and nonempty placement on the still-live row.
+    inline bool ColdBindHost::Background::hasLivePlacement(TerminalPage& page) noexcept
+    try
+    {
+        using namespace Windows::UI::Xaml;
+        if (!page._isVerticalLayout || !page._isVerticalRailVisible)
+        {
+            return false;
+        }
+        const auto list = get_self<implementation::TabStrip>(page._tabStrip)->ItemsList();
+        const auto container = list.ContainerFromIndex(0).try_as<Controls::ListViewItem>();
+        const auto root = container ? container.ContentTemplateRoot().try_as<FrameworkElement>() : nullptr;
+        const auto header = root ? root.FindName(L"TabHeaderGrid").try_as<FrameworkElement>() : nullptr;
+        if (!header || !header.IsLoaded() || !header.XamlRoot())
+        {
+            return false;
+        }
+        const auto tip = Controls::ToolTipService::GetToolTip(header).try_as<Controls::ToolTip>();
+        const auto rect = tip ? tip.PlacementRect() : nullptr;
+        return rect && rect.Value().Width > 0 && rect.Value().Height > 0 && Controls::ToolTipService::GetPlacementTarget(header) == header.XamlRoot().Content();
+    }
+    catch (...)
+    {
+        return false;
+    }
+
+    inline void ColdBindHost::Background::sampleRetirement()
+    {
+        unsigned pages{}, tabs{}, panes{}, leaves{}, views{}, hosts{}, workspaces{};
+        for (const auto& old : retired)
+        {
+            pages += !!old.page.get();
+            tabs += !!old.tab.get();
+            panes += !old.pane.expired();
+            leaves += !!old.leaf.get();
+            views += !!old.view.get();
+            hosts += !old.host.expired();
+            workspaces += !old.workspace.expired();
+        }
+        retiredStatus = fmt::format(L" headers={} tracked={} pages={} tabs={} panes={} leaves={} views={} hosts={} workspaces={}", placedHeaders, retired.size(), pages, tabs, panes, leaves, views, hosts, workspaces);
+    }
+
     inline std::optional<ColdBindHost::Background::LayoutPlan> ColdBindHost::Background::captureLayout(TerminalPage& page) const noexcept
     try
     {
-        if (!workspaceLab || sessions.size() < 2 || !Manual::canAttach(page) || page._tabs.Size() > sessions.size() || pending)
+        if (!workspaceLab || sessions.size() < 2 || !Manual::canAttach(page) || page._tabs.Size() > sessions.size())
         {
             return std::nullopt;
         }
@@ -21,7 +64,7 @@ namespace winrt::TerminalApp::implementation
         {
             if (const auto other = window.page.get(); other && !other->_windowCloseAccepted && !other->_windowPanesShutdown)
             {
-                if (other.get() != &page || !window.workspace || window.recovery)
+                if (other.get() != &page || !window.workspace || window.recovery || !window.pending.empty())
                 {
                     return std::nullopt; // Never join two windows or capture a provisional group.
                 }
@@ -338,6 +381,7 @@ namespace winrt::TerminalApp::implementation
         if (plan.valid(limit))
         {
             window.workspace->expanded = false;
+            window.workspace->drawer.Visibility(plan.expanded ? Visibility::Visible : Visibility::Collapsed);
             window.list.Visibility(Visibility::Collapsed);
             window.recovery = std::make_shared<Recovery>(std::move(plan));
             pace(true);

@@ -2517,6 +2517,9 @@ namespace winrt::TerminalApp::implementation
             splitTabSymbol.FontFamily(Media::FontFamily{ L"Segoe Fluent Icons, Segoe MDL2 Assets" });
             splitTabSymbol.Glyph(L"\xF246"); // ViewDashboard
 
+#ifdef WT_TEST_COLD_BIND
+            Automation::AutomationProperties::SetAutomationId(_splitTabMenuItem, L"U8TabSplit");
+#endif
             _splitTabMenuItem.Click({ get_weak(), &Tab::_splitTabClicked });
             _splitTabMenuItem.Text(RS_(L"SplitTabText"));
             _splitTabMenuItem.Icon(splitTabSymbol);
@@ -2625,6 +2628,15 @@ namespace winrt::TerminalApp::implementation
                 tab->_UpdateMenuItemStates();
                 tab->_UpdatePaneMenu();
 #ifdef WT_TEST_COLD_BIND
+                // Check a live split only on opening. _UpdateMenuItemStates
+                // also runs in the middle of sibling promotion, after a view
+                // is disarmed but before it leaves the presentation list.
+                const auto active = tab->_activePane ? tab->_activePane->GetContent() : nullptr;
+                if (active && active.try_as<IIndependentPane>())
+                {
+                    const auto leaf = get_self<IndependentPaneContent>(active);
+                    tab->_SetContextMenuItemEnabled(tab->_splitTabMenuItem, leaf->canSplit && leaf->canSplit());
+                }
                 // The original tab leaf may now be a branch, or another
                 // terminal may have been promoted into its place. Retire the
                 // previous command and its stored enablement before opening.

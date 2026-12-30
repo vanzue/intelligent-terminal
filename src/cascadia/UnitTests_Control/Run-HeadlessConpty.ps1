@@ -40,7 +40,7 @@ if ($Owner) {
         'OwnerAutomaticExpiry', 'OwnerPressureOrder', 'OwnerClosesDuringObserver', 'OwnerResourceStress', 'OwnerQuitBarrier', 'OwnerResizeReservations',
         'OwnerRecoveryAdmission', 'IconRegistrationFailure', 'OwnerSequenceBudget', 'OwnerPageBudget', 'OwnerImageBudget', 'OwnerRowBudget',
         'OwnerClaimCompetition', 'OwnerClaimRetention', 'OwnerClaimInvalidation', 'OwnerClaimLayout', 'OwnerSplitAnchorAndStaleClose',
-        'WorkspaceLayoutValues', 'OwnerWorkspaceCommit', 'OwnerBoundPeerSplit', 'OwnerBoundExit', 'OwnerBoundResize'
+        'WorkspaceSplitAdmission', 'WorkspaceLayoutValues', 'OwnerWorkspaceCommit', 'OwnerBoundPeerSplit', 'OwnerBoundExit', 'OwnerBoundResize'
     if ($ReaderFailure) {
         $connection = 'HeadlessReaderFailure'
         $expected = 'OwnerReaderFailure'

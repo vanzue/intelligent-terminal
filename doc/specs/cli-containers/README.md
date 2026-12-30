@@ -50,10 +50,11 @@ starts a managed shell directly from the tab bar. [U5](#try-the-u5-powershell-se
 lets distinct shells occupy adjacent panes, separate tabs or different windows
 of the same owner. [U6](12-validation-and-proof.md#u6-managed-workspace) starts
 directly in a managed shell, with a collapsible session list, two split
-directions and a process-free chooser. [U7](#try-the-u7-workspace) restores
-an eligible window's tabs and split trees without relaunching any programs.
-These tests do not enable a public Attach button,
-general launch or external input.
+directions and a process-free chooser. [U7](12-validation-and-proof.md#u7-whole-window-recovery)
+restores a complete live window. [U8](#try-the-u8-workspace) uses native tab
+commands, a dedicated profile menu entry and four split directions. Collapsing
+the session list returns its full height to the terminal. These tests do not
+enable a public Attach button, general launch or external input.
 Production resource limits remain open.
 
 **A terminal is independent of its presentation.** Start a shell, a build or
@@ -176,7 +177,7 @@ actual HWND submissions from offscreen pixel comparisons. F5 simulates a
 device-removed result for this one renderer; it does not reset a system GPU.
 This lab does not attach to U5 or any existing shell.
 
-## Try the U7 workspace
+## Try the U8 workspace
 
 This is the multi-pane Windows Terminal experiment, **not** the standalone
 Atlas viewer. Use it for short tests only. It starts a **real local PowerShell
@@ -197,16 +198,19 @@ $exe = & $probe -Workspace -StageOnly # add -SkipBuild if binaries are current
    Close the **window**, then run `& $exe` again. With one live detached
    record and no other window it opens that same session. Press Enter and
    check `$word; $x; $PID`. Repeating `-StageOnly` creates a different owner.
-2. Choose **右分屏** (right) then **下分屏** (below) to split the selected
-   leaf, or use **Alt+Shift+Plus** and **Alt+Shift+Minus**. The **+** button
-   and **Ctrl+Shift+T** start a managed tab. The fixed profile is the same;
-   variables and current directories are independent. The per-session
-   timer does not restart on reattachment.
-3. **展开会话** shows the list, **收起会话** hides just the list. **新建后台**
-   starts a shell without a view. For an existing background record use
-   **打开**, **右侧打开** or **下方打开**. A split requires a selected live
-   terminal and room for both panes. **回到后台** withdraws only the requested
-   view. Detaching the last one shows **会话中心**, not another console.
+2. Right-click the selected tab and choose **Split tab** for an automatic
+   split. For a specific edge, open the menu beside **+** (or press
+   **Ctrl+Shift+Space**) and choose right, down, left or up. **Alt+Shift+Plus**
+   and **Alt+Shift+Minus** split right and down. **+**, **Ctrl+Shift+T** and
+   the **PowerShell 7 · 工作区 (15 分钟)** menu entry create a managed tab.
+   All use the same fixed recipe, not the command line of another profile.
+3. Use **会话** in the tab row or compact sidebar to open the list. The time
+   is the active session's remaining lifetime; reattachment does not reset it.
+   **收起** returns the space to the terminal. The **+** dropdown also toggles
+   the list. **新建后台** starts a shell without a view. For a background
+   record choose **打开**, **右侧打开** or **下方打开**. **回到后台** withdraws
+   only the chosen view. Detaching the last one shows **会话中心**, not
+   another console.
 4. In a single window with **all** the live sessions attached, move a divider,
    choose a pane other than the last one created, then close the **window**.
    Run `& $exe` again. Check the tab order, selected tab, split directions,
@@ -218,15 +222,16 @@ $exe = & $probe -Workspace -StageOnly # add -SkipBuild if binaries are current
    multiple live windows, mixed or changing layouts and ended applications
    are not silently combined. A second window (`& $exe -w new`) is a chooser,
    not a request to take over another window's views.
-6. Closing a pane or tab ends its shell(s). A natural `exit 37` leaves a
-   record for explicit final-screen review and removal. The window's **X**
-   is different: it detaches its views and lets the sessions keep running.
+6. **Ctrl+Shift+W** closes the selected pane, including its shell. Closing
+   a tab ends its shells. A natural `exit 37` leaves a record for explicit
+   final-screen review and removal. The **window's X** is different: it
+   detaches its views and lets the sessions keep running.
 
 This is **live recovery**, not persistence. The same owner must be alive;
 it does not recover after the host exits or Windows restarts. Pinned tabs,
 zoom, multiple-window restoration and custom profiles are out of scope.
-See [placement](03-layout.md#u7-whole-window-recovery) and
-[automated evidence](12-validation-and-proof.md#u7-whole-window-recovery).
+See [local actions](03-layout.md#u8-native-actions), [layout recovery](03-layout.md#u7-whole-window-recovery)
+and [automated evidence](12-validation-and-proof.md#u8-native-actions).
 The earlier `-PowerShell` lab below still uses a guide and a fixed list.
 
 ## Try the U5 PowerShell sessions

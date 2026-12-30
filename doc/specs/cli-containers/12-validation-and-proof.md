@@ -2046,7 +2046,7 @@ changing B's binding or restarting either shell.
 
 ### U6 managed workspace
 
-[Current hands-on steps](README.md#try-the-u7-workspace) ·
+[Current hands-on steps](README.md#try-the-u8-workspace) ·
 [Destination rules](03-layout.md#u6-workspace-destinations)
 
 The [driver](../../../src/cascadia/ut_app/HeadlessContent/Test-ColdBind.ps1)
@@ -2135,10 +2135,10 @@ binaries.
 
 ### U7 whole-window recovery
 
-[Hands-on exercise](README.md#try-the-u7-workspace) ·
+[Hands-on exercise](README.md#try-the-u8-workspace) ·
 [Capture, admission and fallback](03-layout.md#u7-whole-window-recovery)
 
-`-Workspace` now includes U7. The same owner must stay alive. This is
+`-Workspace` includes U7. The same owner must stay alive. This is
 reconstruction of GUI objects around live terminals, not a persisted layout,
 a console log replay, or recovery from owner failure. The normal build has
 no automatic group-restore entry point. The private registry operation and
@@ -2231,6 +2231,189 @@ physical keyboard/IME and monitor testing, or the existing release gates.
 | Window and presentation | `ColdBindHost.h` `9d537b85f`, `ColdBindBackground.h` `53b39f7b7`, `ColdBindManual.h` `3b60b7f62`, `ColdBindRecovery.h` `ae35ff208` |
 | Registry and model tests | `HeadlessContentTests.cpp` `9c10738a0`, `Run-HeadlessConpty.ps1` `c741e6905` |
 | Portable evidence | `Test-ColdBind.ps1` `4d4378324`, `Test-HeadlessPreview.ps1` `e3601ac03`, `ColdBindConcurrentSmoke.ps1` `6f4fc6815`, `ColdBindWorkspaceSmoke.ps1` `ccd1132ab` |
+
+### U8 native actions
+
+[Hands-on exercise](README.md#try-the-u8-workspace) ·
+[Action routing and placement](03-layout.md#u8-native-actions)
+
+The [native menu cases](../../../src/cascadia/ut_app/HeadlessContent/ColdBindActionsSmoke.ps1)
+use a disposable PowerShell layout. They invoke actual menu items through
+UI Automation and call `TryKeyChord` on the selected control's installed
+bindings. They do not synthesize global input. The smoke-only 35% action is
+an ordinary `splitPane` action in that layout's `newTabMenu`. It is absent
+from the hands-on layout. The renderer, control and connection continue to
+use the existing frame and generation checks.
+
+```powershell
+$probe = '.\src\cascadia\ut_app\HeadlessContent\Test-ColdBind.ps1'
+& $probe -WorkspaceSmoke -Repeat 3
+& $probe -WorkspaceSmoke -SkipBuild -WorkspaceCycles 6 -PassiveViews
+& $probe -WorkspaceSmoke -SkipBuild -WorkspaceCycles 6
+& $probe -WorkspaceSmoke -SkipBuild -WorkspaceCycles 12
+& $probe -PowerShellSmoke -SkipBuild
+$native = '.\src\cascadia\UnitTests_Control\Run-HeadlessConpty.ps1'
+& $native -Owner
+& $native -SkipBuild -Owner -Soak
+```
+
+**Reproduced during development.** The real U7 tab context menu returned
+`Split tab` disabled for a selected live PowerShell. Enabling only split
+must not turn a borrowed control into ordinary terminal content. During a
+leading-child detach, the newly enabled menu check also ran synchronously
+while promoting a sibling. A fault in the test control's text-provider
+callback mapped to `TermControl.cpp` at the focus read. The retired display
+was still in the list but its control was already null. Only query split
+readiness at menu opening, skip unbound views in the composition check and
+reject missing controls at both observation callbacks. A smoke detach probes
+the retired interval before removing the display from the list.
+
+A separate reentry failure left a compact destination reporting zero tabs.
+Changing a running `DispatcherQueueTimer` interval does not cancel the old
+deadline. A local Windows probe shortened 2,200 ms to 32 ms after 75 ms:
+without restarting the timer the next callback took 2,125 ms; with an
+explicit stop/start it took 47 ms. Rearm on cadence changes and wake again
+after the landing tab is present. Do not extend the presentation deadline.
+
+**Native paths.** `WorkspaceNative` uses the actual context-menu command,
+then the configured profile in the new-tab dropdown. Close the selected
+split and then a singleton tab through the installed Ctrl+Shift+W binding;
+the original peer keeps its process, tab and presentation cookie. The
+profile selector is a separate, staged GUID. Scope checks use real action
+arguments including the palette's profile name, an out-of-range index,
+overrides and foreign content. `WorkspaceReplay` explicitly sends an ordinary
+`-w 0 new-tab` with no terminal arguments and requires the fixed guide (not
+another managed process). This does not test physically typing in the palette.
+
+`WorkspaceDirections` places a 35% left child, then a pane above it. Check
+the actual rectangles, the original anchor, recovered ratios, PID, session,
+content ID and fresh binding. `WorkspaceBurst` submits two new-tab chords
+in one dispatcher turn. `WorkspaceIsolation` holds an accepted split at one
+window while another launches a tab. Close the first and reattach that
+original process in the second, without executing the cancelled split.
+
+`WorkspaceChrome` changes the disposable layout from horizontal to expanded
+vertical to compact and back. The application can assign a different rail
+layout at first launch. Do not assume the staged preference won. The test
+uses the page's normal layout-change request and native rail button. It
+requires exactly one visible session button, distinct from and not covering
+the matching new-tab button. A single reparented button initially made the
+client automation subtree inaccessible after a layout switch. Each of the
+three surfaces now has its own permanent peer. Opening and closing the list
+must not create another terminal or binding. In the compact state the
+keyboard dropdown is anchored to the visible rail button, not the hidden
+expanded one. Only the smoke driver positions the test tab menu near the top
+of its owned control to avoid clipping lower items on small desktops.
+
+**Focus during menu opening.** Waiting for the new menu revision after a
+layout change and for delivery of the focus request was insufficient. The
+shortcut was handled, the window was foreground, and the menu and delivery
+revisions were unchanged, yet XAML reported zero `Opened` and one `Closed`.
+Leaving the menu alone for 650 ms reproduced this reliably. The native
+opening handler calls `_FocusCurrentTab(true)`. That raises `Tab::Focused`,
+which schedules a later focus pass on a retained view. That pass must not
+steal focus back from the popup. Guard the opening interval before `IsOpen`
+is reliable and defer focus for open tab menus, the palette or suggestions.
+A settings reload invalidates the previous flyout's callbacks. On dismissal
+recheck the active leaf and binding; do not force focus back to a stale view.
+The smoke driver now holds each menu open across several presentation ticks,
+requires actual deferred focus attempts in every chrome mode, and then checks
+focus after dismissal. It never retries an action on timeout.
+
+**Window retention.** [Cycles](../../../src/cascadia/ut_app/HeadlessContent/ColdBindCycles.ps1)
+uses the same three PowerShell processes across repeated complete window
+teardown. Require unchanged content, a new tab and cookie, exactly two
+binding generations per round trip, and balanced prior Atlas retirement.
+At final removal require zero charged records, cells, row bytes and image
+bytes. Weak witnesses on old pages, tabs, panes, content, controls and
+presentation controllers must expire. A witness is per binding, so three
+page witnesses can refer to one physical page. The passive comparison skips
+intermediate UIA enumeration: a wait is not a frame receipt. It still checks
+all earlier generations, engine counts, live header placements and retired
+witnesses on final reentry. Driver collection affects the PowerShell test
+process only, never the terminal process.
+
+A six-cycle horizontal run released the page witnesses, but the same check
+on a compact vertical rail retained **all 18** page, tab and pane witnesses
+across six windows, even though the control and presentation controller
+counts were zero. Clearing tab items, disconnecting the tree's data source
+or removing only its visual child did not release the pages. A diagnostic
+that released the vertical strip itself narrowed the issue. The sidebar
+row's `ToolTipService.PlacementTarget` held the entire island root, which
+contained the page and therefore the row. [TabStrip](../../../src/cascadia/TerminalApp/TabStrip.cpp)
+now clears this attached property when a tab or history row unloads; late
+size events cannot reinstall it on an unloaded row. No diagnostic clearing
+of tab collections or trees is needed. The test checks a live tab header's
+actual placement target and nonempty rectangle before each close, not just
+absence of a retained page. History uses the same unloaded handler; the
+PowerShell fixture does not enable history discovery.
+
+**ARM64 Debug GUI checks.** All 14 workspace cases passed in each of three
+fresh layouts. The original right/down tree kept its 0.5503 measured width
+share; the leading-edge case kept 0.3492, with no session replacement. Its
+three observed times from invoking the launcher to the compact UIA ready
+check were 532, 553 and 527 ms. These include launcher and test polling
+latency, not display scan-out or general startup benchmarks. All 12 chrome
+checks held their menu open and recorded 40 deferred focus attempts. For
+example, horizontal → expanded rail → compact rail → horizontal retained PID
+57772 and cookie 1. The 11 U5 shell scenarios also passed, with no `pwsh.exe`
+child remaining for any of those 53 owners.
+
+**Matched windowless samples (ARM64 Debug).** In the final 12-cycle run,
+owner 32216 kept PowerShell PIDs 9556, 38996 and 49192. Binding generations
+went from 2 to 26. All 12 live sidebar placement checks succeeded. At the
+last reopen all 36 old binding witnesses had expired in every category.
+The group still had three records and 208,428 charged cells. The presentation
+controller reported zero ticks during each short zero-window interval and
+four in each of the two longer intervals. This is not zero CPU usage: the
+owner retention sweep, console I/O and other scheduling are independent.
+
+| After window close and 120 s idle | Private bytes | Working set | Handles | Threads | USER | GDI |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cycle 4 | 30,588,928 | 164,339,712 | 711 | 17 | 38 | 36 |
+| Cycle 12 | 44,797,952 | 178,556,928 | 717 | 19 | 39 | 36 |
+
+**Still open:** the process retained **13.55 MiB** more private memory across
+these eight additional round trips. Two separate six-cycle runs also saw
+private bytes rise between the first and last short windowless samples:
+8.83 MiB with UIA on each window and 8.08 MiB without enumerating the five
+intermediate windows. Enumeration by the driver is therefore not required
+to reproduce growth. Passing the coarse regression thresholds and releasing
+the old GUI objects do **not** prove a stable memory plateau. Separate
+window, presentation and graphics allocations before setting a product
+budget. No target process trimming was used.
+
+**Separate owner stress.** `OwnerResourceSoak` ran 128 rounds of eight
+native clients (1,024 starts, not concurrent PowerShell). Each round charged
+16,777,216 cells, refused the ninth allocation, verified completion, then
+released all eight records and the cell charges. Peak sampled filled private
+bytes were 88,289,280. After the final release and 120 seconds idle the
+owner-test process had 9,076,736 private bytes and 263 handles. This test
+does not create XAML windows or measure GPU resources.
+
+**Qualification boundary.** Both standard and instrumented ARM64 Debug
+builds succeeded. Their compiled `TabStrip.xbf` matched. Only the
+instrumented app exposed the observation export and workspace identifiers.
+The separate manual layout matched the five qualified binaries and staged
+XAML and contained no smoke markers. The final runs covered 226 TAEF
+executions (225 including split admission, plus the owner soak), 33 native
+COM callback checks, and 65 portable cases (42 workspace, 11 U5, three
+cycle runs and nine earlier session/split/lifetime/focus checks). No
+PowerShell child remained across the 56 GUI shell owners. The `wtcli`
+native mocks passed with unchanged negative output. All 29 invalid staging
+combinations were rejected. This is not a packaged E2E, a physical keyboard
+or IME test, a user-profile rollout, or a production resource pass.
+
+| U8 component | Source blobs over the U7 snapshot |
+| --- | --- |
+| Native commands | `WorkspaceActions.h` `b43abdf55`, `AppActionHandlers.cpp` `e632a6232`, `TerminalPage.h` `dfdfc60db`, `TerminalPage.cpp` `e19e1805c` |
+| Placement and tab menus | `IndependentPaneContent.h` `e6a8fcec4`, `IndependentSplit.h` `286235b81`, `Tab.cpp` `5b79a2448`, `TabRowControl.h` `0a62613d4` |
+| Sidebar lifecycle | `TabStrip.cpp` `7e2a35519`, `TabStrip.h` `748a90957`, `TabStrip.xaml` `cd42f71de` |
+| Presentation | `TermControl.cpp` `f2ad29798`, `ColdBindHost.h` `c6b6b0a2f`, `ColdBindManual.h` `2c1d08a83`, `ColdBindWorkspace.h` `022145e22` |
+| Action and recovery adapters | `ColdBindActions.h` `74fabe078`, `ColdBindBackground.h` `4e8232207`, `ColdBindRecovery.h` `d1d1d8e91` |
+| Owner tests | `HeadlessContentTests.cpp` `f55bf4ddb`, `Run-HeadlessConpty.ps1` `740d58903` |
+| Portable driver | `Test-ColdBind.ps1` `7f0eab71b`, `Test-HeadlessPreview.ps1` `10fd1490f`, `ColdBindConcurrentSmoke.ps1` `ef2a4f692` |
+| GUI checks | `ColdBindActionsSmoke.ps1` `1adfb74c0`, `ColdBindWorkspaceSmoke.ps1` `92b082755`, `ColdBindCycles.ps1` `542073239` |
 
 ### TS4b window and context reads
 

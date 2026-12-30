@@ -78,7 +78,7 @@ function Confirm-ShellIdentity($List, [string]$Session, $Child) {
     if ($List.Rows[$Session].Client -ne $Child.Id -or $Child.HasExited) { throw 'Shell process changed.' }
     $identity = 'U2-READY-' + $Child.Id + '-' + ([guid]$Session).ToString('D') + '-Workspace-65001'
     $null = Wait-ShellText $identity -Prompt -Session $Session -Window $List.Window
-    Write-Host "$(if ($workspaceLab) { 'U7' } else { 'U5' }) owner=$($owner.Id) window=$($List.Window) session=$Session PID=$($Child.Id)"
+    Write-Host "$(if ($workspaceLab) { 'U8' } else { 'U5' }) owner=$($owner.Id) window=$($List.Window) session=$Session PID=$($Child.Id)"
 }
 
 function Assert-SeparateInput([string]$Session, [string]$OtherStamp) {

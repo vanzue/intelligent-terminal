@@ -3,20 +3,32 @@
 
 # Workspace cases are dot-sourced only by the disposable PowerShell driver.
 # UIA invokes the owned controls. No system input, clipboard or user shell.
+function Get-WorkspaceButton([IntPtr]$Window) {
+    # Reject an ambiguous transition instead of guessing by tree order or
+    # clicking the stale peer from another XAML island.
+    $buttons = @(foreach ($id in 'U6Sessions','U8VerticalSessions','U8RailSessions') {
+        $entry = Find-Preview $id -Window $Window
+        if ($entry) { $entry }
+    })
+    if ($buttons.Count -eq 1) { $buttons[0] }
+}
+
 function Wait-Workspace([int]$Count, [int]$Tabs = 1, [Alias('Home')][switch]$Landing, [switch]$Expanded, [IntPtr]$Window = [IntPtr]::Zero) {
     $expect = "tabs=$Tabs home=$($Landing.IsPresent.ToString().ToLowerInvariant()) expanded=$(($Expanded -or $Landing).ToString().ToLowerInvariant()) "
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    Wait-Preview "U7 $Count/3 $expect" {
+    Wait-Preview "U8 $Count/3 $expect" {
         $hosts = [PreviewWindows]::Hosts($owner.Id)
         if (!$hosts.Count) { return }
         $target = if ($Window -ne [IntPtr]::Zero) { $Window } else { $hosts[0] }
         if ($Window -eq [IntPtr]::Zero -and $hosts.Count -ne 1) { throw 'Specify the intended workspace window.' }
-        $label = Find-Preview 'B9Status' -Window $target
+        $bar = Find-Preview 'B9Status' -Window $target
+        $label = if ($bar) { $bar } else { Get-WorkspaceButton $target }
         if (!$label) { return }
         $heading = $label.Current.Name
         $facts = $label.Current.HelpText
-        if ($heading -match '失败|未就绪' -or (!$Landing -and $heading -match '布局未恢复|布局空间不足') -or $clock.Elapsed.TotalSeconds -gt 18) { throw "U7 did not settle: $heading $facts" }
-        if ($heading -notmatch "^U7 .* $Count/3" -or !$facts.StartsWith($expect)) { return }
+        if ($heading -match '失败|未就绪' -or (!$Landing -and $heading -match '布局未恢复|布局空间不足') -or $clock.Elapsed.TotalSeconds -gt 18) { throw "U8 did not settle: $heading $facts" }
+        if ($heading -notmatch "^U8 .* $Count/3" -or !$facts.StartsWith($expect) -or !$facts.Contains(' changing=false ')) { return }
+        if ([bool]$bar -ne ($Expanded -or $Landing) -or (!$Landing -and !$facts.Contains('ready=true'))) { return }
         if ([bool](Find-Preview 'U6Home' -Window $target) -ne $Landing.IsPresent) { return }
         if (Get-Process ColdBindPad -ErrorAction SilentlyContinue | Where-Object Path -eq "$layout\ColdBindPad.exe") { throw 'Workspace launched a guide process.' }
         $target
@@ -39,7 +51,7 @@ function Get-FirstWorkspaceShell {
     Wait-Preview 'the active client and a bounded remaining lifetime' {
         (Find-Preview 'B9Status' -Window $window).Current.Name -match "PID $($child.Id)\s+·\s+剩余 \d+:\d{2}"
     } | Out-Null
-    Write-Host "U7 first tab owner=$($owner.Id) HWND=$window PID=$($child.Id) id=$id content=$($binding.content) without a guide"
+    Write-Host "U8 first tab owner=$($owner.Id) HWND=$window PID=$($child.Id) id=$id content=$($binding.content) without a guide"
     [pscustomobject]@{ Window=$window; Id=$id; Child=$child; Binding=$binding; List=$list }
 }
 

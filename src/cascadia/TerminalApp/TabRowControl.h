@@ -42,6 +42,9 @@ namespace winrt::TerminalApp::implementation
         til::typed_event<TerminalApp::TabRowControl, winrt::Windows::Foundation::IInspectable> RailCollapseRequested;
 
     private:
+#ifdef WT_TEST_COLD_BIND
+        friend struct ColdBindHost;
+#endif
         bool _showElevationShield{ false };
         bool _isVerticalLayout{ false };
         bool _isVerticalRailCollapsed{ false };

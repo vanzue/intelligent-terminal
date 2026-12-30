@@ -5,6 +5,7 @@
 #include "../../UnitTests_Control/MockControlSettings.h"
 #include "../../../buffer/out/Row.hpp"
 #include "../../TerminalApp/ContentManager.h"
+#include "../../TerminalApp/WorkspaceActions.h"
 #include "../../TerminalApp/WorkspaceLayout.h"
 #include "../../inc/IndependentHost.h"
 #include "../../inc/NotificationIconRegistration.h"
@@ -67,6 +68,7 @@ namespace TerminalAppUnitTests
         TEST_METHOD(OwnerClaimRetention);
         TEST_METHOD(OwnerClaimInvalidation);
         TEST_METHOD(OwnerClaimLayout);
+        TEST_METHOD(WorkspaceSplitAdmission);
         TEST_METHOD(WorkspaceLayoutValues);
         TEST_METHOD(OwnerWorkspaceCommit);
         TEST_METHOD(OwnerBoundPeerSplit);
@@ -1836,6 +1838,39 @@ namespace TerminalAppUnitTests
             VERIFY_IS_TRUE(record.released.wait(8000));
         }
         owner.run([&] { VERIFY_ARE_EQUAL(S_OK, owner.manager->TryCommitQuit()); });
+    }
+
+    void HeadlessContentTests::WorkspaceSplitAdmission()
+    {
+        using Split = winrt::TerminalApp::implementation::WorkspaceSplit;
+        using Direction = Split::Direction;
+        for (const auto edge : { Direction::Left, Direction::Right, Direction::Up, Direction::Down })
+        {
+            const Split part{ edge, 0.25f };
+            const auto leading = edge == Direction::Left || edge == Direction::Up;
+            const auto rows = edge == Direction::Up || edge == Direction::Down;
+            VERIFY_IS_TRUE(part.valid());
+            VERIFY_IS_TRUE(part.rows() == rows && part.leading() == leading);
+            VERIFY_ARE_EQUAL(leading ? 0.75f : 0.25f, part.splitSize());
+            const auto fits = [&](const Split& request, double extent, double cross) {
+                return rows ? request.fits(cross, extent, 80, 100) : request.fits(extent, cross, 100, 80);
+            };
+            VERIFY_IS_TRUE(fits(part, 400, 80));
+            VERIFY_IS_FALSE(fits(part, 399, 80));
+            VERIFY_IS_FALSE(fits(part, 400, 79));
+            VERIFY_IS_FALSE(fits({ edge, 0.75f }, 399, 80)); // Survivor would be too small.
+            for (const auto bad : { 0.f, -1.f, 1.f, 1.5f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity() })
+            {
+                const Split invalid{ edge, bad };
+                VERIFY_IS_FALSE(invalid.valid());
+                VERIFY_IS_FALSE(fits(invalid, 1000, 1000));
+            }
+        }
+        const Split automatic{ Direction::Automatic };
+        VERIFY_IS_TRUE(automatic.valid());
+        VERIFY_IS_FALSE(automatic.fits(500, 500, 10, 10)); // Needs the native layout decision first.
+        const Split unknown{ static_cast<Direction>(99) };
+        VERIFY_IS_FALSE(unknown.valid());
     }
 
     void HeadlessContentTests::WorkspaceLayoutValues()

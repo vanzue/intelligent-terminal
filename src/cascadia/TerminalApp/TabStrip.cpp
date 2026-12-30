@@ -2004,10 +2004,14 @@ namespace winrt::TerminalApp::implementation
         }
     }
 
-    void TabStrip::OnTabHeaderUnloaded(IInspectable const& sender, RoutedEventArgs const&)
+    void TabStrip::OnSidebarRowUnloaded(IInspectable const& sender, RoutedEventArgs const&)
     {
         if (const auto root = sender.try_as<FrameworkElement>())
         {
+            // PlacementTarget is a strong attached property. The island root
+            // contains the page that owns this row. Release it on recycle or
+            // shutdown; both tab and history templates set it again on load.
+            root.ClearValue(ToolTipService::PlacementTargetProperty());
             if (const auto display = root.DataContext().try_as<TerminalApp::TabStripDisplayItem>())
             {
                 winrt::get_self<TabStripDisplayItem>(display)->SetPointerOver(false, _isRailCollapsed);
@@ -2286,7 +2290,7 @@ namespace winrt::TerminalApp::implementation
     void TabStrip::_updateSidebarRowToolTipPlacement(FrameworkElement const& row)
     {
         const auto xamlRoot = row.XamlRoot();
-        if (!xamlRoot)
+        if (!xamlRoot || !row.IsLoaded())
         {
             return;
         }

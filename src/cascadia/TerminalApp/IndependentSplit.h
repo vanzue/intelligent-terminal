@@ -6,6 +6,7 @@
 #include "ContentManager.h"
 #include "IndependentPaneContent.h"
 #include "TerminalPage.h"
+#include "WorkspaceActions.h"
 #include "WorkspaceLayout.h"
 
 namespace winrt::TerminalApp::implementation
@@ -32,7 +33,7 @@ namespace winrt::TerminalApp::implementation
         guid tabId;
         Anchor anchor;
         std::vector<Node> layout;
-        bool below{}; // The requested edge is captured with the target, never inferred on delivery.
+        WorkspaceSplit placement; // Includes the resolved edge, never inferred on delivery.
 
         static std::optional<Anchor> Identify(const std::shared_ptr<Pane>& pane, weak_ref<Connection>* original = nullptr)
         {
@@ -71,7 +72,7 @@ namespace winrt::TerminalApp::implementation
                    !tab->HasStashedAgentPane() && !tab->GetRootPane()->ContainsAgentPane();
         }
 
-        static std::optional<IndependentSplit> Capture(TerminalPage& page, const bool allowTree = false, const bool below = false)
+        static std::optional<IndependentSplit> Capture(TerminalPage& page, const bool allowTree = false, WorkspaceSplit placement = {})
         {
             const auto tab = page._GetFocusedTabImpl();
             if (!Eligible(page, tab) || (!allowTree && (tab->GetLeafPaneCount() != 1 || tab->HasIndependentPane())))
@@ -79,11 +80,20 @@ namespace winrt::TerminalApp::implementation
                 return std::nullopt;
             }
             const auto identity = Identify(tab->GetActivePane());
-            if (!identity)
+            if (!identity || !placement.valid())
             {
                 return std::nullopt;
             }
-            IndependentSplit result{ guid{ tab->StableId() }, *identity, {}, below };
+            if (placement.edge == WorkspaceSplit::Direction::Automatic)
+            {
+                const auto edge = tab->PreCalculateCanSplit(placement.edge, placement.share, available(page));
+                if (!edge)
+                {
+                    return std::nullopt;
+                }
+                placement.edge = *edge;
+            }
+            IndependentSplit result{ guid{ tab->StableId() }, *identity, {}, placement };
             const auto invalid = tab->GetRootPane()->WalkTree([&](const std::shared_ptr<Pane>& node) {
                 if (!node->_IsLeaf())
                 {
@@ -140,12 +150,13 @@ namespace winrt::TerminalApp::implementation
                         // Pane::_Split promotes the selected leaf into a parent.
                         // Exactly that slot may change; preserve both siblings
                         // of every ancestor, including their order and ratio.
-                        const auto orientation = below ? SplitState::Horizontal : SplitState::Vertical;
-                        if (node->_splitState != orientation || node->_secondChild != inserted || node->_desiredSplitPosition != 1.f - fraction)
+                        const auto orientation = placement.rows() ? SplitState::Horizontal : SplitState::Vertical;
+                        const auto& added = placement.leading() ? node->_firstChild : node->_secondChild;
+                        if (node->_splitState != orientation || added != inserted || node->_desiredSplitPosition != 1.f - fraction)
                         {
                             return false;
                         }
-                        leaf = node->_firstChild;
+                        leaf = placement.leading() ? node->_secondChild : node->_firstChild;
                     }
                 }
                 weak_ref<Connection> current;
@@ -162,12 +173,15 @@ namespace winrt::TerminalApp::implementation
             return current && leaf && current->GetContent() == *leaf ? current : nullptr;
         }
 
-        // A workspace creates same-profile peers. Reject a known impossible
-        // half split before launching the client, including when only geometry
-        // changed after capture. Stage still verifies the actual inserted leaf.
-        static bool FitsPair(TerminalPage& page, const bool below)
+        static Windows::Foundation::Size available(TerminalPage& page)
         {
-            using Direction = Microsoft::Terminal::Settings::Model::SplitDirection;
+            return { static_cast<float>(page._tabContent.ActualWidth()), static_cast<float>(page._tabContent.ActualHeight()) };
+        }
+
+        // A workspace creates same-profile peers. Reject an impossible split
+        // before launch, including when only geometry changed after capture.
+        static bool FitsPair(TerminalPage& page, const WorkspaceSplit placement)
+        {
             const auto tab = page._GetFocusedTabImpl();
             const auto pane = tab ? tab->GetActivePane() : nullptr;
             if (!pane || !pane->_content || !pane->_content.try_as<IIndependentPane>())
@@ -181,12 +195,8 @@ namespace winrt::TerminalApp::implementation
             constexpr auto margin = 8.f;
             const auto width = std::max(Pane::HeaderMinWidth, size.Width) + margin;
             const auto height = Pane::HeaderHeight + size.Height + margin;
-            if (rect.ActualWidth() < (below ? width : 2 * width) || rect.ActualHeight() < (below ? 2 * height : height))
-            {
-                return false;
-            }
-            const Windows::Foundation::Size available{ static_cast<float>(page._tabContent.ActualWidth()), static_cast<float>(page._tabContent.ActualHeight()) };
-            return tab->PreCalculateCanSplit(below ? Direction::Down : Direction::Right, 0.5f, available).has_value();
+            return placement.fits(rect.ActualWidth(), rect.ActualHeight(), width, height) &&
+                   tab->PreCalculateCanSplit(placement.edge, placement.splitSize(), available(page)) == placement.edge;
         }
 
         // Unlike a split anchor, a saved workspace includes hidden leaves and
@@ -252,22 +262,21 @@ namespace winrt::TerminalApp::implementation
 
         // Insert only an inert, measurable leaf. The caller owns rollback even
         // if layout reenters, changes selection or rejects the destination.
-        Target Stage(TerminalPage& page, const com_ptr<Tab>& tab, const Target& reserved, const std::shared_ptr<Pane>& pane, const com_ptr<IndependentPaneContent>& leaf, const bool flexible = false) const
+        Target Stage(TerminalPage& page, const com_ptr<Tab>& tab, const Target& reserved, const std::shared_ptr<Pane>& pane, const com_ptr<IndependentPaneContent>& leaf, const bool flexible = false, const bool workspace = false) const
         {
             constexpr auto retry = HRESULT_FROM_WIN32(ERROR_RETRY);
             THROW_HR_IF(retry, !Matches(page) || tab != page._GetFocusedTabImpl() || !pane->ContentId());
             const auto layoutId = *pane->ContentId();
-            using Direction = Microsoft::Terminal::Settings::Model::SplitDirection;
             const auto element = tab->GetActivePane()->GetRootElement();
-            const auto extent = static_cast<float>(below ? element.ActualHeight() : element.ActualWidth());
+            const auto extent = static_cast<float>(placement.rows() ? element.ActualHeight() : element.ActualWidth());
             const auto size = leaf->minimum;
             constexpr auto margin = 8.f; // Split borders and pixel rounding.
-            const auto minimum = (below ? size.Height : size.Width) + margin;
+            const auto minimum = (placement.rows() ? size.Height : size.Width) + margin;
             THROW_HR_IF(E_BOUNDS, extent <= minimum);
-            // For a resizable terminal the minimum is a floor, not a preferred
-            // size. Start with half the available space and measure after layout.
-            const auto fraction = std::max(flexible ? 0.5f : 0.f, minimum / extent);
-            THROW_HR_IF(E_BOUNDS, !page._SplitPane(tab, below ? Direction::Down : Direction::Right, fraction, pane, false));
+            // Fixed pads and U5's ordinary guide have no same-profile peer
+            // contract. Retain their minimum-size behavior, not a new ratio.
+            const auto fraction = workspace ? placement.splitSize() : std::max(flexible ? 0.5f : 0.f, minimum / extent);
+            THROW_HR_IF(E_BOUNDS, !page._SplitPane(tab, placement.edge, fraction, pane, false));
             page._tabContent.UpdateLayout();
 
             THROW_HR_IF(retry, page._windowPanesShutdown || page._windowCloseAccepted || tab != page._GetFocusedTabImpl() || tab->KeepRunning() || tab->CanKeepRunning());

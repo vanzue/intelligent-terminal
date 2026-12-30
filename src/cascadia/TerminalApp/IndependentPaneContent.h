@@ -26,6 +26,7 @@ namespace winrt::TerminalApp::implementation
         hstring title{ L"Cold bind" };
         Windows::Foundation::Size minimum{};
         std::function<void()> requestDetach;
+        std::function<bool()> canSplit;
 
         Windows::UI::Xaml::FrameworkElement GetRoot() const { return root; }
         Windows::Foundation::Size MinimumSize() const { return minimum; }
@@ -125,6 +126,7 @@ namespace winrt::TerminalApp::implementation
         {
             _closeBinding = {};
             requestDetach = {};
+            canSplit = {};
             _generation = 0;
             _view = {};
         }

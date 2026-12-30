@@ -168,6 +168,7 @@ namespace winrt::TerminalApp::implementation
 #ifdef WT_TEST_COLD_BIND
         friend struct ColdBindHost;
         friend struct IndependentSplit;
+        bool _TryWorkspaceAction(const IInspectable& sender, Microsoft::Terminal::Settings::Model::ShortcutAction action, const Microsoft::Terminal::Settings::Model::ActionEventArgs& args) noexcept;
 #endif
     public:
         TerminalPage(TerminalApp::WindowProperties properties, const TerminalApp::ContentManager& manager);
@@ -983,7 +984,7 @@ namespace winrt::TerminalApp::implementation
         void _OpenNewWindow(const Microsoft::Terminal::Settings::Model::INewContentArgs& contentArgs);
         void _OpenWorkspaceWindow(const winrt::hstring name);
 
-        void _OpenNewTerminalViaDropdown(const Microsoft::Terminal::Settings::Model::NewTerminalArgs newTerminalArgs, bool fromNewTabButton = false);
+        void _OpenNewTerminalViaDropdown(const Microsoft::Terminal::Settings::Model::NewTerminalArgs newTerminalArgs, bool fromNewTabButton = false, winrt::guid menuProfile = {});
         void _OpenNewTerminalViaDropdown(const Microsoft::Terminal::Settings::Model::NewTerminalArgs newTerminalArgs,
                                          bool altPressed,
                                          bool shiftPressed,

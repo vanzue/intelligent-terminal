@@ -14,8 +14,12 @@
 # printed executable to find the original owner, not a second staged layout.
 # -PowerShell explicitly opts a fresh layout into real local PowerShell 7 sessions.
 # -PowerShellSmoke is separate and runs only the built-in state/exit checks.
-# -Workspace is U7: managed PowerShell tabs with in-memory layout recovery.
+# -Workspace is U8: native tab commands, managed panes and live recovery.
 # -WorkspaceSmoke drives only a new marked workspace using fixed test actions.
+# Add -WorkspaceCycles 6..20 to repeat zero-window recovery on the same owner
+# instead of the scenario matrix. 12+ includes two 120 s idle intervals.
+# Add -PassiveViews with six cycles for a comparison without intermediate
+# UIA enumeration. Each shell still has its original deadline.
 # -SplitSmoke mounts one fixed pad beside the real guide and drives pane chrome.
 # Add -Mismatch for rollback in a deliberately too-short tab. -StageOnly creates
 # a fresh manual layout without opening it; reuse the printed executable.
@@ -42,6 +46,8 @@ param(
     [switch] $PowerShellSmoke,
     [switch] $Workspace,
     [switch] $WorkspaceSmoke,
+    [ValidateRange(0, 20)][int] $WorkspaceCycles = 0,
+    [switch] $PassiveViews,
     [switch] $SessionSmoke,
     [switch] $CloseAtLaunch,
     [switch] $LifetimeOnly,
@@ -52,6 +58,10 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($CloseAtLaunch -and !$SessionSmoke) { throw 'Use -CloseAtLaunch only with -SessionSmoke.' }
 if ($LifetimeOnly -and !$BackgroundSmoke) { throw 'Use -LifetimeOnly only with -BackgroundSmoke.' }
+if ($PassiveViews -and $WorkspaceCycles -ne 6) { throw 'Use -PassiveViews only with -WorkspaceSmoke -WorkspaceCycles 6.' }
+if ($WorkspaceCycles -and (!$WorkspaceSmoke -or $WorkspaceCycles -lt 6 -or $Repeat -ne 1)) {
+    throw 'Use -WorkspaceCycles 6..20 only with -WorkspaceSmoke and a single owner.'
+}
 $workspaceLab = $Workspace -or $WorkspaceSmoke
 $shellLab = $PowerShell -or $PowerShellSmoke -or $workspaceLab
 $shelf = $Background -or $BackgroundSmoke -or $SplitSmoke -or $shellLab
@@ -182,9 +192,25 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
                 $config.profiles.list[0].historySize = 1024
             }
             if ($workspaceLab) {
+                # A unique, layout-local presentation profile. No ordinary
+                # command prompt GUID is repurposed as a managed shell.
+                $config.defaultProfile = '{98f7b61c-3872-4ef1-9266-78748d4f0b68}'
+                $config.profiles.list[0].guid = $config.defaultProfile
                 $config.windowingBehavior = 'useNew'
+                $config.newTabMenu = @(
+                    @{ type = 'profile'; profile = $config.defaultProfile }
+                    @{ type = 'separator' }
+                    @{ type = 'action'; id = 'Terminal.SplitProfileRight' }
+                    @{ type = 'action'; id = 'Terminal.SplitProfileDown' }
+                    @{ type = 'action'; id = 'Terminal.SplitPaneLeft' }
+                    @{ type = 'action'; id = 'Terminal.SplitPaneUp' }
+                )
+                if ($WorkspaceSmoke) {
+                    $config.actions = @(@{ id='Workspace.TestLeft'; name='Left 35%'; command=@{action='splitPane'; split='left'; size=0.35} })
+                    $config.newTabMenu += @{ type='action'; id='Workspace.TestLeft' }
+                }
             }
-            $config.profiles.list[0].name = if ($workspaceLab) { 'U7 · 使用说明' } elseif ($shellLab) { 'U5 · PowerShell 使用说明' } elseif ($shelf) { 'B9 · 后台终端' } else { 'B8 · 使用说明' }
+            $config.profiles.list[0].name = if ($workspaceLab) { 'PowerShell 7 · 工作区 (15 分钟)' } elseif ($shellLab) { 'U5 · PowerShell 使用说明' } elseif ($shelf) { 'B9 · 后台终端' } else { 'B8 · 使用说明' }
             $guide = if ($shellLab) { 'powershell-guide' } elseif ($shelf) { 'background-guide' } else { 'guide' }
             $config.profiles.list[0].commandline = '"{0}\ColdBindPad.exe" {1}' -f $layout, $guide
             $config.profiles.list[0].startingDirectory = $layout
@@ -195,7 +221,7 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
             if (!$StageOnly) { Start-Process -FilePath $exe -WorkingDirectory $layout }
             $keep = $true
             if ($PowerShell -or $Workspace) {
-                Write-Host "$(if ($Workspace) { 'U7 workspace' } else { 'U5' }): $exe"
+                Write-Host "$(if ($Workspace) { 'U8 workspace' } else { 'U5' }): $exe"
                 Write-Host 'This is a real local PowerShell. Reopen this exact executable to resume. Sessions have a 15-minute limit.'
             } elseif ($Background) {
                 Write-Host "B9: $exe"
@@ -206,7 +232,7 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
             }
             return $exe
         }
-        & "$PSScriptRoot\Test-HeadlessPreview.ps1" -Executable $exe -ColdBind -LifetimeOnly:$LifetimeOnly
+        & "$PSScriptRoot\Test-HeadlessPreview.ps1" -Executable $exe -ColdBind -LifetimeOnly:$LifetimeOnly -WorkspaceCycles $WorkspaceCycles -PassiveViews:$PassiveViews
         $verified = $true
     } catch {
         if (Test-Path "$layout\client-error.txt") { Write-Warning (Get-Content -Raw "$layout\client-error.txt") }
