@@ -6,6 +6,7 @@
 #include "ContentManager.h"
 #include "IndependentPaneContent.h"
 #include "TerminalPage.h"
+#include "WorkspaceLayout.h"
 
 namespace winrt::TerminalApp::implementation
 {
@@ -186,6 +187,67 @@ namespace winrt::TerminalApp::implementation
             }
             const Windows::Foundation::Size available{ static_cast<float>(page._tabContent.ActualWidth()), static_cast<float>(page._tabContent.ActualHeight()) };
             return tab->PreCalculateCanSplit(below ? Direction::Down : Direction::Right, 0.5f, available).has_value();
+        }
+
+        // Unlike a split anchor, a saved workspace includes hidden leaves and
+        // inactive tabs. Walk the logical tree, not the projected XAML grids.
+        static void Describe(const com_ptr<Tab>& tab, ::Microsoft::Terminal::WorkspaceLayout::Plan& plan, const auto& resolve)
+        {
+            namespace Layout = ::Microsoft::Terminal::WorkspaceLayout;
+            THROW_HR_IF(E_INVALIDARG, !tab || !tab->GetRootPane() || tab->IsPinned() || tab->IsZoomed() || tab->KeepRunning() || tab->IsChangingPaneVisibility() || tab->HasStashedAgentPane());
+            auto& target = plan.tabs.emplace_back();
+            const auto active = tab->GetActivePane();
+            const auto visit = [&](const auto& self, const std::shared_ptr<Pane>& pane) -> void {
+                THROW_HR_IF(E_INVALIDARG, !pane || pane->IsAgentPane());
+                if (pane->_IsLeaf())
+                {
+                    THROW_HR_IF(E_INVALIDARG, !pane->_content || !pane->_content.try_as<IIndependentPane>());
+                    auto member = resolve(pane);
+                    member.hidden = pane->_visibility;
+                    if (pane == active)
+                    {
+                        target.active = member.session;
+                    }
+                    plan.members.push_back(member);
+                    target.nodes.push_back({});
+                    return;
+                }
+                self(self, pane->_firstChild);
+                self(self, pane->_secondChild);
+                target.nodes.push_back({ pane->_splitState == SplitState::Vertical ? Layout::Kind::Columns : Layout::Kind::Rows, pane->_desiredSplitPosition });
+            };
+            visit(visit, tab->GetRootPane());
+        }
+
+        // Build from a validated postorder plan without making a sequence of
+        // user splits. In particular, preserve a non-50/50 fraction exactly
+        // and never require the transient all-visible tree to fit.
+        static std::shared_ptr<Pane> BuildTree(const ::Microsoft::Terminal::WorkspaceLayout::Tab& tab, const auto& nextLeaf)
+        {
+            using Kind = ::Microsoft::Terminal::WorkspaceLayout::Kind;
+            std::vector<std::shared_ptr<Pane>> stack;
+            for (const auto& node : tab.nodes)
+            {
+                if (node.kind == Kind::Leaf)
+                {
+                    auto [pane, hidden] = nextLeaf();
+                    pane->_visibility = hidden;
+                    stack.emplace_back(std::move(pane));
+                }
+                else
+                {
+                    THROW_HR_IF(E_INVALIDARG, stack.size() < 2);
+                    auto second = std::move(stack.back());
+                    stack.pop_back();
+                    const auto axis = node.kind == Kind::Columns ? SplitState::Vertical : SplitState::Horizontal;
+                    stack.back() = std::make_shared<Pane>(stack.back(), std::move(second), axis, node.fraction);
+                }
+            }
+            THROW_HR_IF(E_INVALIDARG, stack.size() != 1);
+            const auto& root = stack.front();
+            root->_UpdateHiddenBranches();
+            root->_ApplySplitDefinitions();
+            return root;
         }
 
         // Insert only an inert, measurable leaf. The caller owns rollback even

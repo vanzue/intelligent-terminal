@@ -2343,6 +2343,85 @@ namespace winrt::TerminalApp::implementation
     }
     CATCH_RETURN()
 
+    HRESULT ContentManager::CommitIndependentLayout(std::span<LayoutClaim> group) noexcept
+    try
+    {
+        for (auto& member : group)
+        {
+            member.binding = {};
+        }
+        _CheckThread();
+        // Scope the rollback to these exact tickets. In particular, an old
+        // batch must never cancel a replacement claim for the same session.
+        auto abort = wil::scope_exit([&]() noexcept {
+            for (const auto& member : group)
+            {
+                LOG_IF_FAILED(AbortIndependent(member.claim));
+            }
+        });
+        RETURN_HR_IF(E_INVALIDARG, group.empty() || group.size() > _recordLimit);
+        RETURN_HR_IF(RO_E_CLOSED, _admission != Admission::Open);
+        const auto window = group.front().staged.window.lock();
+        constexpr auto retry = HRESULT_FROM_WIN32(ERROR_RETRY);
+        RETURN_HR_IF(retry, !window || !window->_revision || window->_owner != _viewOwner);
+        // All projected calls precede the single registry transaction. A
+        // sealed grid is inspectable, never an interactive workspace member.
+        for (const auto& member : group)
+        {
+            const auto& target = member.staged;
+            RETURN_HR_IF(E_INVALIDARG, target.anchor || !member.expectedGeneration || target.tabId == winrt::guid{} || target.leafId == winrt::guid{});
+            RETURN_HR_IF(retry, target.window.lock() != window || target.revision != window->_revision);
+            const auto content = TryLookupIndependent(member.claim.sessionId);
+            bool readOnly{};
+            RETURN_IF_FAILED(_viewAccess(content, member.claim.sessionId, readOnly));
+            RETURN_HR_IF(retry, readOnly || content.Id() != member.claim.contentId);
+        }
+
+        const auto now = _now();
+        std::lock_guard lock{ _mutex };
+        RETURN_HR_IF(RO_E_CLOSED, _admission != Admission::Open || !window->_revision);
+        RETURN_HR_IF(E_BOUNDS, window->_revision == UINT64_MAX);
+        std::array<IndependentSlot*, _recordLimit> slots{};
+        for (size_t i = 0; i < group.size(); ++i)
+        {
+            const auto& member = group[i];
+            const auto& staged = member.staged;
+            const auto it = _independent.find(member.claim.sessionId);
+            RETURN_HR_IF(retry, it == _independent.end() || !it->second.Matches(member.claim));
+            auto& slot = it->second;
+            const auto& view = slot.view;
+            const auto& expected = view.target;
+            RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_TIMEOUT), now - view.claimedAtMs >= _claimLifetimeMs);
+            RETURN_HR_IF(retry, view.generation != member.expectedGeneration || view.finalAtClaim || slot.finalizedAtMs || !slot.resize.expired() || !_available(slot, now));
+            RETURN_HR_IF(retry, expected.anchor || staged.anchor || expected.window.lock() != window || staged.window.lock() != window);
+            RETURN_HR_IF(retry, staged.revision != window->_revision || expected.revision != staged.revision || expected.tabId != staged.tabId || expected.leafId != staged.leafId);
+            for (size_t j = 0; j < i; ++j)
+            {
+                RETURN_HR_IF(E_INVALIDARG, slots[j] == &slot || group[j].staged.leafId == staged.leafId);
+            }
+            for (const auto& [_, other] : _independent)
+            {
+                const auto& bound = other.view;
+                RETURN_HR_IF(HRESULT_FROM_WIN32(ERROR_ALREADY_ASSIGNED), bound.phase == Presentation::Bound && bound.Pinned(now) && (bound.target.tabId == staged.tabId || bound.target.leafId == staged.leafId));
+            }
+            slots[i] = &slot;
+        }
+        // ClaimIndependent already reserved generation space. No allocations,
+        // callbacks, external locks or fallible work during publication.
+        for (size_t i = 0; i < group.size(); ++i)
+        {
+            auto& member = group[i];
+            auto& view = slots[i]->view;
+            view.phase = Presentation::Bound;
+            view.ticket = 0;
+            member.binding = { member.claim.sessionId, member.claim.contentId, ++view.generation };
+        }
+        ++window->_revision;
+        abort.release();
+        return S_OK;
+    }
+    CATCH_RETURN()
+
     Windows::Foundation::IAsyncOperation<int32_t> ContentManager::ResizeIndependent(const IndependentBinding& binding, const uint32_t columns, const uint32_t rows)
     {
         return ResizeIndependent(binding, GridFit{ columns, rows });

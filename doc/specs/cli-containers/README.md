@@ -48,9 +48,11 @@ uses the same runtime and presentation path with a real local PowerShell 7.
 to the available panel. [U4](12-validation-and-proof.md#u4-native-entry-and-detach)
 starts a managed shell directly from the tab bar. [U5](#try-the-u5-powershell-sessions)
 lets distinct shells occupy adjacent panes, separate tabs or different windows
-of the same owner. [U6](#try-the-u6-workspace) starts directly in a managed
-shell, with a collapsible session list, two split directions and a process-free
-chooser for remaining work. These tests do not enable a public Attach button,
+of the same owner. [U6](12-validation-and-proof.md#u6-managed-workspace) starts
+directly in a managed shell, with a collapsible session list, two split
+directions and a process-free chooser. [U7](#try-the-u7-workspace) restores
+an eligible window's tabs and split trees without relaunching any programs.
+These tests do not enable a public Attach button,
 general launch or external input.
 Production resource limits remain open.
 
@@ -174,7 +176,7 @@ actual HWND submissions from offscreen pixel comparisons. F5 simulates a
 device-removed result for this one renderer; it does not reset a system GPU.
 This lab does not attach to U5 or any existing shell.
 
-## Try the U6 workspace
+## Try the U7 workspace
 
 This is the multi-pane Windows Terminal experiment, **not** the standalone
 Atlas viewer. Use it for short tests only. It starts a **real local PowerShell
@@ -205,17 +207,26 @@ $exe = & $probe -Workspace -StageOnly # add -SkipBuild if binaries are current
    **打开**, **右侧打开** or **下方打开**. A split requires a selected live
    terminal and room for both panes. **回到后台** withdraws only the requested
    view. Detaching the last one shows **会话中心**, not another console.
-4. Close the window with several sessions, then run `& $exe` again. Choose
-   which one to open first. A second window (`& $exe -w new`) is also a
-   chooser: it never takes over a view already in another window. Use the
-   list to attach the other sessions where you want them. This does not yet
-   recreate an entire tab tree automatically.
-5. Closing a pane or tab ends its shell(s). A natural `exit 37` leaves a
+4. In a single window with **all** the live sessions attached, move a divider,
+   choose a pane other than the last one created, then close the **window**.
+   Run `& $exe` again. Check the tab order, selected tab, split directions,
+   proportions and focused pane. Check `$PID` and variables in each shell.
+   Hidden panes stay hidden. A restored inactive tab or hidden pane only
+   becomes interactive after it has been shown and painted.
+5. If the new window is too small, enlarge it and click **重试恢复布局**.
+   You can instead choose a single session. Explicitly detached sessions,
+   multiple live windows, mixed or changing layouts and ended applications
+   are not silently combined. A second window (`& $exe -w new`) is a chooser,
+   not a request to take over another window's views.
+6. Closing a pane or tab ends its shell(s). A natural `exit 37` leaves a
    record for explicit final-screen review and removal. The window's **X**
    is different: it detaches its views and lets the sessions keep running.
 
-See [placement](03-layout.md#u6-workspace-destinations) and
-[automated evidence](12-validation-and-proof.md#u6-managed-workspace).
+This is **live recovery**, not persistence. The same owner must be alive;
+it does not recover after the host exits or Windows restarts. Pinned tabs,
+zoom, multiple-window restoration and custom profiles are out of scope.
+See [placement](03-layout.md#u7-whole-window-recovery) and
+[automated evidence](12-validation-and-proof.md#u7-whole-window-recovery).
 The earlier `-PowerShell` lab below still uses a guide and a fixed list.
 
 ## Try the U5 PowerShell sessions

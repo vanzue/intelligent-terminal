@@ -30,7 +30,7 @@ if ($LifetimeOnly -and (!$ColdBind -or !(Test-Path "$layout\.cold-bind-backgroun
 }
 $shellLab = Test-Path -LiteralPath "$layout\.cold-bind-powershell"
 $workspaceLab = Test-Path -LiteralPath "$layout\.cold-bind-workspace"
-if ($workspaceLab -and !$shellLab) { throw 'A U6 layout requires the fixed PowerShell workload.' }
+if ($workspaceLab -and !$shellLab) { throw 'A workspace requires the fixed PowerShell workload.' }
 if ($shellLab) {
     if (!$ColdBind -or $LifetimeOnly -or $WaitForExpiry -or !(Test-Path "$layout\.cold-bind-powershell-smoke") -or
         !(Test-Path "$layout\.cold-bind-background-smoke") -or !(Test-Path "$layout\.cold-bind-background") -or
@@ -62,6 +62,13 @@ public static class PreviewWindows {
     [StructLayout(LayoutKind.Sequential)] private struct Rect { public int left, top, right, bottom; }
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out Rect rect);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int width, int height, uint flags);
+    public static int Height(int owner, IntPtr h) {
+        int pid;
+        Rect r;
+        if (Array.IndexOf(Hosts(owner), h) < 0 || IsIconic(h) || !GetWindowRect(h, out r) ||
+            GetWindowThreadProcessId(h, out pid) == 0 || pid != owner) return 0;
+        return r.bottom - r.top;
+    }
     public static bool ResizeHost(int owner, IntPtr h, int dw, int dh) {
         int pid;
         Rect r;
@@ -542,8 +549,18 @@ function Wait-Pad([IntPtr]$Window, [string]$State, [int]$After = -1) {
 }
 
 function Invoke-PadAction([IntPtr]$Window, [string]$Id) {
-    Wait-Preview "enabled $Id in $Window" { (Find-Preview $Id -Window $Window).Current.IsEnabled } | Out-Null
-    Invoke-Preview $Id -Window $Window
+    # A generation change can replace a row under the same automation ID.
+    # Invoke the enabled element itself, never a second lookup or a retry.
+    $target = Wait-Preview "enabled $Id in $Window" {
+        $element = Find-Preview $Id -Window $Window
+        if ($element -and $element.Current.IsEnabled) { $element }
+    }
+    Assert-Owner
+    try {
+        $target.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    } catch {
+        throw "Invoke $Id on $Window (owner $($owner.Id), $scenario) failed: $($_.Exception.Message)"
+    }
 }
 
 function Assert-PadText([IntPtr]$Window, [string]$Expected) {
@@ -729,7 +746,7 @@ function Wait-BackgroundList([int]$Count, [string]$Visible = '', [switch]$Hidden
         $heading = (Find-Preview 'B9Status').Current.Name
         if (!$heading) { return }
         if ($heading -match '失败|终端未就绪') { throw $heading }
-        if ($shellLab -and !$heading.StartsWith($(if ($workspaceLab) { 'U6' } else { 'U5' }))) { throw 'Expected the isolated PowerShell controller.' }
+        if ($shellLab -and !$heading.StartsWith($(if ($workspaceLab) { 'U7' } else { 'U5' }))) { throw 'Expected the isolated PowerShell controller.' }
         if (!$heading.Contains("$Count/3")) { return }
         $windows = [PreviewWindows]::Hosts($owner.Id)
         if ($windows.Count -ne 1) { return }
@@ -863,7 +880,7 @@ function Invoke-SplitHeader([ValidateSet('Hide','Close','Detach','Activate')][st
     $button.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
 }
 
-function Assert-SessionBinding($List, [string]$Session, $Child, [int]$Generation, [bool]$Split, [switch]$Promoted, [int]$PaneCount = 0) {
+function Assert-SessionBinding($List, [string]$Session, $Child, [int]$Generation, [bool]$Split, [switch]$Promoted, [int]$PaneCount = 0, [int]$Unpainted = 0) {
     $row = $List.Rows[$Session]
     if (!$row -or $row.Client -ne $Child.Id -or $Child.HasExited) { throw 'Binding changed the original process.' }
     $facts = @{}
@@ -872,11 +889,12 @@ function Assert-SessionBinding($List, [string]$Session, $Child, [int]$Generation
         $facts[$name] = $value
     }
     $views = $Generation / 2
+    $engines = $views - $Unpainted
     $paired = $Split -and !$Promoted
     if (!$PaneCount) { $PaneCount = 1 + [int]$paired }
     if ($facts.binding -ne "$Generation" -or !$facts.content -or !$facts.leaf -or $facts.split -ne "$Split" -or
         $facts.panes -ne "$PaneCount" -or $facts.keep -ne 'false' -or $facts.starts -ne '1' -or $facts.grids -ne '1' -or
-        $facts.views -ne "$views" -or $facts.engines -ne "$views" -or $facts.retired -ne "$($views - 1)" -or
+        $facts.views -ne "$views" -or $facts.engines -ne "$engines" -or $facts.retired -ne "$($engines - 1)" -or
         (!$paired -and $facts.anchor -ne '-') -or ($paired -and ([guid]$facts.anchor -eq [guid]::Empty -or $facts.anchor -eq $Session))) {
         throw "Bad placement: $($row.Presentation)"
     }
@@ -1047,7 +1065,8 @@ if ($ColdBind -and (Test-Path "$layout\.cold-bind-split-smoke")) {
     $scenarios = if (Test-Path "$layout\.cold-bind-mismatch") { 'SplitRollback' } else { 'SplitRoundTrip', 'SplitPromotion' }
 }
 if ($workspaceLab) {
-    $scenarios = 'WorkspaceAdmission', 'WorkspaceResume', 'WorkspaceLayout', 'WorkspaceWindows'
+    $scenarios = 'WorkspacePeerExit', 'WorkspaceRetry', 'WorkspaceRestoreTabs', 'WorkspaceLayout', 'WorkspaceRollback',
+        'WorkspaceAdmission', 'WorkspaceResume', 'WorkspaceWindows'
 } elseif ($shellLab) {
     $scenarios = 'PowerShellReflow', 'PowerShellPeerSplit', 'PowerShellParallelTabs', 'PowerShellParallelWindows',
         'PowerShellForeground', 'PowerShellResizeClose', 'PowerShellResizeStop', 'PowerShellMultiTab',
@@ -1110,6 +1129,10 @@ foreach ($scenario in $scenarios) {
             elseif ($scenario -eq 'WorkspaceAdmission') { Test-WorkspaceAdmission }
             elseif ($scenario -eq 'WorkspaceResume') { Test-WorkspaceResume }
             elseif ($scenario -eq 'WorkspaceLayout') { Test-WorkspaceLayout }
+            elseif ($scenario -eq 'WorkspaceRestoreTabs') { Test-WorkspaceRestoreTabs }
+            elseif ($scenario -eq 'WorkspaceRollback') { Test-WorkspaceRollback }
+            elseif ($scenario -eq 'WorkspaceRetry') { Test-WorkspaceRetry }
+            elseif ($scenario -eq 'WorkspacePeerExit') { Test-WorkspaceResume -ExitWithPeer }
             elseif ($scenario -eq 'WorkspaceWindows') { Test-WorkspaceWindows }
             elseif ($scenario -eq 'PowerShellPeerSplit') { Test-PeerShellSplit }
             elseif ($scenario -eq 'PowerShellParallelTabs') { Test-ParallelShellTabs }

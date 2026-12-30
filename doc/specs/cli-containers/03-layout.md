@@ -83,7 +83,7 @@ be promoted to the root. Resolve the layout content key and original
 
 ### U6 workspace destinations
 
-[The workspace](README.md#try-the-u6-workspace) is a separate instrumented
+[The workspace](README.md#try-the-u7-workspace) is a separate instrumented
 layout. The unqualified first new-tab request gets a synchronous XAML-only
 landing tab. It has no terminal, process, binding or entry in the session
 registry. Once the page has an HWND and a stable layout, the first launch
@@ -107,6 +107,52 @@ delivery. Placement still validates the actual new leaf after XAML layout.
 The original child stays first; the branch is vertical for right, horizontal
 for below. An unforeseen failure after a successful start leaves the one
 record available to open, not an automatic second launch.
+
+### U7 whole-window recovery
+
+U7 extends the U6 singleton rule, not Keep Running. **Window X** may leave
+one in-memory plan if the last window covers *every* independent record with
+live managed leaves. Do not infer a tree from list order or include a session
+that the user explicitly put in the background. An unsupported, incomplete,
+pinned, zoomed, transferring or multi-window layout falls back to individual
+selection. A closed pane or tab is not an instruction to recreate a process.
+
+**Capture before detach, publish after detach.** First let every affected
+text provider veto closure. The [plan](../../../src/cascadia/TerminalApp/WorkspaceLayout.h)
+records tab order and selection, per-tab active session, a postorder binary
+tree with the exact first-child fraction, per-leaf hide reason and the drawer
+state. Each leaf identifies its original GUID, content ID and the next
+unbound generation. No XAML object, command, input, output, PID or window
+handle survives in that plan. Validate distinct sessions and contents, finite
+fractions strictly between zero and one, exactly one root per tab and a
+visible focus target in each tab. Publish only after all original leaves
+have been withdrawn.
+
+**Prepare, publish, present.** On plain reentry, consume the plan once.
+Check every original record, waiting only for outstanding resize work. Keep
+the chooser while [staging](../../../src/cascadia/ut_app/HeadlessContent/ColdBindRecovery.h)
+new inert trees in the original order. Assign fresh tab/leaf identities,
+project hidden branches **before** measuring, and verify actual placement,
+selection and space. Do not synthesize a sequence of `new-tab` or `split-pane`
+commands. Existing single-leaf claims reserve all members. The runtime's
+`CommitIndependentLayout` rechecks their tickets, unbound generations, live
+access, window incarnation, revision, unique destinations and occupancy.
+Sibling leaves may share a **new** tab, never an existing one. Publish the
+bindings under one lock and advance the destination revision once. A failure
+aborts only these exact claims. Single-leaf commit retains its original rules.
+
+A committed group is not yet interactive. Require a matching post-panel
+Atlas frame from *every visible leaf in the selected tab* before enabling
+input. Unselected and hidden leaves retain a binding, not a fictitious
+successful frame. Their first real projection uses the normal frame gate.
+Do not arm close callbacks during staging: losing the target must not kill
+an application. On failure disarm the provisional controls, withdraw their
+bindings, and remove only the tabs created by the transaction. No earlier
+keystroke is resent. A size refusal **before** publication keeps the exact
+plan for explicit retry in that chooser; a manual choice supersedes it. A
+changed generation, application exit, post-commit failure or cancelled
+window cannot silently retry. Rollback is of presentation only: it does not
+rewind application output or try to undo a resize already delivered.
 
 ## Proposed operations
 

@@ -14,8 +14,8 @@
 # printed executable to find the original owner, not a second staged layout.
 # -PowerShell explicitly opts a fresh layout into real local PowerShell 7 sessions.
 # -PowerShellSmoke is separate and runs only the built-in state/exit checks.
-# -Workspace is U6: boot directly into a managed PowerShell, no guide process.
-# -WorkspaceSmoke drives only a new marked U6 layout using fixed test actions.
+# -Workspace is U7: managed PowerShell tabs with in-memory layout recovery.
+# -WorkspaceSmoke drives only a new marked workspace using fixed test actions.
 # -SplitSmoke mounts one fixed pad beside the real guide and drives pane chrome.
 # Add -Mismatch for rollback in a deliberately too-short tab. -StageOnly creates
 # a fresh manual layout without opening it; reuse the printed executable.
@@ -165,8 +165,8 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
             $config.sidebarSessionAutoDiscoveryEnabled = $false
         }
         if ($pad) {
-            # Keep the ordinary profile a fixed, non-shell guide even in U6.
-            # A plain U6 window uses a process-free landing surface instead.
+            # Keep the ordinary profile a fixed, non-shell guide. A plain
+            # workspace window uses a process-free landing surface instead.
             $null = $config.Remove('firstWindowPreference')
             $config.initialCols = if ($shelf) { 160 } else { 106 }
             $config.initialRows = if ($SplitSmoke -and $Mismatch) { 22 } elseif ($shelf) { 48 } else { 34 }
@@ -184,7 +184,7 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
             if ($workspaceLab) {
                 $config.windowingBehavior = 'useNew'
             }
-            $config.profiles.list[0].name = if ($workspaceLab) { 'U6 · 使用说明' } elseif ($shellLab) { 'U5 · PowerShell 使用说明' } elseif ($shelf) { 'B9 · 后台终端' } else { 'B8 · 使用说明' }
+            $config.profiles.list[0].name = if ($workspaceLab) { 'U7 · 使用说明' } elseif ($shellLab) { 'U5 · PowerShell 使用说明' } elseif ($shelf) { 'B9 · 后台终端' } else { 'B8 · 使用说明' }
             $guide = if ($shellLab) { 'powershell-guide' } elseif ($shelf) { 'background-guide' } else { 'guide' }
             $config.profiles.list[0].commandline = '"{0}\ColdBindPad.exe" {1}' -f $layout, $guide
             $config.profiles.list[0].startingDirectory = $layout
@@ -195,7 +195,7 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
             if (!$StageOnly) { Start-Process -FilePath $exe -WorkingDirectory $layout }
             $keep = $true
             if ($PowerShell -or $Workspace) {
-                Write-Host "$(if ($Workspace) { 'U6 workspace' } else { 'U5' }): $exe"
+                Write-Host "$(if ($Workspace) { 'U7 workspace' } else { 'U5' }): $exe"
                 Write-Host 'This is a real local PowerShell. Reopen this exact executable to resume. Sessions have a 15-minute limit.'
             } elseif ($Background) {
                 Write-Host "B9: $exe"

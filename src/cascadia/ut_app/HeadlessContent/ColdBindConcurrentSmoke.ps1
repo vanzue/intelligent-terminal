@@ -19,7 +19,7 @@ function Test-ShellViewLabel([IntPtr]$Window, [string]$Session, $View, [string]$
 }
 
 function Wait-ShellSet([IntPtr]$Window, [int]$Count, [int]$Local, [int]$OnScreen,
-                       [string]$Focus = '', [string]$Hidden = '', [int]$Remote = 0) {
+                       [string]$Focus = '', [string]$Hidden = '', [int]$Remote = 0, [string[]]$Deferred = @()) {
     Wait-Preview "U5 sessions=$Count bound=$Local on-screen=$OnScreen remote=$Remote focus=$Focus" {
         $heading = (Find-Preview 'B9Status' -Window $Window).Current.Name
         if ($heading -match '失败|未就绪') { throw $heading }
@@ -37,7 +37,7 @@ function Wait-ShellSet([IntPtr]$Window, [int]$Count, [int]$Local, [int]$OnScreen
             $key = $item.AutomationId.Substring(6)
             if ([guid]$key -eq [guid]::Empty -or $rows.ContainsKey($key)) { throw 'Invalid session row.' }
             if ($item.Name -match '已结束') { throw "Unexpected shell exit: $($item.Name)" }
-            if ($item.Name -notmatch '^PowerShell (\d+)\s+·\s+(后台运行|已连接|另一窗口已打开|已隐藏)\s+·\s+PID (\d+)') { return }
+            if ($item.Name -notmatch '^PowerShell (\d+)\s+·\s+(后台运行|已连接|另一窗口已打开|已隐藏|其他标签)\s+·\s+PID (\d+)') { return }
             $number = [int]$Matches[1]; $state = $Matches[2]; $client = [int]$Matches[3]
             $view = Find-ShellControl $key $Window
             if ($state -eq '另一窗口已打开') {
@@ -48,7 +48,9 @@ function Wait-ShellSet([IntPtr]$Window, [int]$Count, [int]$Local, [int]$OnScreen
             } else {
                 ++$bound
                 if (($state -eq '已隐藏') -ne ($key -eq $Hidden)) { return }
-                if ($item.HelpText -notmatch 'visible=00000000 .+starts=1 grids=1 .+cookie=(\d+)$') { return }
+                if ($key -in $Deferred) {
+                    if (!$workspaceLab -or $view -or $item.HelpText -notmatch '^deferred=true binding=\d+ content=\d+ .+cookie=(\d+)$') { return }
+                } elseif ($item.HelpText -notmatch 'visible=00000000 .+starts=1 grids=1 .+cookie=(\d+)$') { return }
                 $cookie = $Matches[1]
                 if (!$cookies.Add($cookie)) { throw 'Two presentations share a callback cookie.' }
                 if ($view) {
@@ -76,7 +78,7 @@ function Confirm-ShellIdentity($List, [string]$Session, $Child) {
     if ($List.Rows[$Session].Client -ne $Child.Id -or $Child.HasExited) { throw 'Shell process changed.' }
     $identity = 'U2-READY-' + $Child.Id + '-' + ([guid]$Session).ToString('D') + '-Workspace-65001'
     $null = Wait-ShellText $identity -Prompt -Session $Session -Window $List.Window
-    Write-Host "$(if ($workspaceLab) { 'U6' } else { 'U5' }) owner=$($owner.Id) window=$($List.Window) session=$Session PID=$($Child.Id)"
+    Write-Host "$(if ($workspaceLab) { 'U7' } else { 'U5' }) owner=$($owner.Id) window=$($List.Window) session=$Session PID=$($Child.Id)"
 }
 
 function Assert-SeparateInput([string]$Session, [string]$OtherStamp) {

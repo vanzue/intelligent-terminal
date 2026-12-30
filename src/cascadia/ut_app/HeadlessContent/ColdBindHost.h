@@ -1059,4 +1059,5 @@ namespace winrt::TerminalApp::implementation
 #include "ColdBindManual.h"
 #include "ColdBindWorkspace.h"
 #include "ColdBindBackground.h"
+#include "ColdBindRecovery.h"
 #include "ColdBindSessions.h"

@@ -1,12 +1,12 @@
 # Copyright (c) Microsoft Corporation.
 # Licensed under the MIT license.
 
-# U6: this file is dot-sourced only by the disposable PowerShell driver.
+# Workspace cases are dot-sourced only by the disposable PowerShell driver.
 # UIA invokes the owned controls. No system input, clipboard or user shell.
 function Wait-Workspace([int]$Count, [int]$Tabs = 1, [Alias('Home')][switch]$Landing, [switch]$Expanded, [IntPtr]$Window = [IntPtr]::Zero) {
     $expect = "tabs=$Tabs home=$($Landing.IsPresent.ToString().ToLowerInvariant()) expanded=$(($Expanded -or $Landing).ToString().ToLowerInvariant()) "
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    Wait-Preview "U6 $Count/3 $expect" {
+    Wait-Preview "U7 $Count/3 $expect" {
         $hosts = [PreviewWindows]::Hosts($owner.Id)
         if (!$hosts.Count) { return }
         $target = if ($Window -ne [IntPtr]::Zero) { $Window } else { $hosts[0] }
@@ -15,8 +15,8 @@ function Wait-Workspace([int]$Count, [int]$Tabs = 1, [Alias('Home')][switch]$Lan
         if (!$label) { return }
         $heading = $label.Current.Name
         $facts = $label.Current.HelpText
-        if ($heading -match '失败|未就绪' -or $clock.Elapsed.TotalSeconds -gt 18) { throw "U6 did not settle: $heading $facts" }
-        if ($heading -notmatch "^U6 .* $Count/3" -or !$facts.StartsWith($expect)) { return }
+        if ($heading -match '失败|未就绪' -or (!$Landing -and $heading -match '布局未恢复|布局空间不足') -or $clock.Elapsed.TotalSeconds -gt 18) { throw "U7 did not settle: $heading $facts" }
+        if ($heading -notmatch "^U7 .* $Count/3" -or !$facts.StartsWith($expect)) { return }
         if ([bool](Find-Preview 'U6Home' -Window $target) -ne $Landing.IsPresent) { return }
         if (Get-Process ColdBindPad -ErrorAction SilentlyContinue | Where-Object Path -eq "$layout\ColdBindPad.exe") { throw 'Workspace launched a guide process.' }
         $target
@@ -39,7 +39,7 @@ function Get-FirstWorkspaceShell {
     Wait-Preview 'the active client and a bounded remaining lifetime' {
         (Find-Preview 'B9Status' -Window $window).Current.Name -match "PID $($child.Id)\s+·\s+剩余 \d+:\d{2}"
     } | Out-Null
-    Write-Host "U6 first tab owner=$($owner.Id) HWND=$window PID=$($child.Id) id=$id content=$($binding.content) without a guide"
+    Write-Host "U7 first tab owner=$($owner.Id) HWND=$window PID=$($child.Id) id=$id content=$($binding.content) without a guide"
     [pscustomobject]@{ Window=$window; Id=$id; Child=$child; Binding=$binding; List=$list }
 }
 
@@ -48,7 +48,7 @@ function Close-WorkspaceHome([IntPtr]$Window) {
     if (![PreviewWindows]::CloseHost($owner.Id, $Window)) { throw 'Could not close the empty workspace.' }
 }
 
-function Test-WorkspaceResume {
+function Test-WorkspaceResume([switch]$ExitWithPeer) {
     $first = Get-FirstWorkspaceShell
     $id = $first.Id
     $workers = @{ $id = $first.Child }
@@ -86,15 +86,30 @@ function Test-WorkspaceResume {
         Invoke-PadAction $last "B9Sample-$id"
         $check = "U2-CHECK-中文-42-nested-$stamp"
         $null = Wait-ShellText $check -Session $id -Prompt
+        if ($ExitWithPeer) {
+            Invoke-PadAction $last 'U6Right'
+            $list = Wait-ShellSet $last 2 2 2
+            $peer = $list.Ids[1]
+            $workers[$peer] = Get-ShellRoot $list $peer -Foreground
+            Confirm-ShellIdentity $list $peer $workers[$peer]
+            Invoke-PadAction $last "U5Activate-$id"
+            $list = Wait-ShellSet $last 2 2 2 -Focus $id
+        }
         Invoke-PadAction $last "B9Sample-$id"
         $null = Wait-ShellText "U2-WAIT-X-42-$stamp" -Session $id
+        if ($ExitWithPeer) { Close-BackgroundWindow $list $workers }
         Resume-ShellWork $phases.X
         if (!$first.Child.WaitForExit(10000) -or $first.Child.ExitCode -ne 37) { throw 'Expected natural exit of the singleton.' }
-        $null = Wait-Workspace 1 -Home
-        $workers.Clear()
-        Close-BackgroundWindow $list $workers
+        $workers.Remove($id)
+        if (!$ExitWithPeer) {
+            $null = Wait-Workspace 1 -Home
+            Close-BackgroundWindow $list $workers
+        }
         Reopen-BackgroundWindow
-        $final = Wait-Workspace 1 -Home
+        $final = Wait-Workspace (1 + [int]$ExitWithPeer.IsPresent) -Home
+        if ($ExitWithPeer -and (!(Find-Preview 'B9Status').Current.Name.Contains('布局未恢复') -or (Find-Preview 'U7Retry'))) {
+            throw 'A stale plan was not discarded after a member exited.'
+        }
         if ((Find-ShellControl) -or (Find-Preview "B9Show-$id")) { throw 'A sealed session offered a new binding.' }
         Invoke-PadAction $final "U2Review-$id"
         Wait-Preview 'the sealed singleton result instead of a replacement' {
@@ -102,8 +117,21 @@ function Test-WorkspaceResume {
             $text -and $text.Contains($check) -and $text.Contains("U2-DONE-X-43-$stamp")
         } | Out-Null
         Invoke-PadAction $final "U2Remove-$id"
+        if ($ExitWithPeer) {
+            $list = Wait-BackgroundList 1
+            if ($list.Rows[$peer].Client -ne $workers[$peer].Id) { throw 'The surviving peer was replaced.' }
+            Invoke-PadAction $final "B9Show-$peer"
+            $null = Wait-Workspace 1
+            Invoke-PadAction $final 'U6Sessions'
+            $list = Wait-ShellSet $final 1 1 1 -Focus $peer
+            $null = Assert-SessionBinding $list $peer $workers[$peer] 4 $false
+            Confirm-ShellIdentity $list $peer $workers[$peer]
+            $null = Stop-BackgroundPad $list $workers $peer
+            Write-Host 'U7 windowless exit 37 preserved the sealed result and left the live peer unclaimed.'
+        } else {
+            Write-Host "U6 singleton PID=$($first.Child.Id) binding=2->4->6; partial Chinese, windowless 42, exit 37 and sealed-only reentry verified."
+        }
         Close-WorkspaceHome $final
-        Write-Host "U6 singleton PID=$($first.Child.Id) binding=2->4->6; partial Chinese, windowless 42, exit 37 and sealed-only reentry verified."
     } finally {
         foreach ($phase in $phases.Values) { foreach ($event in $phase.Values) { $event.Dispose() } }
     }
@@ -215,9 +243,55 @@ function Test-WorkspaceLayout {
     Assert-WorkspaceEdge $a $b
     Assert-WorkspaceEdge $b $c -Below
     foreach ($id in 'U6Down','U6Right','B9Start') { if ((Find-Preview $id).Current.IsEnabled) { throw "At capacity: $id still enabled" } }
-    Invoke-PadAction $window 'U6Sessions'
-    $null = Wait-Workspace 3
-    if ((Find-Preview "B9Row-$a") -or !(Find-ShellControl $c)) { throw 'Hiding the drawer removed a terminal, or left rows behind.' }
+    Invoke-PadAction $window "U5Activate-$a"
+    $null = Wait-ShellSet $window 3 3 3 -Focus $a
+    Invoke-PadAction $window 'U7Resize'
+    $ratio = Wait-Preview 'a non-default split fraction' {
+        $value = Get-WorkspaceFraction $a $b
+        if ($value -gt 0.525) { $value }
+    }
+    Invoke-PadAction $window "U5Activate-$b"
+    $null = Wait-ShellSet $window 3 3 3 -Focus $b
+    $before = New-ShellBarrier $b H
+    $after = New-ShellBarrier $b W
+    try {
+        Invoke-PadAction $window "B9Sample-$b"
+        $receipt = Wait-ShellText 'U2-WAIT-H-40-[a-f0-9]{32}' -Session $b
+        $stamp = $receipt.Substring($receipt.Length - 32)
+        Resume-ShellWork $before
+        $null = Wait-ShellText "U2-DONE-H-41-$stamp" -Session $b -Prompt
+        Invoke-PadAction $window "B9Sample-$b"
+        $partial = [regex]::Escape("`$u2Text='中文'")
+        $null = Wait-ShellText $partial -Session $b
+        Invoke-PadAction $window 'U6Sessions'
+        $null = Wait-Workspace 3
+        if ((Find-Preview "B9Row-$a") -or !(Find-ShellControl $c)) { throw 'Hiding the drawer removed a terminal, or left rows behind.' }
+        Close-BackgroundWindow $list $workers
+        Reopen-BackgroundWindow
+        $window = Wait-Workspace 3
+        # No Show, Activate or Split action may be needed for reentry.
+        $null = Wait-ShellText $partial -Session $b
+        Assert-WorkspaceEdge $a $b
+        Assert-WorkspaceEdge $b $c -Below
+        $restored = Get-WorkspaceFraction $a $b
+        if ([Math]::Abs($restored - $ratio) -gt 0.012) { throw "Wrong fraction: $ratio became $restored" }
+        Invoke-PadAction $window 'U6Sessions'
+        $list = Wait-ShellSet $window 3 3 3 -Focus $b
+        foreach ($key in $a,$b,$c) {
+            $placed = Assert-SessionBinding $list $key $workers[$key] 4 $false -PaneCount 3
+            if ($placed.tab -eq $first.Binding.tab) { throw 'Old tab object reused.' }
+        }
+        Invoke-PadAction $window "B9Sample-$b"
+        $null = Wait-ShellText "U2-WAIT-W-41-$stamp" -Session $b
+        Resume-ShellWork $after
+        $null = Wait-ShellText "U2-DONE-W-42-$stamp" -Session $b -Prompt
+        Write-Host "U7 nested group owner=$($owner.Id) PIDs=$($workers[$a].Id),$($workers[$b].Id),$($workers[$c].Id) ratio=$ratio->$restored focus=$b PSReadLine=42"
+    } finally {
+        foreach ($signal in @($before.Values) + @($after.Values)) { $signal.Dispose() }
+    }
+    # An explicit detach must not be undone by automatic layout recovery.
+    Invoke-PadAction $window "B9Detach-$c"
+    $list = Wait-ShellSet $window 3 2 2
     Close-BackgroundWindow $list $workers
     Reopen-BackgroundWindow
     $window = Wait-Workspace 3 -Home
@@ -230,7 +304,7 @@ function Test-WorkspaceLayout {
     Invoke-PadAction $window "U6Below-$b"
     $list = Wait-ShellSet $window 3 2 2 -Focus $b
     Assert-WorkspaceEdge $a $b -Below
-    $new = Assert-SessionBinding $list $b $workers[$b] 4 $true
+    $new = Assert-SessionBinding $list $b $workers[$b] 6 $true
     if ($new.anchor -ne $a -or $new.content -ne $right.content) { throw 'Restoring below created a new session.' }
     Invoke-SplitHeader Detach $window -Number 1
     $null = Wait-ShellSet $window 3 1 1
@@ -240,6 +314,171 @@ function Test-WorkspaceLayout {
     foreach ($key in $c,$b,$a) { $list = Stop-BackgroundPad $list $workers $key }
     Close-WorkspaceHome $window
     Write-Host 'U6 nested right/down, compact drawer, three-way picker, reattach below and last detach verified.'
+}
+
+function Get-WorkspaceFraction([string]$Left, [string]$Right) {
+    $a = (Find-ShellControl $Left).Current.BoundingRectangle
+    $b = (Find-ShellControl $Right).Current.BoundingRectangle
+    if (!$a -or !$b -or $a.Width -le 0 -or $b.Width -le 0) { throw 'No measurable split.' }
+    [Math]::Round($a.Width / ($a.Width + $b.Width), 4)
+}
+
+function Test-WorkspaceRestoreTabs {
+    $first = Get-FirstWorkspaceShell
+    $a = $first.Id
+    $window = $first.Window
+    $workers = @{ $a = $first.Child }
+    Invoke-PadAction $window 'U6Right'
+    $list = Wait-ShellSet $window 2 2 2
+    $b = $list.Ids[1]
+    $workers[$b] = Get-ShellRoot $list $b -Foreground
+    Confirm-ShellIdentity $list $b $workers[$b]
+    Invoke-SplitHeader Hide $window -Number 2
+    $null = Wait-ShellSet $window 2 2 1 -Hidden $b -Focus $a
+    Invoke-ForegroundPlus $window
+    $list = Wait-ShellSet $window 3 3 1 -Hidden $b
+    $c = $list.Ids[2]
+    $workers[$c] = Get-ShellRoot $list $c -Foreground
+    Confirm-ShellIdentity $list $c $workers[$c]
+    Invoke-PadAction $window "U5Activate-$a"
+    $list = Wait-ShellSet $window 3 3 1 -Hidden $b -Focus $a
+    Close-BackgroundWindow $list $workers
+    Reopen-BackgroundWindow
+    $window = Wait-Workspace 3 2 -Expanded
+    $list = Wait-ShellSet $window 3 3 1 -Hidden $b -Focus $a -Deferred @($b,$c)
+    foreach ($key in $a,$b,$c) {
+        $index = [int]($key -eq $c)
+        if ($list.Rows[$key].Client -ne $workers[$key].Id -or $list.Rows[$key].Presentation -notmatch "binding=4 .*index=$index ") { throw 'Restored tab order, process or binding mismatch.' }
+    }
+    # Close again before either deferred control has ever been displayed.
+    Close-BackgroundWindow $list $workers
+    Reopen-BackgroundWindow
+    $window = Wait-Workspace 3 2 -Expanded
+    $list = Wait-ShellSet $window 3 3 1 -Hidden $b -Focus $a -Deferred @($b,$c)
+    $null = Assert-SessionBinding $list $a $workers[$a] 6 $false -PaneCount 2
+    Invoke-PadAction $window "B9Restore-$b"
+    $list = Wait-ShellSet $window 3 3 2 -Focus $b -Deferred @($c)
+    $null = Assert-SessionBinding $list $b $workers[$b] 6 $false -PaneCount 2 -Unpainted 1
+    Assert-WorkspaceEdge $a $b
+    Confirm-ShellIdentity $list $b $workers[$b]
+    Invoke-PadAction $window "U5Activate-$c"
+    $list = Wait-ShellSet $window 3 3 1 -Focus $c
+    $null = Assert-SessionBinding $list $c $workers[$c] 6 $false -Unpainted 1
+    Confirm-ShellIdentity $list $c $workers[$c]
+    foreach ($key in $c,$b,$a) {
+        Invoke-PadAction $window "B9Detach-$key"
+        Wait-Preview 'only this leaf detached' { (Find-Preview "B9Show-$key").Current.IsEnabled } | Out-Null
+    }
+    $list = Wait-BackgroundList 3
+    foreach ($key in $c,$b,$a) { $list = Stop-BackgroundPad $list $workers $key }
+    Close-WorkspaceHome $window
+    Write-Host 'U7 tab order, selected first tab, hidden sibling and deferred first presentations verified.'
+}
+
+function Wait-HeldWorkspace {
+    Wait-Preview 'the original owner waiting to stage the saved layout' {
+        $wins = [PreviewWindows]::Hosts($owner.Id)
+        if ($wins.Count -eq 1 -and (Find-Preview 'B9Status' -Window $wins[0]).Current.Name -match '正在恢复工作区') { $wins[0] }
+    }
+}
+
+function Test-WorkspaceRetry {
+    $first = Get-FirstWorkspaceShell
+    $window = $first.Window
+    $a = $first.Id
+    $workers = @{ $a = $first.Child }
+    Invoke-PadAction $window 'U6Down'
+    $list = Wait-ShellSet $window 2 2 2
+    $b = $list.Ids[1]
+    $workers[$b] = Get-ShellRoot $list $b -Foreground
+    Confirm-ShellIdentity $list $b $workers[$b]
+    $list = Wait-ShellSet $window 2 2 2 -Focus $b
+    $gate = [Threading.EventWaitHandle]::OpenExisting("Local\WT.U7.$($owner.Id).restore")
+    $inputGate = [Threading.EventWaitHandle]::OpenExisting("Local\WT.U7.$($owner.Id).input")
+    try {
+        Close-BackgroundWindow $list $workers
+        $null = $gate.Reset()
+        Reopen-BackgroundWindow
+        $window = Wait-HeldWorkspace
+        $height = [PreviewWindows]::Height($owner.Id, $window)
+        if ($height -lt 300 -or ![PreviewWindows]::ResizeHost($owner.Id,$window,0,220-$height)) { throw 'Could not constrain the destination.' }
+        $small = Wait-Preview 'an actually reduced workspace' {
+            $h = [PreviewWindows]::Height($owner.Id, $window)
+            if ($h -gt 0 -and $h -le 235) { $h }
+        }
+        $null = $gate.Set()
+        Wait-Preview 'actual insufficient layout space' { (Find-Preview 'B9Status').Current.Name -match '布局空间不足' } | Out-Null
+        if (![PreviewWindows]::ResizeHost($owner.Id,$window,0,$height-$small)) { throw 'Could not enlarge the destination.' }
+        $null = Wait-Workspace 2 -Home
+        $null = Wait-BackgroundList 2
+        Invoke-PadAction $window 'U7Retry'
+        # Invoke posts to the owning dispatcher; the old size error remains
+        # visible until that one request has actually been consumed.
+        Wait-Preview 'retry consumed the original size warning' { !(Find-Preview 'U7Retry' -Window $window) } | Out-Null
+        $null = Wait-Workspace 2 -Expanded
+        $list = Wait-ShellSet $window 2 2 2 -Focus $b
+        Assert-WorkspaceEdge $a $b -Below
+        foreach ($key in $a,$b) { $null = Assert-SessionBinding $list $key $workers[$key] 4 $false -PaneCount 2 }
+        Write-Host "U7 geometry refusal $height->$small, explicit retry, unchanged claims and original PIDs verified."
+
+        Close-BackgroundWindow $list $workers
+        $null = $inputGate.Reset()
+        Reopen-BackgroundWindow
+        $held = Wait-HeldWorkspace
+        Wait-Preview 'both visible frames staged without input admission' {
+            (Find-Preview 'B9Status' -Window $held).Current.HelpText -eq 'staged=2 visible=2 interactive=0'
+        } | Out-Null
+        Close-BackgroundWindow ([pscustomobject]@{ Window=$held }) $workers
+        $null = $inputGate.Set()
+        Reopen-BackgroundWindow
+        $last = Wait-Workspace 2 -Home
+        $list = Wait-BackgroundList 2
+        foreach ($key in $a,$b) { $list = Stop-BackgroundPad $list $workers $key }
+        Close-WorkspaceHome $last
+        Write-Host 'U7 closed after two visible frames but before admitting input. No restore leaked to the next window.'
+    } finally {
+        $null = $gate.Set(); $gate.Dispose()
+        $null = $inputGate.Set(); $inputGate.Dispose()
+    }
+}
+
+function Test-WorkspaceRollback {
+    $first = Get-FirstWorkspaceShell
+    $window = $first.Window
+    $a = $first.Id
+    $workers = @{ $a = $first.Child }
+    Invoke-PadAction $window 'U6Right'
+    $list = Wait-ShellSet $window 2 2 2
+    $b = $list.Ids[1]
+    $workers[$b] = Get-ShellRoot $list $b -Foreground
+    Confirm-ShellIdentity $list $b $workers[$b]
+    $gate = [Threading.EventWaitHandle]::OpenExisting("Local\WT.U7.$($owner.Id).failRestore")
+    try {
+        Close-BackgroundWindow $list $workers
+        $null = $gate.Set()
+        Reopen-BackgroundWindow
+        $window = Wait-Workspace 2 -Home
+        if ((Find-Preview 'B9Status').Current.Name -notmatch '布局未恢复.*80004004') { throw 'The post-commit fault did not fire.' }
+        $list = Wait-BackgroundList 2
+        foreach ($key in $a,$b) {
+            if ($workers[$key].HasExited -or $workers[$key].Id -ne $list.Rows[$key].Client) { throw 'Rollback changed the application.' }
+        }
+        Invoke-PadAction $window "B9Show-$a"
+        $null = Wait-ShellSet $window 2 1 1 -Focus $a
+        Invoke-PadAction $window "B9Split-$b"
+        $list = Wait-ShellSet $window 2 2 2 -Focus $b
+        foreach ($key in $a,$b) {
+            if ($list.Rows[$key].Presentation -notmatch 'binding=6 .+starts=1 grids=1 ') { throw 'Rollback left an occupied slot.' }
+            Confirm-ShellIdentity $list $key $workers[$key]
+        }
+        Invoke-PadAction $window "B9Detach-$b"
+        $null = Wait-ShellSet $window 2 1 1
+        Invoke-PadAction $window "B9Detach-$a"
+        $list = Wait-BackgroundList 2
+        foreach ($key in $a,$b) { $list = Stop-BackgroundPad $list $workers $key }
+        Close-WorkspaceHome $window
+        Write-Host 'U7 post-commit rollback disarmed the provisional leaf, recovered both original processes at generation 6.'
+    } finally { $gate.Dispose() }
 }
 
 function Test-WorkspaceWindows {

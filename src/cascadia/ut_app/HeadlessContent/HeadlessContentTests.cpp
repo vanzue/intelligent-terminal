@@ -5,6 +5,7 @@
 #include "../../UnitTests_Control/MockControlSettings.h"
 #include "../../../buffer/out/Row.hpp"
 #include "../../TerminalApp/ContentManager.h"
+#include "../../TerminalApp/WorkspaceLayout.h"
 #include "../../inc/IndependentHost.h"
 #include "../../inc/NotificationIconRegistration.h"
 #include "../../TerminalControl/HeadlessControl.h"
@@ -66,6 +67,8 @@ namespace TerminalAppUnitTests
         TEST_METHOD(OwnerClaimRetention);
         TEST_METHOD(OwnerClaimInvalidation);
         TEST_METHOD(OwnerClaimLayout);
+        TEST_METHOD(WorkspaceLayoutValues);
+        TEST_METHOD(OwnerWorkspaceCommit);
         TEST_METHOD(OwnerBoundPeerSplit);
         TEST_METHOD(OwnerSplitAnchorAndStaleClose);
         TEST_METHOD(OwnerBoundExit);
@@ -1833,6 +1836,161 @@ namespace TerminalAppUnitTests
             VERIFY_IS_TRUE(record.released.wait(8000));
         }
         owner.run([&] { VERIFY_ARE_EQUAL(S_OK, owner.manager->TryCommitQuit()); });
+    }
+
+    void HeadlessContentTests::WorkspaceLayoutValues()
+    {
+        namespace Layout = ::Microsoft::Terminal::WorkspaceLayout;
+        using Kind = Layout::Kind;
+        using State = Layout::Readiness;
+        const winrt::guid a{ ::Microsoft::Console::Utils::CreateGuid() };
+        const winrt::guid b{ ::Microsoft::Console::Utils::CreateGuid() };
+        const winrt::guid c{ ::Microsoft::Console::Utils::CreateGuid() };
+        Layout::Plan plan;
+        plan.members = { { a, 1, 3 }, { b, 2, 5, Layout::Hidden::Manual }, { c, 3, 3 } };
+        plan.tabs = { { a, { {}, {}, { Kind::Columns, 0.62f } } }, { c, { {} } } };
+        plan.selected = 1;
+        VERIFY_IS_TRUE(plan.valid(3));
+        VERIFY_IS_FALSE(plan.valid(2));
+        const auto invalid = [&](const auto& mutate) {
+            auto copy = plan;
+            mutate(copy);
+            VERIFY_IS_FALSE(copy.valid(3));
+        };
+        invalid([](auto& p) { p.selected = 2; });
+        invalid([&](auto& p) { p.tabs.front().active = b; }); // Hidden focus.
+        invalid([&](auto& p) { p.tabs.front().active = c; }); // Different tab.
+        invalid([&](auto& p) { p.members[1].session = a; });
+        invalid([](auto& p) { p.members[1].content = 3; });
+        invalid([](auto& p) { p.members[2].generation = 0; });
+        invalid([](auto& p) { p.members[1].hidden = static_cast<Layout::Hidden>(255); });
+        invalid([](auto& p) { p.tabs[0].nodes.pop_back(); });
+        invalid([](auto& p) { p.tabs[0].nodes.erase(p.tabs[0].nodes.begin()); });
+        invalid([](auto& p) { p.tabs[0].nodes.back().fraction = 1.0f; });
+        invalid([](auto& p) { p.tabs[0].nodes.back().fraction = std::numeric_limits<float>::quiet_NaN(); });
+        invalid([](auto& p) { p.tabs[0].nodes.back().kind = static_cast<Kind>(255); });
+        invalid([](auto& p) { p.tabs.pop_back(); p.selected = 0; });
+        const auto ready = [](const auto&) { return State::Ready; };
+        VERIFY_IS_TRUE(plan.readiness(3, ready) == State::Ready);
+        VERIFY_IS_TRUE(plan.readiness(2, ready) == State::Unavailable);
+        VERIFY_IS_TRUE(plan.readiness(3, [&](const auto& m) { return m.session == b ? State::Resizing : State::Ready; }) == State::Resizing);
+        VERIFY_IS_TRUE(plan.readiness(3, [&](const auto& m) { return m.session == c ? State::Unavailable : State::Resizing; }) == State::Unavailable);
+    }
+
+    void HeadlessContentTests::OwnerWorkspaceCommit()
+    {
+        Owner owner;
+        owner.run([&] {
+            testTime = GetTickCount64();
+            owner.manager = winrt::make_self<Manager>(120000u, &ownerTime);
+        });
+        std::array<Manager::IndependentStart, 2> records;
+        auto cleanup = wil::scope_exit([&]() noexcept {
+            try
+            {
+                owner.run([&] {
+                    for (const auto& record : records)
+                    {
+                        if (record.contentId)
+                        {
+                            owner.manager->CloseIndependent(record.launch.sessionId);
+                        }
+                    }
+                });
+            }
+            CATCH_LOG()
+        });
+        owner.run([&] {
+            const auto settings = winrt::make_self<ControlUnitTests::MockControlSettings>();
+            const auto manager = owner.manager;
+            for (auto& record : records)
+            {
+                record = manager->StartIndependent(*settings, recipe(L"silent close"), 80, 24);
+                VERIFY_ARE_EQUAL(S_OK, record.launch.result);
+            }
+            const auto window = manager->CreateIndependentWindow(23);
+            const auto a = records[0].launch.sessionId;
+            const auto b = records[1].launch.sessionId;
+            const auto reserve = [&](bool duplicateLeaf = false) {
+                std::array<Manager::LayoutClaim, 2> group{};
+                for (size_t i = 0; i < group.size(); ++i)
+                {
+                    auto& member = group[i];
+                    member.staged = newTab(window);
+                    member.staged.tabId = group[0].staged.tabId;
+                    if (duplicateLeaf)
+                    {
+                        member.staged.leafId = group[0].staged.leafId;
+                    }
+                    const auto id = records[i].launch.sessionId;
+                    member.expectedGeneration = manager->IndependentViewGeneration(id);
+                    VERIFY_ARE_EQUAL(S_OK, manager->ClaimIndependent(id, member.staged, member.claim));
+                }
+                return group;
+            };
+            const auto rejected = [&](auto group) {
+                const auto revision = window->Revision();
+                VERIFY_FAILED(manager->CommitIndependentLayout(group));
+                VERIFY_ARE_EQUAL(revision, window->Revision());
+                for (const auto& member : group)
+                {
+                    VERIFY_ARE_EQUAL(0ull, member.binding.generation);
+                    const auto snap = manager->TryGetSessionSnapshot(member.claim.sessionId);
+                    VERIFY_IS_TRUE(snap && snap->independent && snap->independent->presentation == Manager::Presentation::Unbound);
+                    VERIFY_ARE_EQUAL(1ull, snap->independent->generation);
+                }
+            };
+            VERIFY_ARE_EQUAL(E_INVALIDARG, manager->CommitIndependentLayout({}));
+            rejected(reserve(true));
+            auto changed = reserve();
+            testTime += 30000;
+            rejected(changed);
+            changed = reserve();
+            ++changed.back().expectedGeneration;
+            rejected(changed);
+            changed = reserve();
+            changed.back().staged.tabId = ::Microsoft::Console::Utils::CreateGuid();
+            rejected(changed);
+            changed = reserve();
+            const auto impostor = manager->CreateIndependentWindow(23);
+            changed.back().staged.window = impostor;
+            rejected(changed);
+            changed = reserve();
+            manager->InvalidateIndependentLayout(window, false);
+            rejected(changed);
+            auto group = reserve();
+            const auto revision = window->Revision();
+            VERIFY_FAILED(manager->CommitIndependentLayout(changed)); // Must not consume the fresh claims.
+            VERIFY_ARE_EQUAL(S_OK, manager->CommitIndependentLayout(group));
+            VERIFY_ARE_EQUAL(revision + 1, window->Revision());
+            for (const auto& member : group)
+            {
+                bool readOnly{};
+                VERIFY_ARE_EQUAL(2ull, member.binding.generation);
+                VERIFY_ARE_EQUAL(member.claim.contentId, manager->ResolveIndependentView(member.binding, readOnly).Id());
+                VERIFY_IS_FALSE(readOnly);
+            }
+            const auto old = group.front().binding;
+            VERIFY_ARE_EQUAL(S_OK, manager->DetachIndependent(old));
+            auto conflict = newTab(window);
+            conflict.tabId = group.back().staged.tabId;
+            Manager::LayoutClaim single{ {}, conflict, 3 };
+            VERIFY_ARE_EQUAL(S_OK, manager->ClaimIndependent(a, conflict, single.claim));
+            VERIFY_ARE_EQUAL(HRESULT_FROM_WIN32(ERROR_ALREADY_ASSIGNED), manager->CommitIndependentLayout(std::span{ &single, 1 }));
+            VERIFY_ARE_EQUAL(S_OK, manager->DetachIndependent(group.back().binding));
+            group = reserve();
+            VERIFY_ARE_EQUAL(S_OK, manager->CommitIndependentLayout(group));
+            VERIFY_IS_FALSE(manager->CloseIndependentView(old));
+            VERIFY_ARE_EQUAL(4ull, manager->IndependentViewGeneration(a));
+            VERIFY_ARE_EQUAL(4ull, manager->IndependentViewGeneration(b));
+            VERIFY_IS_TRUE(manager->CloseIndependentView(group.front().binding));
+            VERIFY_IS_TRUE(manager->CloseIndependentView(group.back().binding));
+        });
+        for (const auto& record : records)
+        {
+            VERIFY_IS_TRUE(record.released.wait(8000));
+        }
+        cleanup.release();
     }
 
     void HeadlessContentTests::OwnerBoundPeerSplit()

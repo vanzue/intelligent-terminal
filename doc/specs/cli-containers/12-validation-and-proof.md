@@ -2046,7 +2046,7 @@ changing B's binding or restarting either shell.
 
 ### U6 managed workspace
 
-[Hands-on steps](README.md#try-the-u6-workspace) ·
+[Current hands-on steps](README.md#try-the-u7-workspace) ·
 [Destination rules](03-layout.md#u6-workspace-destinations)
 
 The [driver](../../../src/cascadia/ut_app/HeadlessContent/Test-ColdBind.ps1)
@@ -2132,6 +2132,105 @@ binaries.
 | Layout and startup | `IndependentSplit.h` `e9e2f8b52`, `TerminalPage.cpp` `b1be38ac6` |
 | Workspace | `ColdBindWorkspace.h` `ad435124f`, `ColdBindBackground.h` `fe1ae5210`, `ColdBindHost.h` `f2b05349e`, `ColdBindManual.h` `ece6e2f07`, `ColdBindShellView.h` `cd2b07ece` |
 | Driver and observations | `ColdBindWorkspaceSmoke.ps1` `f15ff09c8`, `ColdBindConcurrentSmoke.ps1` `9bbe09aee`, `Test-ColdBind.ps1` `1288b048f`, `Test-HeadlessPreview.ps1` `4f0ba53f2` |
+
+### U7 whole-window recovery
+
+[Hands-on exercise](README.md#try-the-u7-workspace) ·
+[Capture, admission and fallback](03-layout.md#u7-whole-window-recovery)
+
+`-Workspace` now includes U7. The same owner must stay alive. This is
+reconstruction of GUI objects around live terminals, not a persisted layout,
+a console log replay, or recovery from owner failure. The normal build has
+no automatic group-restore entry point. The private registry operation and
+value model are also tested without any GUI or test-specific connection DLL.
+
+```powershell
+$probe = '.\src\cascadia\ut_app\HeadlessContent\Test-ColdBind.ps1'
+& $probe -WorkspaceSmoke -Repeat 3
+& $probe -PowerShellSmoke -SkipBuild
+& '.\src\cascadia\UnitTests_Control\Run-HeadlessConpty.ps1' -Owner
+```
+
+**Below the GUI.** [WorkspaceLayoutValues and OwnerWorkspaceCommit](../../../src/cascadia/ut_app/HeadlessContent/HeadlessContentTests.cpp)
+cover malformed postorder trees, duplicate identities, hidden or foreign
+focus, invalid and non-finite fractions, bounds, a missing member during
+resize, expired claims, duplicate destinations, a different incarnation of
+the same window number, revision changes, a stale final member and an
+occupied tab. A rejected group cannot advance the first member or window
+revision. Replaying an old group cannot withdraw replacement claims. A real
+pair commits in one revision, detaches and rebinds; an old close callback
+cannot stop the new binding.
+
+**Real UI and ConPTY.** The [workspace smoke driver](../../../src/cascadia/ut_app/HeadlessContent/ColdBindWorkspaceSmoke.ps1)
+uses fresh portable layouts and its own HWNDs. Its barriers carry no input
+payloads. `WorkspaceAdmission`, `WorkspaceResume` and `WorkspaceWindows`
+retain the earlier identity, capacity, focus and window-isolation checks.
+The remaining cases exercise the following interleavings:
+
+- `WorkspaceLayout`: resize the vertical divider through the installed
+  layout shortcut, choose the upper right pane, enter an unfinished Chinese
+  command and collapse the drawer. Close the window with all three live
+  shells. Before using any row action in the new window, require the same
+  line, actual right/below rectangles and a non-default width share within
+  0.012 of the original. Check all three process handles, fresh tab and
+  bindings, selected leaf and runspace counter 42. Detach one leaf before
+  the next close: this time the chooser must not reconstruct the tree.
+- `WorkspaceRestoreTabs`: start a second tab and return to the first with
+  one sibling hidden. Reopen twice without revealing the hidden or inactive
+  terminals in between. Require the correct tab indices, same PIDs and
+  generation 6, but only two engines across three controls for each leaf
+  whose middle view never painted. Reveal and activate separately; require
+  real measured first frames and focus. The deferred status itself is not a
+  presentation receipt.
+- `WorkspacePeerExit`: release a held PowerShell only after zero windows.
+  Its exit 37 invalidates the group. Require the exact completed result and
+  a still-unbound peer that can be opened at generation 4. No replacement
+  process may satisfy the test.
+- `WorkspaceRetry`: hold delivery, physically shrink the destination to
+  220 pixels in the driver's window coordinates, then release. Observe the
+  actual geometry refusal, enlarge and explicitly retry. The claim-only
+  failure must not consume a binding. Close another destination after both
+  visible frames are ready but before either control accepts input. Reopen
+  into the chooser with both processes intact and no pending transaction.
+- `WorkspaceRollback`: inject a failure in the isolated host after the
+  registry committed both bindings and the first control mounted. Require
+  a clean chooser, both original processes, and successful manual recovery
+  of both at generation 6, without replaying a launch or an input.
+
+**What the checks distinguish.** Publication is not presentation. In the
+cancel test, the smoke-only barrier stops after both real frame receipts;
+the controls are still excluded from hit testing and keyboard traversal.
+The actual drawer height is reserved before measurement. A visible receipt
+for one pane cannot stand in for a second pane or a deferred tab. In an early
+retry run the driver inspected the old size warning before its UIA request
+was consumed. It now waits for that button to disappear, without reinvoking
+it. A separate early invocation error did not identify the action. The
+driver now invokes the same enabled element it found and includes action,
+window and owner in failures, never retrying uncertain input.
+
+**ARM64 Debug result.** Three fresh layouts passed all 24 workspace cases.
+The nested tests measured 0.5502 before and after each reopen. For example,
+owner 85572 kept PowerShell PIDs 57124, 29344 and 47540, with focus on the
+second one. Every round exercised geometry refusal (689 → 220), explicit
+retry, cancellation before input, member exit, and a post-publication fault.
+The 11 separate U5 shell cases passed. No `pwsh.exe` child remained for
+those 35 owners. Another nine portable checks covered the two-window
+session surface, fixed splits and rollback, B9 lifetime and B7 focus/reflow,
+for 44 portable passes in total. All 224 TAEF executions passed (114 Control, 17 tab status,
+28 owner and value tests, 25 pane services, 20 parsing, 10 queue and 10
+native ConPTY), as did 33 separate COM callback checks. The normal
+`TerminalApp.dll` contained neither the workspace marker nor the test
+observation export. All five primary staged manual binaries matched the
+qualified build. These checks do not replace long-duration resource tests,
+physical keyboard/IME and monitor testing, or the existing release gates.
+
+| U7 component | Source blobs over the U6 snapshot |
+| --- | --- |
+| Registry | `ContentManager.h` `a191c9353`, `ContentManager.cpp` `466984790` |
+| Layout | `WorkspaceLayout.h` `904bedfc1`, `IndependentSplit.h` `fedef5578` |
+| Window and presentation | `ColdBindHost.h` `9d537b85f`, `ColdBindBackground.h` `53b39f7b7`, `ColdBindManual.h` `3b60b7f62`, `ColdBindRecovery.h` `ae35ff208` |
+| Registry and model tests | `HeadlessContentTests.cpp` `9c10738a0`, `Run-HeadlessConpty.ps1` `c741e6905` |
+| Portable evidence | `Test-ColdBind.ps1` `4d4378324`, `Test-HeadlessPreview.ps1` `e3601ac03`, `ColdBindConcurrentSmoke.ps1` `6f4fc6815`, `ColdBindWorkspaceSmoke.ps1` `ccd1132ab` |
 
 ### TS4b window and context reads
 

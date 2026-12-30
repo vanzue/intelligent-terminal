@@ -25,6 +25,7 @@ Abstract:
 #pragma once
 
 #include <mutex>
+#include <span>
 #include <string_view>
 #include <json/json.h>
 #include "ContentManager.g.h"
@@ -166,6 +167,17 @@ namespace winrt::TerminalApp::implementation
         HRESULT ClaimIndependent(const winrt::guid& sessionId, const IndependentTarget& target, IndependentClaim& claim) noexcept;
         HRESULT AbortIndependent(const IndependentClaim& claim) noexcept;
         HRESULT CommitIndependent(const IndependentClaim& claim, const IndependentTarget& staged, IndependentBinding& binding) noexcept;
+        // Restore a set of whole, new tabs in one window revision. Peers may
+        // share a new tab, never a leaf or a previously installed tab. All
+        // matching claims are consumed on either success or failure.
+        struct LayoutClaim
+        {
+            IndependentClaim claim;
+            IndependentTarget staged;
+            uint64_t expectedGeneration{};
+            IndependentBinding binding{};
+        };
+        HRESULT CommitIndependentLayout(std::span<LayoutClaim> group) noexcept;
         HRESULT DetachIndependent(const IndependentBinding& binding) noexcept;
         bool CloseIndependentView(const IndependentBinding& binding);
         // Internal only. The result describes the signal, not a permission to paint.

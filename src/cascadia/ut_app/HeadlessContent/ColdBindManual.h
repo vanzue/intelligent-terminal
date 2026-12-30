@@ -15,6 +15,7 @@ namespace winrt::TerminalApp::implementation
         {
             Starting,
             Opening,
+            Deferred, // Restored hidden or unselected leaf; not yet interactive.
             Presenting,
             Active,
             Detached,
@@ -59,7 +60,8 @@ namespace winrt::TerminalApp::implementation
         size_t source{};
         weak_ref<TerminalPage> sourcePage;
         uint64_t sourceGeneration{};
-        bool smoke{}, needsFocus{}, prepared{}, hiddenSinceFrame{};
+        bool smoke{}, needsFocus{}, prepared{}, hiddenSinceFrame{}, staging{}, stagedFrame{};
+        Windows::Foundation::Size preferred{};
         Microsoft::Terminal::Control::PanelMeasurement measured{};
         unsigned samples{};
         uint64_t expires{}, transitionDeadline{};
@@ -177,7 +179,9 @@ namespace winrt::TerminalApp::implementation
                    !page._mutatingTabCollections && !page._removing && !page._rearranging && !page._receivingContentTransfer;
         }
 
-        void attach(TerminalPage& page, const hstring& title = L"B8 · 输入练习", const hstring& automationId = L"B8Pad", const std::optional<IndependentSplit>& split = std::nullopt, std::function<void()> requestDetach = {}, const bool workspace = false)
+        // A group can stage all of its inert leaves before publishing any
+        // of them. Single placements use the same preparation and mounting.
+        void prepareLeaf(TerminalPage& page, const hstring& title, std::function<void()> requestDetach, guid tabId, bool minimum)
         {
             THROW_HR_IF(E_UNEXPECTED, host.binding.generation || host.view || host.trace.atlas.load() || !canAttach(page));
             host.hwnd = *page._hostingHwnd;
@@ -197,24 +201,35 @@ namespace winrt::TerminalApp::implementation
             host.leaf = make_self<Leaf>();
             host.leaf->title = title;
             host.leaf->requestDetach = std::move(requestDetach);
-            host.target = { witness, witness->Revision(), split ? split->tabId : guid{ ::Microsoft::Console::Utils::CreateGuid() }, host.leaf->id };
+            host.target = { witness, witness->Revision(), tabId, host.leaf->id };
+            preferred = { pixels.Width * 96.0f / dpi, pixels.Height * 96.0f / dpi };
+            if (minimum)
+            {
+                host.leaf->minimum = preferred;
+            }
+        }
+
+        void claimLeaf(const bool focused)
+        {
+            THROW_IF_FAILED(owner->ClaimIndependent(host.receipt.launch.sessionId, host.target, host.claim));
+            host.pane = std::make_shared<Pane>(*host.leaf, focused);
+            host.layoutId = host.pane->ContentId().value();
+        }
+
+        void attach(TerminalPage& page, const hstring& title = L"B8 · 输入练习", const hstring& automationId = L"B8Pad", const std::optional<IndependentSplit>& split = std::nullopt, std::function<void()> requestDetach = {}, const bool workspace = false)
+        {
+            prepareLeaf(page, title, std::move(requestDetach), split ? split->tabId : guid{ ::Microsoft::Console::Utils::CreateGuid() }, split || workspace);
             if (split)
             {
                 THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_RETRY), !split->Matches(page));
                 host.target.anchor = split->anchor;
             }
-            if (split || workspace)
-            {
-                host.leaf->minimum = { pixels.Width * 96.0f / dpi, pixels.Height * 96.0f / dpi };
-            }
-            THROW_IF_FAILED(owner->ClaimIndependent(host.receipt.launch.sessionId, host.target, host.claim));
-            host.pane = std::make_shared<Pane>(*host.leaf, true);
-            host.layoutId = host.pane->ContentId().value();
+            claimLeaf(true);
             auto staged = host.target;
             if (split)
             {
                 host.tab = page._GetFocusedTabImpl();
-                staged = split->Stage(page, host.tab, host.target, host.pane, host.leaf, flexible);
+                staged = split->Stage(page, host.tab, host.target, host.pane, host.leaf, host.trace.measurePanel);
             }
             else
             {
@@ -223,6 +238,16 @@ namespace winrt::TerminalApp::implementation
                 host.verifyTarget(page);
             }
             THROW_IF_FAILED(owner->CommitIndependent(host.claim, staged, host.binding));
+            mount(automationId, !split);
+            if (!split)
+            {
+                const auto index = page._GetTabIndex(*host.tab);
+                THROW_HR_IF(E_FAIL, !index || !page._SelectTab(*index));
+            }
+        }
+
+        void mount(const hstring& automationId, const bool observeFocus, std::shared_ptr<bool> committed = {})
+        {
             // Different records can both be at generation 2. A late callback
             // from the first must never validate against the second one.
             THROW_HR_IF(E_BOUNDS, ColdBindObservations.lastCookie == UINT64_MAX);
@@ -234,18 +259,24 @@ namespace winrt::TerminalApp::implementation
             prepared = true;
             host.view.IsTabStop(false);
             host.view.IsHitTestVisible(false);
-            if (!flexible)
+            if (!host.trace.measurePanel)
             {
-                host.view.Width(pixels.Width * 96.0 / dpi);
-                host.view.Height(pixels.Height * 96.0 / dpi);
+                host.view.Width(preferred.Width);
+                host.view.Height(preferred.Height);
             }
             host.view.OwningHwnd(reinterpret_cast<uint64_t>(host.hwnd));
             Automation::SetAutomationId(host.view, automationId);
-            if (flexible)
+            if (host.trace.measurePanel)
             {
-                Automation::SetName(host.view, title);
+                Automation::SetName(host.view, host.leaf->title);
             }
-            host.leaf->Mount(host.view, host.binding.generation, [weak = owner->get_weak(), binding = host.binding] {
+            host.leaf->Mount(host.view, host.binding.generation, [weak = owner->get_weak(), binding = host.binding, committed = std::move(committed)] {
+                // A disappearing staged destination is not a user request
+                // to kill a shell which has never been handed to it.
+                if (committed && !*committed)
+                {
+                    return;
+                }
                 if (const auto manager = weak.get())
                 {
                     manager->CloseIndependentView(binding);
@@ -253,7 +284,7 @@ namespace winrt::TerminalApp::implementation
             });
             phase = Phase::Presenting;
             transitionDeadline = GetTickCount64() + 15000;
-            if (!split)
+            if (observeFocus)
             {
                 host.tab->Focused([weak = weak_from_this(), generation = host.binding.generation] {
                     if (const auto self = weak.lock(); self && self->host.binding.generation == generation)
@@ -261,10 +292,6 @@ namespace winrt::TerminalApp::implementation
                         self->needsFocus = true;
                     }
                 });
-                // Layout and focus callbacks can reorder tabs. Select the
-                // installed tab by identity, never an assumed second slot.
-                const auto index = page._GetTabIndex(*host.tab);
-                THROW_HR_IF(E_FAIL, !index || !page._SelectTab(*index));
             }
         }
 
@@ -495,14 +522,24 @@ namespace winrt::TerminalApp::implementation
 
         void updatePresentation(TerminalPage& page, uint64_t now)
         {
+            stagedFrame = false;
             THROW_IF_FAILED(validate(host.trace.binding));
-            if (host.target.anchor && host.hidden())
+            if (host.hidden())
             {
                 // Hide is a layout change, not a detach. Keep the same Atlas
                 // engine and binding. A restored control must paint again.
                 hiddenSinceFrame = true;
                 needsFocus = false;
                 return;
+            }
+            if (phase == Phase::Deferred)
+            {
+                if (page._GetFocusedTabImpl() != host.tab || !host.view.IsLoaded())
+                {
+                    return;
+                }
+                phase = Phase::Presenting;
+                transitionDeadline = now + 15000;
             }
             if (std::exchange(hiddenSinceFrame, false))
             {
@@ -530,6 +567,7 @@ namespace winrt::TerminalApp::implementation
                 host.trace.layout = hr;
                 if (FAILED(hr))
                 {
+                    THROW_HR_IF(hr, staging);
                     note = fmt::format(L"调整尺寸失败 {:08X}，请重新打开", static_cast<unsigned>(hr));
                     detach(page);
                     return;
@@ -545,6 +583,7 @@ namespace winrt::TerminalApp::implementation
                 const auto failed = [](HRESULT hr) { return hr != E_PENDING && FAILED(hr); };
                 if (failed(t.layout) || failed(t.panel) || failed(t.presented) || failed(t.afterPanel) || now > transitionDeadline)
                 {
+                    THROW_HR_IF(E_FAIL, staging);
                     // Capture before detach clears the panel and leaves the
                     // visual tree. Report only layout/renderer facts, never text.
                     note = fmt::format(L"显示失败，请重试 · layout={:08X} panel={:08X} first={:08X} visible={:08X}",
@@ -568,11 +607,26 @@ namespace winrt::TerminalApp::implementation
                     }
                     return;
                 }
-                host.view.IsHitTestVisible(true);
-                host.view.IsTabStop(true);
-                phase = Phase::Active;
-                needsFocus = true;
+                if (staging)
+                {
+                    stagedFrame = true;
+                    return;
+                }
+                enableInput();
             }
+            focusIfNeeded(page);
+        }
+
+        void enableInput()
+        {
+            host.view.IsHitTestVisible(true);
+            host.view.IsTabStop(true);
+            phase = Phase::Active;
+            needsFocus = true;
+        }
+
+        void focusIfNeeded(TerminalPage& page)
+        {
             if (needsFocus && page._GetFocusedTabImpl() == host.tab && host.view.IsLoaded())
             {
                 needsFocus = false;
