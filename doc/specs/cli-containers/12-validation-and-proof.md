@@ -2382,3 +2382,103 @@ Repeat on a visible desktop; a successful TS5 GDI blit cannot qualify Atlas.
 | Capture and replica | `Capture.h` `2b9caac5c`, `Frame.h` `668ac1067`, `Replica.h` `ac82cd7ab` |
 | Test channel and client | `Channel.h` `94db093d2`, `Transport.h` `0e7cd5eb8`, `Viewer.cpp` `46cd79abb` |
 | Fixtures | `Run-ScreenReplica.ps1` `fe6f97343`, `HeadlessConptyClient.cpp` `05f737a99`, `ControlCoreTests.cpp` `5ef464cc3`, `ScreenReplicaTests.cpp` `1180360a5`, `Control.UnitTests.vcxproj` `836c3e96b` |
+
+### TS5b native Atlas viewer
+
+[Design](17-terminal-server.md#ts5b-native-atlas-viewer) ·
+[Demo](README.md#try-the-ts5-screen-replica)
+
+Run the [lab](../../../src/cascadia/UnitTests_Control/Run-ScreenReplica.ps1)
+from a native VS developer PowerShell 7. `-Atlas` builds the independent
+Debug viewer after the standard libraries. Omit it for the GDI control.
+
+```powershell
+$lab = '.\src\cascadia\UnitTests_Control\Run-ScreenReplica.ps1'
+& $lab -Atlas
+& $lab -Atlas -SkipBuild -Repeat 3
+& $lab -Atlas -SkipBuild -DemoSmoke -Repeat 3
+```
+
+The test-only channel distinguishes applying a model revision, submitting an
+Atlas frame and actually receiving `S_OK` on a viewer HWND. Raw `Present1`
+status is observed before any fallback. Offscreen render tests are **not**
+counted as visible frames. The [Debug observer](../../../src/renderer/atlas/FrameProbe.h)
+is scoped to one engine and thread for one synchronous frame. It reads only
+that swap chain, never the desktop. Release has no probe.
+
+**Pixel oracle.** [AtlasPixelParity](../../../src/cascadia/UnitTests_Control/ScreenReplicaTests.cpp)
+fully redraws the original `Terminal` through the native `Renderer` and
+`AtlasEngine`. The viewer instead projects the decoded rows into its local
+display buffer. Both use independent WARP D3D11 devices, Consolas 12 pt,
+96 DPI and grayscale antialiasing. Compare the full BGRA back buffers before
+submission, accounting for row pitch. Each raster must be nonuniform and
+must differ from the previous test step. Clearing selection must return the
+exact unselected raster. The full readback is a test oracle, never a display
+update or a benchmark payload.
+
+Four runs, 13 frames each: combining and wide clusters, a cursor over a wide
+character, hidden cursor, styled text, palette-only change, selection, clear
+selection, double-width line and padded wrap, alternate and primary screens,
+scroll, history and reflow. All **2,741,472 pixels** agreed (685,368 per
+run). This measures the tested profile, not every font or graphics adapter.
+The independent cell tests also check equal RGB values requiring different
+font weights, the damage mask after an old packet, zero text rows for cursor
+motion, and rejection of malformed trailer and weight data. The fixed header
+is now 77 bytes; runs are 19 bytes. The 3,803,981-byte maximum image travels
+both ways as a wire-only check, not a maximum-size GPU allocation.
+
+**Recovery and visibility.** In the [client](../../../src/cascadia/UnitTests_Control/ScreenReplica/AtlasSurface.h),
+inject a `DXGI_ERROR_DEVICE_REMOVED` result just before submission. Require
+`E_PENDING` from the real Atlas recovery path, a different D3D device while
+the old identity is still pinned, and a redraw at the same model revision.
+Offscreen, compare the recovered pixels byte for byte. In the window smoke
+case, require `S_OK` on the recovery submission. No physical adapter is reset.
+
+- The live ConPTY check drew 120 × 40 at 1,080 × 760, then 80 × 25 at
+  720 × 475 in a new process. The second viewer recovered the final screen
+  even after the owner closed its core. The host did not need its own renderer
+  engine to answer the application's cursor queries.
+- Three visible runs used six independent viewer HWNDs. All 33 Atlas
+  submissions returned `S_OK`, with no occlusions. Each first viewer skipped
+  four publications, repaired two gaps, recovered its device once, then
+  exited. In one run owner PID 17648 and application PID 45204 retained
+  session `f2685def-a6d3-4c23-9fa2-19e84b2b7665` as viewer 45952 (ticks 0–14)
+  gave way to 18364 (ticks 15–21). These checks use the viewer's own actions,
+  not desktop keyboard injection.
+- The previously occluded B7 `-Focus -Reflow` probe was also rerun on a
+  visible desktop. It reported `present=00000000`, eight focus reports, two
+  view retirements and the same application at cursor `(9,6)` in window 2.
+
+**Cost.** The Atlas run includes drawing and DXGI submission on WARP, unlike
+TS5a's apply-only timing. No per-frame readback in this benchmark. Four
+Debug runs of 120 updates per mode at 120 × 40 gave these ranges of per-run
+p95 times, in microseconds. The total starts at capture and ends with the
+viewer's acknowledgement, not with physical display scanout.
+
+| Update | Bytes/frame | Project rows | Wait for frame | Draw + submit | Total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cursor | 77 | 5–7 | 29,590–29,665 | 1,299–1,526 | 31,503–31,539 |
+| One row | 343 | 78–79 | 29,465–29,536 | 1,445–1,471 | 31,383–31,530 |
+| Force full on one row | 10,717 | 2,336–2,517 | 19,954–20,048 | 8,313–9,492 | 31,483–32,426 |
+| All rows | 10,717 | 2,390–2,468 | 19,522–19,677 | 8,330–9,534 | 31,055–31,748 |
+
+The single-row update saved 96.8% of the encoded payload and avoided
+rewriting 39 rows. The frame-latency wait dominated the round trip; the
+savings do not translate into a proportional frame-rate gain. These numbers
+are neither a hardware GPU throughput result nor an IPC selection criterion.
+
+**Integrated result (ARM64 Debug).** All 273 TAEF executions passed: 250
+regular and native regression checks, four sets of four isolated Atlas
+cases, three Atlas window runs and four GDI control cases. The separate
+COM callback suite passed 33 checks. The rebuilt B7 reflow/focus probe,
+two-window session smoke and all eleven U5 PowerShell scenarios passed.
+No `pwsh.exe` child remained for those eleven owners. Automated viewer
+layouts were reclaimed, separately from the manual GDI and Atlas layouts.
+
+| TS5b component | Source blobs over `116a96af0` |
+| --- | --- |
+| Screen sample and transactions | `Capture.h` `2d71d8005`, `Frame.h` `c48fb15bd`, `Replica.h` `0f4a0971e` |
+| Renderer observation | `AtlasEngine.r.cpp` `089b9ea02`, `FrameProbe.h` `aade40c01`, `renderer.hpp` `320c1b680` |
+| Native adapter and target | `AtlasDraw.h` `074f7a601`, `AtlasSurface.h` `d9613b1ba`, `AtlasViewer.vcxproj` `aee9003ef` |
+| Test channel and viewer | `Channel.h` `756ccb14d`, `Transport.h` `092c6ebc3`, `Viewer.cpp` `779f329d7` |
+| Oracles and driver | `ControlCoreTests.cpp` `bde4518cd`, `ScreenReplicaTests.cpp` `2c06eac8d`, `Run-ScreenReplica.ps1` `61fc30b97` |

@@ -2392,6 +2392,12 @@ namespace ControlUnitTests
         VERIFY_IS_TRUE(patch.base == 1 && patch.changed == 2);
         VERIFY_IS_TRUE(viewer.send(patch.bytes) == S::Result::Applied && reference.apply(patch.bytes) == S::Result::Applied);
         VERIFY_IS_TRUE(viewer.equals(reference) && reference.current() == source.current());
+        if (viewer.atlas().enabled)
+        {
+            const auto rendered = viewer.atlas();
+            VERIFY_IS_TRUE(rendered.frames == 2 && rendered.revision == patch.revision && rendered.projectedRows == 2);
+            VERIFY_IS_TRUE(rendered.width == 120 * rendered.cellWidth && rendered.height == 40 * rendered.cellHeight);
+        }
         VERIFY_IS_TRUE(viewer.stop());
 
         // No viewer exists during resize. Reuse the real B4 application
@@ -2432,6 +2438,13 @@ namespace ControlUnitTests
         core->Close();
         cleanup.release();
         VERIFY_IS_TRUE(replacement.send({}, ScreenLab::Request::Repaint) == S::Result::Applied && replacement.equals(restored));
+        if (replacement.atlas().enabled)
+        {
+            const auto rendered = replacement.atlas();
+            VERIFY_IS_TRUE(rendered.frames == 3 && rendered.revision == restored.revision() && rendered.recoveries == 1);
+            VERIFY_IS_TRUE(rendered.width == 80 * rendered.cellWidth && rendered.height == 25 * rendered.cellHeight);
+            Log::Comment(fmt::format(L"TS5b Atlas live {}x{} -> {}x{} recovered={} present={:08X}", viewer.atlas().width, viewer.atlas().height, rendered.width, rendered.height, rendered.recoveries, static_cast<unsigned>(rendered.submission)).c_str());
+        }
         VERIFY_IS_TRUE(replacement.stop());
         Log::Comment(fmt::format(L"TS5 live owner={} app={} viewers={}/{} session={} bytes={}/{} reflow=120x40->80x25 cursor=9,6 final=END-42", GetCurrentProcessId(), GetProcessId(root.get()), viewer.pid(), replacement.pid(), winrt::to_hstring(id).c_str(), first.bytes.size(), patch.bytes.size()).c_str());
     }
@@ -2504,6 +2517,11 @@ namespace ControlUnitTests
                     {
                         const auto status = viewer.send(packet.bytes, ScreenLab::Request::Present);
                         THROW_HR_IF(E_FAIL, status == S::Result::Invalid || status == S::Result::OtherStream);
+                        if (smoke && viewer.atlas().enabled && viewer.atlas().occluded >= 10 && !viewer.atlas().visible)
+                        {
+                            Log::Comment(L"TS5b Atlas visible check blocked: Present1=087A0001 (DXGI_STATUS_OCCLUDED)");
+                            THROW_HR(E_FAIL);
+                        }
                         repair = status == S::Result::NeedSnapshot;
                         gaps += repair;
                         dropped += status == S::Result::Late;
@@ -2527,6 +2545,17 @@ namespace ControlUnitTests
                 }
             }
             const auto replace = viewer.replacementRequested();
+            const auto atlas = viewer.atlas();
+            if (atlas.enabled)
+            {
+                Log::Comment(fmt::format(L"TS5b Atlas HWND viewer={} pixels={}x{} frames={} visible={} occluded={} rebuilds={} present={:08X}", viewer.pid(), atlas.width, atlas.height, atlas.frames, atlas.visible, atlas.occluded, atlas.recoveries, static_cast<unsigned>(atlas.submission)).c_str());
+                if (smoke)
+                {
+                    VERIFY_IS_TRUE(atlas.visible >= 4 && atlas.submission == S_OK && atlas.revision == publisher.revision());
+                    VERIFY_ARE_EQUAL(generation == 2 ? 1u : 0u, atlas.recoveries);
+                    VERIFY_IS_TRUE(!atlas.recoveries || atlas.recoverySubmission == S_OK);
+                }
+            }
             Log::Comment(fmt::format(L"TS5 demo owner={} app={} viewer={} session={} binding={} ticks={}->{} revisions={} skipped={} repairs={}", GetCurrentProcessId(), GetProcessId(root.get()), viewer.pid(), winrt::to_hstring(id).c_str(), generation, firstTick, tick, publisher.revision(), dropped, gaps).c_str());
             if (smoke)
             {

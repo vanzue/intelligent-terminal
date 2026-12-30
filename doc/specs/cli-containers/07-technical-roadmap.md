@@ -41,9 +41,11 @@ routes pane commands through those same snapshot providers.
 page selection, UI dispatch and bounded subscriber delivery. COM no longer
 traverses the GUI. [TS5a](17-terminal-server.md#ts5a-a-cross-process-screen-replica)
 tests full and incremental visible grids in a replaceable diagnostic process.
-TS5 still needs production renderer parity, device loss and a measured choice
-of transport before TS6. A separate executable is neither required for M1
-nor a substitute for the M2/M3 gates.
+[TS5b](17-terminal-server.md#ts5b-native-atlas-viewer) renders the replica
+with native Atlas, compares text frames pixel for pixel, and exercises local
+device recovery. A complete GUI, sustained contention and a measured choice
+of transport remain open before TS6. A separate executable is neither required
+for M1 nor a substitute for the M2/M3 gates.
 
 ## M0 — Architecture and feasibility
 

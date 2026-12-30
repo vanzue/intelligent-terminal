@@ -13,7 +13,8 @@ The content owner and the pane adapter share a [read-only process snapshot](#ts2
 The server is not a separate process. B9 demonstrates a living `WindowsTerminal.exe`
 with zero windows, not a surviving server after that process exits.
 [TS5a](#ts5a-a-cross-process-screen-replica) replaces a test viewer across a
-real process boundary while its test owner remains alive. The
+real process boundary while its test owner remains alive. [TS5b](#ts5b-native-atlas-viewer)
+adds native Atlas in the independent viewer, not another parser. The
 [existing release gates](12-validation-and-proof.md#evidence-required-to-advance)
 still apply. TS numbers distinguish this work from the S1–S10 scenarios.
 
@@ -460,9 +461,61 @@ itself: the demo owner decides whether to replace the viewer or end the test.
 The generation values in this fixture are controlled by the test owner, not
 new public binding handles.
 
-**Still open.** The GDI diagnostic surface is not Atlas. Recreating a DIB
-from retained rows does not test DXGI device removal, GPU recovery, font
-fallback parity, graphics, IME or physical input. TS5 must still measure
-lock time and contention under sustained real workloads, test a production
-renderer client and compare transport choices before deciding whether to
-move any owner into `TerminalServer.exe`.
+The GDI control remains available. Recreating its DIB is not evidence of
+Atlas rendering or of DXGI device recovery.
+
+### TS5b: native Atlas viewer
+
+[Try the viewer](README.md#try-the-ts5-screen-replica) ·
+[Pixel oracle and measurements](12-validation-and-proof.md#ts5b-native-atlas-viewer)
+
+The same owner now has two read-only display options. The [Atlas target](../../../src/cascadia/UnitTests_Control/ScreenReplica/AtlasViewer.vcxproj)
+links the production renderer, Atlas, buffer and types libraries. It does not
+link Terminal Core, `TerminalConnection` or XAML. The surrounding diagnostic
+banner is Win32; the terminal pixels come from the Atlas D3D11 backend on its
+own child HWND. This is not a transfer of the owner's swap chain.
+
+```text
+Terminal + ControlCore  →  sample  →  numbered packet
+                                            ↓
+                           validated client Replica
+                                            ↓
+                      viewport-only TextBuffer + IRenderData
+                                            ↓
+                    Renderer → AtlasEngine → local DXGI swap chain
+```
+
+**The display cache is not a session.** [AtlasSurface](../../../src/cascadia/UnitTests_Control/ScreenReplica/AtlasSurface.h)
+implements the renderer's existing `IRenderData` contract. Its local buffer
+contains only the visible rows. It has no scrollback, VT processor, execution
+identity, reader, input writer or command handling. Its coordinates start at
+zero. The adapter subtracts the visible top from the absolute cursor row and
+hides an offscreen cursor. It preserves the owner's cell widths, wrapping,
+line rendition and selection. The renderer still derives the cursor's glyph
+width from the buffer; overwrite mode affects cursor height instead.
+
+**Preserve rendering decisions.** The private TS5b packet adds the effective
+default foreground and background and a per-run bold decision. A brightened
+indexed foreground and an intense RGB foreground can resolve to the same
+color but use different font faces. Translating both to RGB first and then
+asking the renderer to choose the weight loses that distinction. Similarly,
+reverse video, faint, concealment and the blink phase already contributed to
+the transmitted colors and must not be applied twice. A TS5a packet is not
+silently interpreted as TS5b. This change does not touch the WT Protocol.
+
+**Damage and recovery.** The replica records the row indices from the last
+successful transaction only. A cursor-only change writes no rows to the
+renderer cache. A new binding, keyframe, geometry change or skipped display
+revision rebuilds all rows. A packet gap needs an owner refresh. In contrast,
+loss of a local D3D device needs a local redraw of retained rows, not a new
+packet, binding or terminal. F5 exercises the `DXGI_ERROR_DEVICE_REMOVED`
+handling path with a Debug-only, per-engine, single-frame probe. R actually
+exits the viewer process and requires a new generation and full image.
+
+**Limits.** This is a single-threaded, fixed-font, opaque diagnostic viewer.
+It does not replace the normal XAML render loop. The tests use deterministic
+cursor visibility and do not establish physical input, IME, accessibility,
+font-setting changes, transparent surfaces, soft fonts or graphics support.
+Tests of physical device loss, real cross-monitor DPI, sustained workloads
+and multi-view resource usage remain open. Do not select an IPC mechanism
+or move the registration to `TerminalServer.exe` on this evidence alone.

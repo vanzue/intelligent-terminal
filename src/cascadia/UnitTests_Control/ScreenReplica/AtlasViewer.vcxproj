@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- TS5b: opt-in Debug client, built after Control_UnitTests. No Terminal
+     Core, terminal connection, XAML or WT Protocol implementation. -->
+<Project DefaultTargets="Build" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{7DE114FC-B350-48BC-879A-26E2CE7A7476}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <ProjectName>ScreenReplicaAtlas</ProjectName>
+    <TargetName>AtlasViewer</TargetName>
+    <ConfigurationType>Application</ConfigurationType>
+    <OpenConsoleUniversalApp>false</OpenConsoleUniversalApp>
+  </PropertyGroup>
+  <Import Project="$(SolutionDir)src\common.build.pre.props" />
+  <Import Project="$(SolutionDir)src\common.nugetversions.props" />
+  <PropertyGroup>
+    <OutDir>$(OpenConsoleCommonOutDir)ScreenReplicaAtlas\</OutDir>
+    <OutputPath>$(OutDir)</OutputPath>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <PreprocessorDefinitions>WT_TEST_SCREEN_REPLICA;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+    <Link>
+      <SubSystem>Console</SubSystem>
+      <AdditionalDependencies>$(OpenConsoleCommonOutDir)ConRenderAtlas.lib;$(OpenConsoleCommonOutDir)ConRenderBase.lib;$(OpenConsoleCommonOutDir)ConBufferOut.lib;$(OpenConsoleCommonOutDir)ConTypes.lib;dwrite.lib;d2d1.lib;d3d11.lib;dxgi.lib;windowscodecs.lib;user32.lib;gdi32.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="Viewer.cpp" />
+    <ClInclude Include="AtlasDraw.h" />
+    <ClInclude Include="AtlasSurface.h" />
+    <ClInclude Include="Channel.h" />
+  </ItemGroup>
+  <Import Project="$(SolutionDir)src\common.build.post.props" />
+  <Import Project="$(SolutionDir)src\common.nugetversions.targets" />
+</Project>

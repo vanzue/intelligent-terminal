@@ -6,6 +6,9 @@
 #include "../TerminalCore/Screen/Replica.h"
 #include "../../renderer/base/renderer.hpp"
 #include "ScreenReplica/Transport.h"
+#ifdef _DEBUG
+#include "ScreenReplica/AtlasDraw.h"
+#endif
 #include <psapi.h>
 
 using namespace WEX::TestExecution;
@@ -89,7 +92,7 @@ namespace ControlUnitTests
                     }
                     const auto& run = row.runs[style];
                     if (row.glyph(x) != glyph || run.foreground != fg || run.background != bg || run.underline != settings.GetAttributeUnderlineColor(attr) ||
-                        run.attributes != static_cast<uint16_t>(attr.GetCharacterAttributes()) || run.hyperlink != attr.GetHyperlinkId())
+                        run.attributes != static_cast<uint16_t>(attr.GetCharacterAttributes()) || run.hyperlink != attr.GetHyperlinkId() || run.bold != attr.IsBold(v.intenseIsBold))
                     {
                         return false;
                     }
@@ -105,6 +108,7 @@ namespace ControlUnitTests
         TEST_METHOD(ClustersAndRenditions);
         TEST_METHOD(ClusterBoundariesThroughEdits);
         TEST_METHOD(CursorPaletteAndSelection);
+        TEST_METHOD(ResolvedWeightAndDamage);
         TEST_METHOD(ScrolledViewAndAlternate);
         TEST_METHOD(ReflowRequiresSnapshot);
         TEST_METHOD(RepairAfterLoss);
@@ -116,6 +120,9 @@ namespace ControlUnitTests
         TEST_METHOD(SynchronizedAndUnsupported);
         TEST_METHOD(ScreenStreamTransport);
         TEST_METHOD(ScreenStreamCost);
+#ifdef _DEBUG
+        TEST_METHOD(AtlasPixelParity);
+#endif
     };
 
     void ScreenReplicaTests::ClustersAndRenditions()
@@ -203,6 +210,35 @@ namespace ControlUnitTests
             grid.terminal.ClearSelection();
         }
         send(2);
+    }
+
+    void ScreenReplicaTests::ResolvedWeightAndDamage()
+    {
+        Grid grid;
+        {
+            const auto lock = grid.terminal.LockForWriting();
+            auto& settings = grid.terminal.GetRenderSettings();
+            settings.SetRenderMode(Microsoft::Console::Render::RenderSettings::Mode::IntenseIsBold, false);
+            settings.SetColorTableEntry(9, RGB(1, 2, 3));
+        }
+        // Intense index 1 can brighten to index 9. Intense truecolor instead
+        // selects the bold face. The two effective colors alone cannot tell us.
+        grid.write(L"\x1b[1;31mA\x1b[38;2;1;2;3mB\x1b[m");
+        Publisher publisher{ testStream };
+        Replica replica{ testStream };
+        const auto first = publisher.next(grid.sample());
+        VERIFY_IS_TRUE(replica.apply(first.bytes) == Result::Applied && replica.changedRows().count() == 4);
+        const auto& runs = replica.current().lines.front().runs;
+        VERIFY_IS_TRUE(runs.size() >= 2 && runs[0].foreground == runs[1].foreground && !runs[0].bold && runs[1].bold);
+        grid.write(L"\x1b[3;1HC");
+        VERIFY_IS_TRUE(replica.apply(publisher.next(grid.sample()).bytes) == Result::Applied);
+        VERIFY_IS_TRUE(replica.changedRows().count() == 1 && replica.changedRows()[2]);
+        VERIFY_IS_TRUE(replica.apply(first.bytes) == Result::Late && replica.changedRows()[2]);
+        grid.write(L"\x1b[2;1H");
+        VERIFY_IS_TRUE(replica.apply(publisher.next(grid.sample()).bytes) == Result::Applied && replica.changedRows().none());
+        auto invalid = grid.sample();
+        invalid.lines.front().ends = { 1, 1, 1, 4, 5, 6, 7, 8, 9, 10, 11, 12 };
+        VERIFY_IS_FALSE(invalid.valid()); // A single cluster cannot consume three columns.
     }
 
     void ScreenReplicaTests::ScrolledViewAndAlternate()
@@ -318,28 +354,31 @@ namespace ControlUnitTests
         Replica replica{ testStream };
         const auto first = publisher.next(grid.sample());
         VERIFY_IS_TRUE(replica.apply(first.bytes) == Result::Applied);
-        // TS5a fixed header: 69 bytes. An empty line with one style run
-        // has an 11-byte prefix, no text or offsets and one 18-byte run.
+        // TS5b: default colors add eight header bytes, and the resolved
+        // weight adds one byte to each style run.
+        constexpr size_t header = 77, emptyLine = 11 + 19;
         const auto refresh = publisher.next(grid.sample(), true);
-        VERIFY_ARE_EQUAL(69u + 2u * 29u, refresh.bytes.size());
+        VERIFY_ARE_EQUAL(header + 2 * emptyLine, refresh.bytes.size());
         const auto rejects = [&](const size_t offset, const uint8_t value) {
             auto packet = refresh.bytes;
             packet.at(offset) = value;
             return replica.apply(packet) == Result::Invalid && replica.snapshot() == first.bytes && !replica.needsSnapshot();
         };
+        VERIFY_IS_TRUE(rejects(3, 'a')); // Never decode a TS5a packet as TS5b.
         VERIFY_IS_TRUE(rejects(44, 0)); // Zero columns.
-        VERIFY_IS_TRUE(rejects(67, 1)); // Incomplete full frame.
-        VERIFY_IS_TRUE(rejects(69 + 2, 0x80)); // Unknown row flag.
-        VERIFY_IS_TRUE(rejects(69 + 5, 5)); // Selection past the line end.
-        VERIFY_IS_TRUE(rejects(69 + 11, 0)); // Empty style run.
-        VERIFY_IS_TRUE(rejects(69 + 29, 0)); // Duplicate row index.
+        VERIFY_IS_TRUE(rejects(header - 2, 1)); // Incomplete full frame.
+        VERIFY_IS_TRUE(rejects(header + 2, 0x80)); // Unknown row flag.
+        VERIFY_IS_TRUE(rejects(header + 5, 5)); // Selection past the line end.
+        VERIFY_IS_TRUE(rejects(header + 11, 0)); // Empty style run.
+        VERIFY_IS_TRUE(rejects(header + emptyLine - 1, 2)); // Invalid font flag.
+        VERIFY_IS_TRUE(rejects(header + emptyLine, 0)); // Duplicate row index.
         VERIFY_IS_TRUE(replica.apply(Bytes(MaxBytes + 1)) == Result::Invalid);
         grid.write(L"\u4e2d");
         auto wide = publisher.next(grid.sample(), true);
         VERIFY_IS_TRUE(replica.apply(wide.bytes) == Result::Applied);
         const auto saved = replica.snapshot();
         wide = publisher.next(grid.sample(), true);
-        wide.bytes.at(69 + 11 + 6) = 0; // First cell of the CJK row would be a trailer.
+        wide.bytes.at(header + 11 + 6) = 0; // First cell of the CJK row would be a trailer.
         VERIFY_IS_TRUE(replica.apply(wide.bytes) == Result::Invalid && replica.snapshot() == saved);
     }
 
@@ -464,9 +503,17 @@ namespace ControlUnitTests
         Replica reference{ testStream };
         Transport viewer{ directory, testStream };
         const auto verify = [&](const Packet& packet, const Result outcome) {
+            const auto previous = viewer.atlas();
             VERIFY_IS_TRUE(reference.apply(packet.bytes) == outcome);
             VERIFY_IS_TRUE(viewer.send(packet.bytes) == outcome);
             VERIFY_IS_TRUE(viewer.equals(reference));
+            if (previous.enabled)
+            {
+                const auto rendered = viewer.atlas();
+                VERIFY_ARE_EQUAL(previous.frames + (outcome == Result::Applied ? 1u : 0u), rendered.frames);
+                VERIFY_ARE_EQUAL(reference.revision(), rendered.revision);
+                VERIFY_ARE_EQUAL(reference.changedRows().count(), static_cast<size_t>(rendered.projectedRows));
+            }
             if (outcome == Result::Applied)
             {
                 VERIFY_IS_TRUE(reference.current() == publisher.current() && matches(grid.terminal, reference.current()));
@@ -539,10 +586,129 @@ namespace ControlUnitTests
         const auto largest = newBinding.next(largestTextFrame());
         VERIFY_IS_TRUE(!largest.base && largest.bytes.size() < MaxBytes);
         VERIFY_IS_TRUE(fresh.apply(largest.bytes) == Result::Applied && fresh.current() == newBinding.current());
-        VERIFY_IS_TRUE(next.send(largest.bytes) == Result::Applied && next.equals(fresh));
+        VERIFY_IS_TRUE(next.send(largest.bytes, Request::VerifyWire) == Result::Applied && next.equals(fresh));
         VERIFY_IS_TRUE(next.stop());
         WEX::Logging::Log::Comment(fmt::format(L"TS5 transport owner={} viewers={}/{} full={} cursor={} gap={} repair={} selection={} max={} raster=2 displaced=127", GetCurrentProcessId(), viewer.pid(), next.pid(), first.bytes.size(), cursor.bytes.size(), gap.revision, repair.revision, selection.bytes.size(), largest.bytes.size()).c_str());
     }
+
+#ifdef _DEBUG
+    void ScreenReplicaTests::AtlasPixelParity()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:1:00")
+        END_TEST_METHOD_PROPERTIES()
+        namespace Render = Microsoft::Console::Render;
+        const auto directory = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(wil::GetModuleInstanceHandle()) }.parent_path();
+        ScreenLab::Transport viewer{ directory, testStream };
+        VERIFY_IS_TRUE(viewer.atlas().enabled != 0);
+        Publisher publisher{ testStream };
+        const wil::unique_hmodule composition{ LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        THROW_LAST_ERROR_IF(!composition);
+        Grid grid{ { 40, 8 } };
+        Render::AtlasEngine engine;
+        Render::ScreenReplicaDraw oracle;
+        FontInfo font{ L"Consolas", 0, FW_NORMAL, { 0, 16 }, CP_UTF8 };
+        const auto cell = Render::ScreenReplicaDraw::Configure(engine, nullptr, font);
+        {
+            const auto lock = grid.terminal.LockForWriting();
+            grid.terminal.SetFontInfo(font);
+            auto& settings = grid.terminal.GetRenderSettings();
+            settings.SetColorAlias(ColorAlias::DefaultForeground, TextColor::DEFAULT_FOREGROUND, RGB(219, 226, 249));
+            settings.SetColorAlias(ColorAlias::DefaultBackground, TextColor::DEFAULT_BACKGROUND, RGB(11, 27, 43));
+            settings.SetColorTableEntry(TextColor::SELECTION_BACKGROUND, RGB(215, 171, 65));
+            grid.renderer->AddRenderEngine(&engine);
+        }
+        const auto detach = wil::scope_exit([&]() {
+            const auto lock = grid.terminal.LockForWriting();
+            grid.renderer->RemoveRenderEngine(&engine);
+        });
+        size_t cases{}, pixels{};
+        std::vector<uint32_t> previous;
+        // One path paints the original live Terminal with all rows invalidated.
+        // The other only sees packets, reuses unchanged rows and owns a separate
+        // D3D device. Compare the two back buffers before DXGI presentation.
+        const auto compare = [&](const wchar_t* step, const bool snapshot = false) {
+            const auto packet = publisher.next(grid.sample());
+            const auto& view = publisher.current().view;
+            VERIFY_IS_TRUE(!packet.bytes.empty() && (packet.base == 0) == snapshot);
+            VERIFY_IS_TRUE(viewer.send(packet.bytes) == Result::Applied);
+            const auto remote = viewer.atlas();
+            VERIFY_IS_TRUE(remote.revision == packet.revision && remote.projectedRows == packet.changed);
+            VERIFY_IS_TRUE(remote.cellWidth == static_cast<unsigned>(cell.width) && remote.cellHeight == static_cast<unsigned>(cell.height));
+            {
+                const auto lock = grid.terminal.LockForWriting();
+                THROW_IF_FAILED(engine.SetWindowSize({ view.columns * cell.width, view.rows * cell.height }));
+                grid.renderer->TriggerRedrawAll();
+            }
+            engine.WaitUntilCanRender();
+            VERIFY_ARE_EQUAL(S_OK, oracle.Paint(*grid.renderer, engine, true));
+            const auto actual = viewer.pixels();
+            VERIFY_ARE_EQUAL(oracle.pixels.size(), actual.size());
+            VERIFY_IS_TRUE(!actual.empty() && std::ranges::any_of(actual, [&](auto pixel) { return pixel != actual.front(); }));
+            VERIFY_IS_TRUE(previous != actual); // Two identical stale rasters cannot pass.
+            previous = actual;
+            const auto [expected, got] = std::ranges::mismatch(oracle.pixels, actual);
+            if (expected != oracle.pixels.end())
+            {
+                const auto index = static_cast<size_t>(expected - oracle.pixels.begin());
+                WEX::Logging::Log::Error(fmt::format(L"TS5b {} pixel ({},{}) expected={:08X} got={:08X}", step, index % remote.width, index / remote.width, *expected, *got).c_str());
+                VERIFY_FAIL(L"Atlas replica changed a pixel");
+            }
+            ++cases;
+            pixels += actual.size();
+            WEX::Logging::Log::Comment(fmt::format(L"TS5b identical step={} revision={} changed={} pixels={}x{}", step, packet.revision, packet.changed, remote.width, remote.height).c_str());
+        };
+        grid.write(L"\x1b[HAtlas ABxyE   e\u0301\u4e2d\u6587 \U0001f680\r\n\x1b[1;31mindex\x1b[38;2;11;175;47mRGB\x1b[m");
+        compare(L"clusters", true);
+        grid.write(L"\x1b[1;17H\x1b[2 q");
+        compare(L"wide-cursor");
+        grid.write(L"\x1b[?25l");
+        compare(L"hidden-cursor");
+        grid.write(L"\x1b[3;1H\x1b[2;3;4;38;2;55;178;220mA\x1b[m\x1b[7mReverse\x1b[m \x1b[9mstrike\x1b[m");
+        compare(L"styles");
+        {
+            const auto lock = grid.terminal.LockForWriting();
+            grid.terminal.GetRenderSettings().SetColorTableEntry(9, RGB(111, 170, 231));
+        }
+        compare(L"palette");
+        const auto unselected = oracle.pixels;
+        {
+            const auto lock = grid.terminal.LockForWriting();
+            grid.terminal.SelectNewRegion({ 2, 0 }, { 5, 2 });
+        }
+        compare(L"selection");
+        {
+            const auto lock = grid.terminal.LockForWriting();
+            grid.terminal.ClearSelection();
+        }
+        compare(L"clear-selection");
+        VERIFY_IS_TRUE(unselected == oracle.pixels);
+        grid.write(L"\x1b[4;1H\x1b#6Double\x1b[5;40H\u4e2d\u6587");
+        compare(L"wide-wrap");
+        grid.write(L"\x1b[?1049h\x1b[HAlternate screen\x1b[?25h");
+        compare(L"alternate", true);
+        grid.write(L"\x1b[?1049l");
+        compare(L"primary", true);
+        grid.write(L"\x1b[8;1H1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n7\r\n8\r\n9");
+        compare(L"scroll");
+        {
+            const auto lock = grid.terminal.LockForWriting();
+            grid.terminal.UserScrollViewport(0);
+        }
+        compare(L"history");
+        {
+            const auto lock = grid.terminal.LockForWriting();
+            VERIFY_ARE_EQUAL(S_OK, grid.terminal.UserResize({ 28, 6 }));
+        }
+        compare(L"resize", true);
+        VERIFY_IS_TRUE(viewer.send({}, ScreenLab::Request::Repaint) == Result::Applied);
+        VERIFY_IS_TRUE(viewer.atlas().recoveries == 1 && viewer.pixels() == oracle.pixels);
+        VERIFY_IS_TRUE(viewer.stop());
+        WEX::Logging::Log::Comment(fmt::format(L"TS5b parity cases={} compared={} different=0 recoveries={} viewer={}", cases, pixels, viewer.atlas().recoveries, viewer.pid()).c_str());
+    }
+#endif
 
     namespace
     {
@@ -580,7 +746,7 @@ namespace ControlUnitTests
         BEGIN_TEST_METHOD_PROPERTIES()
             TEST_METHOD_PROPERTY(L"Ignore", L"true")
             TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
-            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:1:00")
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:2:00")
         END_TEST_METHOD_PROPERTIES()
         using Clock = std::chrono::steady_clock;
         const auto nanos = [](auto duration) { return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count(); };
@@ -601,7 +767,8 @@ namespace ControlUnitTests
         VERIFY_IS_TRUE(viewer.send(initial.bytes) == Result::Applied);
         for (const std::wstring_view mode : { L"cursor", L"sparse", L"forced", L"dense" })
         {
-            Timings capture, encode, apply, roundtrip;
+            Timings capture, encode, apply, roundtrip, projection, wait, render;
+            const auto before = viewer.atlas();
             size_t bytes{}, changed{};
             const auto ownerStart = usage(GetCurrentProcess());
             const auto viewerStart = usage(viewer.process());
@@ -631,6 +798,13 @@ namespace ControlUnitTests
                 encode.ns[i] = nanos(encoded - captured);
                 apply.ns[i] = viewer.applyNs();
                 roundtrip.ns[i] = nanos(consumed - begin);
+                if (const auto atlas = viewer.atlas(); atlas.enabled)
+                {
+                    THROW_HR_IF(E_FAIL, atlas.revision != frame.revision || atlas.projectedRows != frame.changed);
+                    projection.ns[i] = atlas.projectionNs;
+                    wait.ns[i] = atlas.waitNs;
+                    render.ns[i] = atlas.renderNs;
+                }
                 bytes += frame.bytes.size();
                 changed += frame.changed;
             }
@@ -659,6 +833,11 @@ namespace ControlUnitTests
                                             ownerEnd.privateBytes / 1024,
                                             viewerEnd.privateBytes / 1024);
             WEX::Logging::Log::Comment(report.c_str());
+            if (const auto atlas = viewer.atlas(); atlas.enabled)
+            {
+                VERIFY_ARE_EQUAL(count, static_cast<size_t>(atlas.frames - before.frames));
+                WEX::Logging::Log::Comment(fmt::format(L"TS5b WARP mode={} frames={} p95_us[project,wait,draw+submit]={},{},{} occluded={}", mode, count, projection.p95us(), wait.p95us(), render.p95us(), atlas.occluded - before.occluded).c_str());
+            }
         }
         VERIFY_IS_TRUE(viewer.stop());
     }

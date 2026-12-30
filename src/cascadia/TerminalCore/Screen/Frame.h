@@ -33,7 +33,9 @@ namespace Microsoft::Terminal::ScreenSync
         uint16_t x{}, y{}; // Buffer coordinates, including when scrolled away.
         uint32_t color{};
         uint8_t shape{}, height{};
-        bool visible{}, blinking{}, doubleWidth{};
+        // Cursor::IsDouble changes the height in overwrite mode. The glyph
+        // under the cursor, not this bit, determines its width.
+        bool visible{}, blinking{}, doubleSize{};
         bool operator==(const Cursor&) const = default;
     };
 
@@ -41,7 +43,7 @@ namespace Microsoft::Terminal::ScreenSync
     {
         uint16_t columns{}, rows{}, top{}, bufferHeight{};
         bool alternate{}, intenseIsBold{};
-        uint32_t selectionColor{};
+        uint32_t selectionColor{}, defaultForeground{}, defaultBackground{};
         Cursor cursor;
         bool operator==(const View&) const = default;
 
@@ -64,6 +66,7 @@ namespace Microsoft::Terminal::ScreenSync
     {
         uint16_t end{}, attributes{}, hyperlink{};
         uint32_t foreground{}, background{}, underline{};
+        bool bold{}; // Depends on the original color kind, not just resolved RGB.
         bool operator==(const Run&) const = default;
     };
 
@@ -98,6 +101,14 @@ namespace Microsoft::Terminal::ScreenSync
             if (!ends.empty() && (!ends.front() || ends.back() != text.size() || !std::ranges::is_sorted(ends)))
             {
                 return false;
+            }
+            // An empty slice is one trailing cell, never a third column.
+            for (size_t x = 2; x < ends.size(); ++x)
+            {
+                if (ends[x] == ends[x - 2])
+                {
+                    return false;
+                }
             }
             size_t previous{};
             for (const auto& run : runs)

@@ -31,7 +31,8 @@ namespace ControlUnitTests::ScreenLab
             wil::unique_handle parent;
             THROW_IF_WIN32_BOOL_FALSE(DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), parent.put(), SYNCHRONIZE, TRUE, 0));
             HANDLE handles[]{ mapping.get(), _request.get(), _response.get(), _stop.get(), parent.get() };
-            const auto executable = directory / L"ScreenViewer.exe";
+            const auto atlas = std::filesystem::is_regular_file(directory / L"AtlasViewer.exe");
+            const auto executable = directory / (atlas ? L"AtlasViewer.exe" : L"ScreenViewer.exe");
             std::wstring command = L"\"" + executable.wstring() + L"\"";
             for (const auto handle : handles)
             {
@@ -52,7 +53,7 @@ namespace ControlUnitTests::ScreenLab
             _child.reset(info.hProcess);
             auto cancel = wil::scope_exit([&]() noexcept { (void)stop(); });
             wait();
-            THROW_HR_IF(E_UNEXPECTED, _slot->viewerPid != info.dwProcessId || info.dwProcessId == GetCurrentProcessId());
+            THROW_HR_IF(E_UNEXPECTED, _slot->viewerPid != info.dwProcessId || info.dwProcessId == GetCurrentProcessId() || atlas != (_slot->atlas.enabled != 0));
             cancel.release();
         }
 
@@ -61,6 +62,18 @@ namespace ControlUnitTests::ScreenLab
         DWORD pid() const noexcept { return GetProcessId(process()); }
         uint64_t revision() const noexcept { return _slot->revision; }
         uint64_t applyNs() const noexcept { return _slot->applyNs; }
+        AtlasReceipt atlas() const noexcept { return _slot->atlas; }
+
+        std::vector<uint32_t> pixels()
+        {
+            THROW_HR_IF(E_ILLEGAL_METHOD_CALL, !_slot->atlas.enabled);
+            THROW_HR_IF(E_FAIL, send({}, Request::ReadPixels) != Sync::Result::Applied);
+            const auto count = static_cast<uint64_t>(_slot->atlas.width) * _slot->atlas.height;
+            THROW_HR_IF(E_BOUNDS, !count || count > Sync::MaxBytes / sizeof(uint32_t) || count * sizeof(uint32_t) != _slot->size);
+            std::vector<uint32_t> result(static_cast<size_t>(count));
+            std::memcpy(result.data(), _slot->data, _slot->size);
+            return result;
+        }
 
         bool replacementRequested() const noexcept
         {
@@ -110,7 +123,11 @@ namespace ControlUnitTests::ScreenLab
             HANDLE handles[]{ _response.get(), process() };
             const auto result = WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, 8000);
             THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_TIMEOUT), result == WAIT_TIMEOUT);
-            THROW_HR_IF(RO_E_CLOSED, result != WAIT_OBJECT_0);
+            if (result != WAIT_OBJECT_0)
+            {
+                THROW_IF_FAILED(static_cast<HRESULT>(_slot->atlas.failure));
+                THROW_HR(RO_E_CLOSED);
+            }
         }
         void submit(std::span<const uint8_t> bytes, Request request)
         {

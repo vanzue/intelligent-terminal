@@ -29,6 +29,7 @@ namespace Microsoft::Terminal::ScreenSync
             const auto& cursor = buffer.GetCursor();
             const auto position = cursor.GetPosition();
             RETURN_HR_IF(E_BOUNDS, viewport.Left() || viewport.Width() < 1 || viewport.Width() > MaxColumns || viewport.Height() < 1 || viewport.Height() > MaxRows);
+            const auto [defaultFg, defaultBg] = settings.GetAttributeColorsWithAlpha({});
             image.view = {
                 gsl::narrow<uint16_t>(viewport.Width()),
                 gsl::narrow<uint16_t>(viewport.Height()),
@@ -37,6 +38,8 @@ namespace Microsoft::Terminal::ScreenSync
                 terminal.IsAlternateBuffer(),
                 settings.GetRenderMode(Settings::Mode::IntenseIsBold),
                 settings.GetColorTableEntry(TextColor::SELECTION_BACKGROUND),
+                defaultFg,
+                defaultBg,
                 { gsl::narrow<uint16_t>(position.x), gsl::narrow<uint16_t>(position.y), settings.GetColorTableEntry(TextColor::CURSOR_COLOR), static_cast<uint8_t>(cursor.GetType()), gsl::narrow<uint8_t>(cursor.GetSize()), cursor.IsVisible(), cursor.IsBlinking(), cursor.IsDouble() }
             };
             RETURN_HR_IF(E_UNEXPECTED, !image.view.valid());
@@ -93,7 +96,7 @@ namespace Microsoft::Terminal::ScreenSync
                     column = std::min(width, column + run.length);
                     const auto& attr = run.value;
                     const auto [fg, bg] = settings.GetAttributeColorsWithAlpha(attr);
-                    line.runs.push_back({ static_cast<uint16_t>(column), static_cast<uint16_t>(attr.GetCharacterAttributes()), attr.GetHyperlinkId(), fg, bg, settings.GetAttributeUnderlineColor(attr) });
+                    line.runs.push_back({ static_cast<uint16_t>(column), static_cast<uint16_t>(attr.GetCharacterAttributes()), attr.GetHyperlinkId(), fg, bg, settings.GetAttributeUnderlineColor(attr), attr.IsBold(image.view.intenseIsBold) });
                 }
             }
             // As in Renderer::TriggerSelection, spans are absolute. Clip before

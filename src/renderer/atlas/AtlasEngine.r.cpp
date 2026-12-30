@@ -7,6 +7,7 @@
 #include "BackendD2D.h"
 #include "BackendD3D.h"
 #include "BottomGutter.h"
+#include "FrameProbe.h"
 #ifdef WT_TEST_COLD_BIND
 #include "../../cascadia/ut_app/HeadlessContent/ColdBindFrame.h"
 #endif
@@ -516,7 +517,20 @@ void AtlasEngine::_present()
         observations->readback = checkColdFrame(_p, *observations);
     }
 #endif
+#ifdef _DEBUG
+    auto* const probe = FrameProbe::For(this);
+    if (probe)
+    {
+        THROW_IF_FAILED(probe->Inspect(_p));
+    }
+#endif
     auto hr = _p.swapChain.swapChain->Present1(1, 0, &params);
+#ifdef _DEBUG
+    if (probe)
+    {
+        probe->submission = hr; // Preserve the actual signal, including occlusion.
+    }
+#endif
 #ifdef WT_TEST_COLD_BIND
     if (first)
     {

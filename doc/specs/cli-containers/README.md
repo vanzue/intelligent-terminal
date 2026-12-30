@@ -83,8 +83,10 @@ windowless owner, plus a separate unbound terminal that is not a pane.
 It verifies input using acknowledgements from the addressed counter, not
 just the return value of a dispatch call. The [event checks](12-validation-and-proof.md#ts4d-event-routing-and-subscriptions)
 verify per-tab delivery and distinguish live from kept notifications.
-[TS5a](17-terminal-server.md#ts5a-a-cross-process-screen-replica) now tests
-a separate read-only **viewer process**, not a separate production server.
+[TS5a](17-terminal-server.md#ts5a-a-cross-process-screen-replica) tests a
+separate read-only **viewer process**, not a separate production server.
+[TS5b](17-terminal-server.md#ts5b-native-atlas-viewer) uses the real Atlas
+renderer in that process and compares its pixels with a local terminal.
 
 Start with [the terminal and its view](attachable-terminals.md) and
 [agent interaction and scheduling](00-agent-interaction.md). A user showing
@@ -93,21 +95,25 @@ or hiding a worker must not change who receives its result or wake the model.
 ## Try the TS5 screen replica
 
 This is a fixed native counter in a real ConPTY, not an interactive shell.
-It runs for up to two minutes. The test host owns the parser and grid;
-`ScreenViewer.exe` has no connection to the application and no VT parser.
+It runs for up to two minutes. The test host owns the parser and grid.
+Choose `AtlasViewer.exe` with `-Atlas` or the simpler GDI `ScreenViewer.exe`
+without it. Neither viewer has a connection to the application or a VT parser.
 From a native ARM64 or x64 VS developer PowerShell 7 at the repository root:
 
 ```powershell
 $lab = '.\src\cascadia\UnitTests_Control\Run-ScreenReplica.ps1'
-& $lab -Demo # build and open a disposable viewer
+& $lab -Atlas -Demo # build and open a disposable Atlas viewer
 # Or create a reusable manual directory without starting it:
-$launch = & $lab -SkipBuild -StageOnly
+$launch = & $lab -Atlas -SkipBuild -StageOnly
 & $launch
 ```
 
 - **Space** freezes only the viewer. Resume and watch the application tick
   jump ahead. **D** discards one frame. On the next update, the viewer
   detects the missing revision and requests a complete screen.
+- **F5** in the Atlas viewer exercises device recovery. The viewer rebuilds
+  its own graphics resources without replacing the process or requesting
+  another screen from the owner. Watch the `rebuilds` counter.
 - **R** exits the viewer process. The owner waits for another real application
   tick with no viewer, then starts a replacement. Compare the owner and viewer
   PIDs in the title bar and the application PID in the grid. Only the viewer
@@ -115,8 +121,9 @@ $launch = & $lab -SkipBuild -StageOnly
 - **Esc** or the window's **X** ends the demo. Leave the test runner alive
   while using it. These keys are local display actions, not terminal input.
 
-The [tests and measurements](12-validation-and-proof.md#ts5a-cross-process-screen-replica)
-distinguish this diagnostic GDI view from Windows Terminal's Atlas renderer.
+The [Atlas tests](12-validation-and-proof.md#ts5b-native-atlas-viewer) distinguish
+actual HWND submissions from offscreen pixel comparisons. F5 simulates a
+device-removed result for this one renderer; it does not reset a system GPU.
 This lab does not attach to U5 or any existing shell.
 
 ## Try the U5 PowerShell sessions

@@ -5,6 +5,7 @@
 
 #include "Frame.h"
 #include <bit>
+#include <bitset>
 #include <cstring>
 #include <mutex>
 #include <optional>
@@ -37,7 +38,7 @@ namespace Microsoft::Terminal::ScreenSync
     namespace details
     {
         static_assert(std::endian::native == std::endian::little && sizeof(wchar_t) == 2);
-        inline constexpr uint32_t Magic = 0x61355354; // TS5a
+        inline constexpr uint32_t Magic = 0x62355354; // TS5b: resolved defaults and font weight.
 
         struct Writer
         {
@@ -69,12 +70,14 @@ namespace Microsoft::Terminal::ScreenSync
                 put(v.top);
                 put(v.bufferHeight);
                 put(v.selectionColor);
+                put(v.defaultForeground);
+                put(v.defaultBackground);
                 put(v.cursor.x);
                 put(v.cursor.y);
                 put(v.cursor.color);
                 put(v.cursor.shape);
                 put(v.cursor.height);
-                put(static_cast<uint8_t>((v.alternate ? 1 : 0) | (v.intenseIsBold ? 2 : 0) | (v.cursor.visible ? 4 : 0) | (v.cursor.blinking ? 8 : 0) | (v.cursor.doubleWidth ? 16 : 0)));
+                put(static_cast<uint8_t>((v.alternate ? 1 : 0) | (v.intenseIsBold ? 2 : 0) | (v.cursor.visible ? 4 : 0) | (v.cursor.blinking ? 8 : 0) | (v.cursor.doubleSize ? 16 : 0)));
             }
 
             void line(const uint16_t index, const Line& row)
@@ -105,6 +108,7 @@ namespace Microsoft::Terminal::ScreenSync
                     put(run.foreground);
                     put(run.background);
                     put(run.underline);
+                    put(static_cast<uint8_t>(run.bold));
                 }
             }
         };
@@ -144,6 +148,8 @@ namespace Microsoft::Terminal::ScreenSync
                 v.top = get<uint16_t>();
                 v.bufferHeight = get<uint16_t>();
                 v.selectionColor = get<uint32_t>();
+                v.defaultForeground = get<uint32_t>();
+                v.defaultBackground = get<uint32_t>();
                 v.cursor.x = get<uint16_t>();
                 v.cursor.y = get<uint16_t>();
                 v.cursor.color = get<uint32_t>();
@@ -154,7 +160,7 @@ namespace Microsoft::Terminal::ScreenSync
                 v.intenseIsBold = (flags & 2) != 0;
                 v.cursor.visible = (flags & 4) != 0;
                 v.cursor.blinking = (flags & 8) != 0;
-                v.cursor.doubleWidth = (flags & 16) != 0;
+                v.cursor.doubleSize = (flags & 16) != 0;
                 if (flags > 31 || !v.valid())
                 {
                     throw InvalidFrame{};
@@ -201,6 +207,12 @@ namespace Microsoft::Terminal::ScreenSync
                     run.foreground = get<uint32_t>();
                     run.background = get<uint32_t>();
                     run.underline = get<uint32_t>();
+                    const auto bold = get<uint8_t>();
+                    if (bold > 1)
+                    {
+                        throw InvalidFrame{};
+                    }
+                    run.bold = bold != 0;
                 }
                 if (!row.valid(columns))
                 {
@@ -307,6 +319,9 @@ namespace Microsoft::Terminal::ScreenSync
         uint64_t revision() const noexcept { return _revision; }
         bool needsSnapshot() const noexcept { return !_revision || _floor > _revision; }
         bool lastWasSnapshot() const noexcept { return _full; }
+        // Damage belongs to the last committed revision, not a packet that
+        // failed validation. A skipped presentation must rebuild all rows.
+        const std::bitset<MaxRows>& changedRows() const noexcept { return _changed; }
 
         [[nodiscard]] Result apply(const std::span<const uint8_t> bytes)
         try
@@ -389,8 +404,10 @@ namespace Microsoft::Terminal::ScreenSync
                 _image.lines.resize(view.rows);
             }
             static_assert(std::is_nothrow_move_assignable_v<Line>);
+            _changed.reset();
             for (auto& change : changes)
             {
+                _changed[change.index] = true;
                 _image.lines[change.index] = std::move(change.line);
             }
             _image.view = view;
@@ -411,6 +428,7 @@ namespace Microsoft::Terminal::ScreenSync
     private:
         Stream _stream;
         Image _image;
+        std::bitset<MaxRows> _changed;
         uint64_t _revision{}, _floor{};
         bool _full{};
     };

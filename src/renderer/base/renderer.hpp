@@ -83,6 +83,9 @@ namespace Microsoft::Console::Render
         static bool ShouldUnderlineHyperlink(std::wstring_view uri) noexcept;
 
     private:
+#ifdef _DEBUG
+        friend struct ScreenReplicaDraw; // Single synchronous frame on a renderer with no worker.
+#endif
         struct TimerRoutine
         {
             const char* description = nullptr;

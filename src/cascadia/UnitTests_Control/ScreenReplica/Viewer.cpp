@@ -1,11 +1,18 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-// A disposable, read-only TS5 client. Links only the Windows SDK and CRT.
-// The diagnostic DIB is deliberately not a second VT parser or an Atlas port.
+// Both standalone TS5 clients use the same host, transport and replica.
+// Neither executable contains a terminal session or parses a VT stream.
+#ifdef WT_TEST_SCREEN_REPLICA
+#include "../../../renderer/atlas/pch.h"
+#define USE_INTERVAL_TREE_NAMESPACE
+#include <IntervalTree.h>
+#include "AtlasSurface.h"
+#else
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#endif
 #include <chrono>
 #include <memory>
 #include <utility>
@@ -19,6 +26,7 @@ namespace
     constexpr int CellHeight = 21;
     constexpr int Banner = 62;
 
+#ifndef WT_TEST_SCREEN_REPLICA
     class Surface final
     {
     public:
@@ -88,8 +96,7 @@ namespace
                 int x{};
                 for (const auto& run : row.runs)
                 {
-                    const auto bold = view.intenseIsBold && (run.attributes & 1);
-                    SelectObject(dc, fonts[(run.attributes & 2) | (bold ? 1 : 0)]);
+                    SelectObject(dc, fonts[(run.attributes & 2) | (run.bold ? 1 : 0)]);
                     SetTextColor(dc, run.foreground & 0xffffff);
                     while (x < run.end)
                     {
@@ -161,10 +168,29 @@ namespace
                std::ranges::any_of(original, [&](uint32_t pixel) { return pixel != original.front(); });
     }
 
+#endif
+
     struct Display
     {
         HWND window{};
+#ifdef WT_TEST_SCREEN_REPLICA
+        std::unique_ptr<AtlasSurface> surface;
+        bool resetPending{};
+
+        void recoverIfRequested()
+        {
+            // Run outside WndProc. A quiet terminal needs no new publication
+            // to re-create its presentation resources.
+            if (std::exchange(resetPending, false) && surface && surface->receipt().revision)
+            {
+                surface->recover();
+                paints = surface->receipt().visible;
+                InvalidateRect(window, nullptr, FALSE);
+            }
+        }
+#else
         std::unique_ptr<Surface> surface;
+#endif
         bool paused{}, skip{}, replacing{};
         unsigned repairs{}, snapshots{}, paints{}, skipped{};
         std::wstring caption;
@@ -185,6 +211,12 @@ namespace
                 DestroyWindow(window);
                 return;
             }
+#ifdef WT_TEST_SCREEN_REPLICA
+            if (key == VK_F5)
+            {
+                resetPending = true;
+            }
+#endif
             if (key == VK_SPACE)
             {
                 paused = !paused;
@@ -221,6 +253,13 @@ namespace
             }
             else if (repairs == 2 && snapshots == 3 && paints >= 5)
             {
+#ifdef WT_TEST_SCREEN_REPLICA
+                if (!surface->receipt().recoveries)
+                {
+                    action(VK_F5);
+                    return;
+                }
+#endif
                 action('R');
             }
         }
@@ -252,13 +291,19 @@ namespace
                     const auto status = self->paused ? L"PAUSED  /  Owner still running" : self->caption.c_str();
                     TextOutW(dc, 14, 10, status, lstrlenW(status));
                     SetTextColor(dc, RGB(217, 225, 240));
+#ifdef WT_TEST_SCREEN_REPLICA
+                    constexpr wchar_t hint[] = L"SPACE   freeze / resume      D   drop one frame      F5   rebuild Atlas      R   replace viewer      ESC   close      |      Read only";
+#else
                     constexpr wchar_t hint[] = L"SPACE   freeze / resume         D   drop one frame         R   replace viewer process         ESC   close         |         Read only";
+#endif
                     TextOutW(dc, 14, 33, hint, ARRAYSIZE(hint) - 1);
+#ifndef WT_TEST_SCREEN_REPLICA
                     const auto& s = self->surface;
                     if (s && r.right > 0 && r.bottom > Banner && StretchBlt(dc, 0, Banner, r.right, r.bottom - Banner, s->dc, 0, 0, s->width, s->height, SRCCOPY))
                     {
                         ++self->paints;
                     }
+#endif
                     EndPaint(hwnd, &ps);
                     return 0;
                 }
@@ -283,12 +328,22 @@ namespace
             {
                 return false;
             }
-            const auto title = L"TS5  /  Screen replica     Owner PID " + std::to_wstring(slot.ownerPid) + L"     Viewer PID " + std::to_wstring(GetCurrentProcessId()) + L"     Binding " + std::to_wstring(slot.stream.generation);
+#ifdef WT_TEST_SCREEN_REPLICA
+            constexpr auto name = L"TS5b  /  Atlas";
+            constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+#else
+            constexpr auto name = L"TS5a  /  GDI";
+            constexpr DWORD style = WS_OVERLAPPEDWINDOW;
+#endif
+            const auto title = std::wstring{ name } + L"     Owner PID " + std::to_wstring(slot.ownerPid) + L"     Viewer PID " + std::to_wstring(GetCurrentProcessId()) + L"     Binding " + std::to_wstring(slot.stream.generation);
             RECT r{ 0, 0, 96 * CellWidth, 24 * CellHeight + Banner };
-            AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-            window = CreateWindowExW(0, wc.lpszClassName, title.c_str(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance, this);
+            AdjustWindowRect(&r, style, FALSE);
+            window = CreateWindowExW(0, wc.lpszClassName, title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance, this);
             if (window)
             {
+#ifdef WT_TEST_SCREEN_REPLICA
+                surface = std::make_unique<AtlasSurface>(window, Banner);
+#endif
                 ShowWindow(window, slot.presentation == Presentation::Smoke ? SW_SHOWNOACTIVATE : SW_SHOW);
             }
             return window != nullptr;
@@ -297,6 +352,9 @@ namespace
         bool show(const Sync::Replica& replica, const uint32_t size)
         {
             const auto full = replica.lastWasSnapshot();
+#ifdef WT_TEST_SCREEN_REPLICA
+            paints = surface->receipt().visible;
+#else
             const auto& view = replica.current().view;
             if (!surface || surface->width != view.columns * CellWidth || surface->height != view.rows * CellHeight)
             {
@@ -306,8 +364,16 @@ namespace
             {
                 return false;
             }
+#endif
             snapshots += full;
             caption = L"REV " + std::to_wstring(replica.revision()) + (full ? L"    FULL    " : L"    DELTA    ") + std::to_wstring(size) + L" bytes      |      snapshots " + std::to_wstring(snapshots) + L"      gaps " + std::to_wstring(repairs);
+#ifdef WT_TEST_SCREEN_REPLICA
+            caption += L"      Atlas rows " + std::to_wstring(surface->receipt().projectedRows) + L"      rebuilds " + std::to_wstring(surface->receipt().recoveries);
+            if (surface->receipt().submission == DXGI_STATUS_OCCLUDED)
+            {
+                caption += L"      OCCLUDED";
+            }
+#endif
             InvalidateRect(window, nullptr, FALSE);
             return true;
         }
@@ -321,6 +387,9 @@ namespace
         {
             return 3;
         }
+#ifdef WT_TEST_SCREEN_REPLICA
+        slot.atlas.enabled = 1;
+#endif
         slot.viewerPid = GetCurrentProcessId();
         HANDLE signals[]{ stop, parent, request };
         while (SetEvent(response))
@@ -351,6 +420,9 @@ namespace
                     }
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+#ifdef WT_TEST_SCREEN_REPLICA
+                    display.recoverIfRequested();
+#endif
                 }
             }
             if (slot.request == Request::Park)
@@ -364,12 +436,45 @@ namespace
             {
                 return 6;
             }
-            if (slot.request == Request::Repaint)
+            if (slot.request == Request::ReadPixels)
             {
-                if (slot.size || !replica.revision() || !recreate(replica.current()))
+#ifdef WT_TEST_SCREEN_REPLICA
+                if (slot.size || !display.surface || display.surface->receipt().revision != replica.revision())
                 {
                     return 7;
                 }
+                const auto& pixels = display.surface->pixels();
+                if (pixels.empty() || pixels.size() > Sync::MaxBytes / sizeof(uint32_t))
+                {
+                    return 7;
+                }
+                slot.size = static_cast<uint32_t>(pixels.size() * sizeof(uint32_t));
+                std::memcpy(slot.data, pixels.data(), slot.size);
+                slot.result = Sync::Result::Applied;
+                continue;
+#else
+                return 7;
+#endif
+            }
+            if (slot.request == Request::Repaint)
+            {
+                if (slot.size || !replica.revision())
+                {
+                    return 7;
+                }
+#ifdef WT_TEST_SCREEN_REPLICA
+                if (!display.surface || display.surface->receipt().revision != replica.revision())
+                {
+                    return 7;
+                }
+                display.surface->recover();
+                slot.atlas = display.surface->receipt();
+#else
+                if (!recreate(replica.current()))
+                {
+                    return 7;
+                }
+#endif
                 slot.result = Sync::Result::Applied;
             }
             else if (display.paused || std::exchange(display.skip, false))
@@ -387,6 +492,19 @@ namespace
                 {
                     ++display.repairs;
                 }
+#ifdef WT_TEST_SCREEN_REPLICA
+                // The maximum packet is a wire-only test. Verify/Park copy
+                // pre-submit pixels; Present always renders without readback.
+                if (slot.result == Sync::Result::Applied && slot.request != Request::VerifyWire)
+                {
+                    if (!display.surface)
+                    {
+                        display.surface = std::make_unique<AtlasSurface>(nullptr, 0);
+                    }
+                    display.surface->update(replica, !display.window && slot.request != Request::Present);
+                    slot.atlas = display.surface->receipt();
+                }
+#endif
                 if (display.window && slot.result == Sync::Result::Applied && !display.show(replica, slot.size))
                 {
                     return 8;
@@ -396,6 +514,10 @@ namespace
             {
                 UpdateWindow(display.window);
                 display.exercise(slot.stream.generation);
+#ifdef WT_TEST_SCREEN_REPLICA
+                display.recoverIfRequested();
+                slot.atlas = display.surface->receipt();
+#endif
             }
             slot.revision = replica.revision();
             slot.size = 0;
@@ -432,9 +554,23 @@ try
     {
         return 2;
     }
+#ifdef WT_TEST_SCREEN_REPLICA
+    const auto unmap = wil::scope_exit([&]() noexcept { UnmapViewOfFile(slot); });
+    try
+    {
+        const auto apartment = wil::CoInitializeEx(COINIT_APARTMENTTHREADED);
+        return serve(*slot, handles[1], handles[2], handles[3], handles[4]);
+    }
+    catch (...)
+    {
+        slot->atlas.failure = wil::ResultFromCaughtException();
+        return 10;
+    }
+#else
     const auto result = serve(*slot, handles[1], handles[2], handles[3], handles[4]);
     UnmapViewOfFile(slot);
     return result;
+#endif
 }
 catch (...)
 {
