@@ -3,8 +3,8 @@
 
 #pragma once
 
-#ifndef WT_TEST_COLD_BIND
-#error Only the instrumented Debug modules can exchange probe data.
+#if !defined(WT_TEST_COLD_BIND) && !(defined(_DEBUG) && defined(UNIT_TESTING))
+#error Only the instrumented Debug modules and their test host can exchange probe data.
 #endif
 
 #include <atomic>

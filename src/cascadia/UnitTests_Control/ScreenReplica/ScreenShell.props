@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Isolate the fixed PowerShell recipe from ordinary connections and U5. -->
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug' and '$(MSBuildProjectName)' == 'TerminalConnection'">
+    <ScreenShellFixture>true</ScreenShellFixture>
+    <OutDir>$(OpenConsoleCommonOutDir)ScreenShellConnection\</OutDir>
+    <OutputPath>$(OutDir)</OutputPath>
+    <IntDir>$(SolutionDir)obj\$(Platform)\$(Configuration)\ScreenShellConnection\</IntDir>
+    <IntermediateOutputPath>$(IntDir)</IntermediateOutputPath>
+    <GeneratedFilesDir>$(IntDir)Generated\</GeneratedFilesDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup Condition="'$(ScreenShellFixture)' == 'true'">
+    <ClCompile>
+      <PreprocessorDefinitions>WT_TEST_COLD_BIND;WT_TEST_SCREEN_SHELL;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
+  </ItemDefinitionGroup>
+</Project>

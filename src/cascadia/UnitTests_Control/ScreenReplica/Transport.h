@@ -14,7 +14,7 @@ namespace ControlUnitTests::ScreenLab
     class Transport final
     {
     public:
-        explicit Transport(const std::filesystem::path& directory, const Sync::Stream stream, const Presentation presentation = Presentation::None)
+        explicit Transport(const std::filesystem::path& directory, const Sync::Stream stream, const Presentation presentation = Presentation::None, const Interaction::Grid initial = {}, const DWORD applicationPid = 0)
         {
             SECURITY_ATTRIBUTES inherit{ sizeof(inherit), nullptr, TRUE };
             const wil::unique_handle mapping{ CreateFileMappingW(INVALID_HANDLE_VALUE, &inherit, PAGE_READWRITE, 0, sizeof(Slot), nullptr) };
@@ -24,6 +24,12 @@ namespace ControlUnitTests::ScreenLab
             _slot->stream = stream;
             _slot->ownerPid = GetCurrentProcessId();
             _slot->presentation = presentation;
+            _slot->initial = initial;
+            _slot->applicationPid = applicationPid;
+            // Explicit, separate automation mode. Never switch a visible or
+            // manual run to an offscreen renderer on presentation failure.
+            _offscreen = simulatedInput(presentation) && std::filesystem::is_regular_file(directory / L".screen-shell-offscreen");
+            _slot->offscreen = _offscreen;
             _request.reset(CreateEventW(&inherit, FALSE, FALSE, nullptr));
             _response.reset(CreateEventW(&inherit, FALSE, FALSE, nullptr));
             _stop.reset(CreateEventW(&inherit, TRUE, FALSE, nullptr));
@@ -32,6 +38,7 @@ namespace ControlUnitTests::ScreenLab
             THROW_IF_WIN32_BOOL_FALSE(DuplicateHandle(GetCurrentProcess(), GetCurrentProcess(), GetCurrentProcess(), parent.put(), SYNCHRONIZE, TRUE, 0));
             HANDLE handles[]{ mapping.get(), _request.get(), _response.get(), _stop.get(), parent.get() };
             const auto atlas = std::filesystem::is_regular_file(directory / L"AtlasViewer.exe");
+            THROW_HR_IF(E_INVALIDARG, interactive(presentation) && (!atlas || !initial.valid()));
             const auto executable = directory / (atlas ? L"AtlasViewer.exe" : L"ScreenViewer.exe");
             std::wstring command = L"\"" + executable.wstring() + L"\"";
             for (const auto handle : handles)
@@ -63,6 +70,10 @@ namespace ControlUnitTests::ScreenLab
         uint64_t revision() const noexcept { return _slot->revision; }
         uint64_t applyNs() const noexcept { return _slot->applyNs; }
         AtlasReceipt atlas() const noexcept { return _slot->atlas; }
+        const wchar_t* target() const noexcept { return _offscreen ? L"WARP" : L"HWND"; }
+
+        bool offscreen() const noexcept { return _offscreen; }
+        bool ready() const noexcept { return inputReady(_slot->atlas, _offscreen); }
 
         std::vector<uint32_t> pixels()
         {
@@ -73,6 +84,21 @@ namespace ControlUnitTests::ScreenLab
             std::vector<uint32_t> result(static_cast<size_t>(count));
             std::memcpy(result.data(), _slot->data, _slot->size);
             return result;
+        }
+
+        // Copy the event records while the owner has the slot. Never call
+        // terminal code with a reference into the interprocess mapping.
+        void exchangeInput(const Sync::Packet& frame, const uint64_t accepted, Interaction::Batch& result)
+        {
+            THROW_HR_IF(E_ILLEGAL_METHOD_CALL, !interactive(_slot->presentation));
+            _slot->accepted = accepted;
+            submit(frame.bytes, frame.bytes.empty() ? Request::Poll : Request::Present);
+            THROW_HR_IF(E_UNEXPECTED, _slot->result != Sync::Result::Applied || (!frame.bytes.empty() && _slot->revision != frame.revision));
+            THROW_HR_IF(E_BOUNDS, _slot->input.count > result.events.size());
+            result.stream = _slot->input.stream;
+            result.first = _slot->input.first;
+            result.count = _slot->input.count;
+            std::copy_n(_slot->input.events.begin(), result.count, result.events.begin());
         }
 
         bool replacementRequested() const noexcept
@@ -121,7 +147,7 @@ namespace ControlUnitTests::ScreenLab
         void wait() const
         {
             HANDLE handles[]{ _response.get(), process() };
-            const auto result = WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, 8000);
+            const auto result = WaitForMultipleObjects(ARRAYSIZE(handles), handles, FALSE, interactive(_slot->presentation) ? 30000 : 8000);
             THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_TIMEOUT), result == WAIT_TIMEOUT);
             if (result != WAIT_OBJECT_0)
             {
@@ -142,6 +168,6 @@ namespace ControlUnitTests::ScreenLab
 
         wil::unique_handle _request, _response, _stop, _child;
         wil::unique_mapview_ptr<Slot> _slot;
-        bool _parked{};
+        bool _parked{}, _offscreen{};
     };
 }

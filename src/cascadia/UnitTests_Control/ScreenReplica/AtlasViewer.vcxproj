@@ -23,7 +23,7 @@
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
-      <AdditionalDependencies>$(OpenConsoleCommonOutDir)ConRenderAtlas.lib;$(OpenConsoleCommonOutDir)ConRenderBase.lib;$(OpenConsoleCommonOutDir)ConBufferOut.lib;$(OpenConsoleCommonOutDir)ConTypes.lib;dwrite.lib;d2d1.lib;d3d11.lib;dxgi.lib;windowscodecs.lib;user32.lib;gdi32.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>$(OpenConsoleCommonOutDir)ConRenderAtlas.lib;$(OpenConsoleCommonOutDir)ConRenderBase.lib;$(OpenConsoleCommonOutDir)ConBufferOut.lib;$(OpenConsoleCommonOutDir)ConTypes.lib;dwrite.lib;d2d1.lib;d3d11.lib;dxgi.lib;windowscodecs.lib;user32.lib;gdi32.lib;imm32.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -31,6 +31,9 @@
     <ClInclude Include="AtlasDraw.h" />
     <ClInclude Include="AtlasSurface.h" />
     <ClInclude Include="Channel.h" />
+    <ClInclude Include="Interaction.h" />
+    <ClInclude Include="ShellWindow.h" />
+    <ClInclude Include="ShellExercise.h" />
   </ItemGroup>
   <Import Project="$(SolutionDir)src\common.build.post.props" />
   <Import Project="$(SolutionDir)src\common.nugetversions.targets" />

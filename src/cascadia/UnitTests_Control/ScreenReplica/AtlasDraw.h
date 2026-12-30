@@ -18,7 +18,7 @@ namespace Microsoft::Console::Render
         Receipt receipt{};
         std::vector<uint32_t> pixels;
 
-        static til::size Configure(AtlasEngine& atlas, const HWND window, FontInfo& font)
+        static til::size Configure(AtlasEngine& atlas, const HWND window, FontInfo& font, const int dpi = 96)
         {
             // Use the same adapter class and font for deterministic readbacks.
             // An interactive HWND uses the system adapter, not forced WARP.
@@ -26,7 +26,12 @@ namespace Microsoft::Console::Render
             atlas.SetGraphicsAPI(Atlas::GraphicsAPI::Direct3D11);
             atlas.SetAntialiasingMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             THROW_IF_FAILED(atlas.SetHwnd(window));
-            THROW_IF_FAILED(atlas.UpdateDpi(96));
+            return Measure(atlas, font, dpi);
+        }
+
+        static til::size Measure(AtlasEngine& atlas, FontInfo& font, const int dpi)
+        {
+            THROW_IF_FAILED(atlas.UpdateDpi(dpi));
             const FontInfoDesired desired{ L"Consolas", 0, FW_NORMAL, 12.0f, CP_UTF8 };
             THROW_IF_FAILED(atlas.UpdateFont(desired, font));
             til::size cell{};
@@ -83,6 +88,9 @@ namespace Microsoft::Console::Render
             receipt.height = size.y;
             receipt.cellWidth = cell.x;
             receipt.cellHeight = cell.y;
+            receipt.dpi = frame.s->font->dpi;
+            receipt.software = (frame.dxgi.adapterFlags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+            receipt.hasInk = 0;
             if (!_readback)
             {
                 pixels.clear();
@@ -110,6 +118,8 @@ namespace Microsoft::Console::Render
             {
                 std::memcpy(pixels.data() + y * size.x, static_cast<const uint8_t*>(mapped.pData) + y * mapped.RowPitch, size.x * sizeof(uint32_t));
             }
+            ++receipt.readbacks;
+            receipt.hasInk = std::ranges::any_of(pixels, [&](auto pixel) { return pixel != pixels.front(); });
             return S_OK;
         }
         CATCH_RETURN()

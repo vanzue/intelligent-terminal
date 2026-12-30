@@ -12,6 +12,9 @@
 #include "../TerminalControl/HeadlessControl.h"
 #include "../TerminalCore/Screen/Capture.h"
 #include "ScreenReplica/Transport.h"
+#ifdef _DEBUG
+#include "ScreenReplica/ShellOwner.h"
+#endif
 #include "MockControlSettings.h"
 #include "MockConnection.h"
 #include "../../inc/TestUtils.h"
@@ -271,6 +274,12 @@ namespace ControlUnitTests
         TEST_METHOD(NativeConptyDrainDeadline);
         TEST_METHOD(ScreenStreamConpty);
         TEST_METHOD(ShowScreenReplica);
+#ifdef _DEBUG
+        TEST_METHOD(ScreenInputConpty);
+        TEST_METHOD(ShowScreenPowerShell);
+        TEST_METHOD(StopScreenPowerShell);
+        void _screenPowerShell(bool stopOnly);
+#endif
         enum class NativeCase
         {
             RoundTrip,
@@ -2448,6 +2457,187 @@ namespace ControlUnitTests
         VERIFY_IS_TRUE(replacement.stop());
         Log::Comment(fmt::format(L"TS5 live owner={} app={} viewers={}/{} session={} bytes={}/{} reflow=120x40->80x25 cursor=9,6 final=END-42", GetCurrentProcessId(), GetProcessId(root.get()), viewer.pid(), replacement.pid(), winrt::to_hstring(id).c_str(), first.bytes.size(), patch.bytes.size()).c_str());
     }
+
+#ifdef _DEBUG
+    void ControlCoreTests::ScreenInputConpty()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:1:00")
+        END_TEST_METHOD_PROPERTIES()
+        namespace S = ::Microsoft::Terminal::ScreenSync;
+        namespace Input = ScreenLab::Interaction;
+        using namespace TerminalConnection;
+        const auto directory = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(wil::GetModuleInstanceHandle()) }.parent_path();
+        VERIFY_IS_TRUE(std::filesystem::is_regular_file(directory / L".screen-shell-smoke"));
+        const auto barrier = Utils::GuidToPlainString(Utils::CreateGuid());
+        const auto prefix = L"Local\\WT.Grid." + barrier;
+        wil::unique_event ack, resume;
+        ack.create(wil::EventOptions::None, (prefix + L".ack").c_str());
+        resume.create(wil::EventOptions::None, (prefix + L".resume").c_str());
+        const ConptyConnection connection;
+        connection.Initialize(nativeLaunch(directory, L"focus reflow", barrier));
+        const auto session = connection.SessionId();
+        const auto budget = winrt::make_self<RecordingBudget>();
+        budget->limit = 12800;
+        const auto reservation = winrt::make_self<ScreenLab::ShellReservation>(budget.as<::Microsoft::Terminal::IHeadlessBudget>());
+        const auto token = reservation.as<::IUnknown>();
+        VERIFY_SUCCEEDED(connection.as<::Microsoft::Terminal::IHeadlessLifetime>()->RetainReservation(token.get()));
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(20);
+        const auto core = winrt::make_self<Control::implementation::ControlCore>(*settings, *settings, connection);
+        VERIFY_SUCCEEDED(core->RetainReservation(token.get()));
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 120, 40 }));
+        auto cleanup = wil::scope_exit([&]() noexcept {
+            resume.SetEvent();
+            core->Close();
+        });
+        connection.Start();
+        wil::unique_handle root;
+        VERIFY_SUCCEEDED(connection.as<IConptyLaunch>()->DuplicateRootProcess(root.addressof()));
+        VERIFY_IS_TRUE(ack.wait(8000));
+        ScreenLab::ShellStats stats;
+        Input::Batch old;
+        const auto exercise = [&](const uint64_t generation, const Input::Grid grid) {
+            const S::Stream stream{ std::bit_cast<std::array<uint8_t, 16>>(session), generation };
+            S::Publisher publisher{ stream };
+            Input::Gate gate{ stream };
+            ScreenLab::ShellDispatch input{ *core, *core->_terminal, stats, [&](bool focused) { core->_focusChanged(focused); } };
+            ScreenLab::Transport viewer{ directory, stream, ScreenLab::Presentation::InputSmoke, grid, GetProcessId(root.get()) };
+            VERIFY_IS_TRUE(connection.SessionId() == session && SessionProcess::Read(connection).root.pid == GetProcessId(root.get()));
+            resume.SetEvent();
+            Input::Frame shown;
+            Input::Batch batch;
+            const auto start = GetTickCount64();
+            bool redraw{};
+            while (!gate.closed())
+            {
+                THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_TIMEOUT), GetTickCount64() - start >= 8000 || WaitForSingleObject(root.get(), 0) != WAIT_TIMEOUT);
+                S::Image image;
+                THROW_HR_IF(E_FAIL, S::Capture(*core->_terminal, image) != S_OK);
+                const auto frame = publisher.next(std::move(image), redraw);
+                viewer.exchangeInput(frame, gate.accepted(), batch);
+                if (frame.revision)
+                {
+                    redraw = !viewer.ready();
+                    if (redraw && !viewer.offscreen() && viewer.atlas().occluded >= 10)
+                    {
+                        Log::Comment(L"TS5c native input blocked: Present1=087A0001 (DXGI_STATUS_OCCLUDED)");
+                        THROW_HR(E_FAIL);
+                    }
+                    if (!redraw)
+                    {
+                        const auto& v = publisher.current().view;
+                        VERIFY_IS_TRUE(v.columns == grid.columns && v.rows == grid.rows && viewer.atlas().revision == frame.revision);
+                        shown = { frame.revision, grid, v.top, v.alternate };
+                    }
+                }
+                if (!gate.accepted() && batch.count)
+                {
+                    if (generation == 2)
+                    {
+                        old = batch;
+                    }
+                    else
+                    {
+                        // Even a correctly numbered first batch from the
+                        // retired viewer is not input for this binding.
+                        VERIFY_IS_TRUE(old.count && old.first == batch.first && !gate.accept(old, shown) && !gate.accepted());
+                    }
+                }
+                THROW_HR_IF(E_UNEXPECTED, !gate.accept(batch, shown));
+                for (uint32_t i = 0; i < batch.count; ++i)
+                {
+                    if (batch.events[i].kind == Input::Kind::Resize)
+                    {
+                        Log::Comment(fmt::format(L"TS5c unexpected initial resize {}x{} -> {}x{}", grid.columns, grid.rows, batch.events[i].x, batch.events[i].y).c_str());
+                        VERIFY_FAIL(L"A retained grid should open at its existing dimensions.");
+                    }
+                    if (!Input::terminalAction(batch.events[i].kind))
+                    {
+                        input.apply(batch.events[i]);
+                    }
+                }
+                if (!gate.closed())
+                {
+                    Sleep(16);
+                }
+            }
+            VERIFY_IS_TRUE(batch.count && batch.events[batch.count - 1].kind == (generation == 2 ? Input::Kind::Replace : Input::Kind::Detach));
+            VERIFY_IS_TRUE(ack.wait(5000)); // ACK and the separate CPR both reached the client.
+            VERIFY_IS_TRUE(viewer.ready() && viewer.stop());
+            Log::Comment(fmt::format(L"TS5c input viewer={} generation={} target={} frames={} visible={} readbacks={} occluded={}", viewer.pid(), generation, viewer.target(), viewer.atlas().frames, viewer.atlas().visible, viewer.atlas().readbacks, viewer.atlas().occluded).c_str());
+            return viewer.pid(); // ShellDispatch emits the final focus-out after this process exits.
+        };
+        const auto first = exercise(2, { 120, 40 });
+        resume.SetEvent();
+        VERIFY_IS_TRUE(ack.wait(5000)); // New output only after the first focus-out.
+        VERIFY_ARE_EQUAL(S_OK, core->ResizeGrid(80, 25));
+        for (int i = 0; i < 2; ++i)
+        {
+            resume.SetEvent();
+            VERIFY_IS_TRUE(ack.wait(5000)); // Actual OS size and post-reflow CPR.
+        }
+        const auto second = exercise(4, { 80, 25 });
+        resume.SetEvent();
+        VERIFY_ARE_EQUAL(WAIT_OBJECT_0, WaitForSingleObject(root.get(), 10000));
+        DWORD code{};
+        VERIFY_WIN32_BOOL_SUCCEEDED(GetExitCodeProcess(root.get(), &code));
+        VERIFY_ARE_EQUAL(0u, code);
+        VERIFY_IS_TRUE(first != second && stats.characters == 2 && stats.keys == 2 && stats.commits == 4 && !stats.selections && !stats.wheels);
+        VERIFY_IS_TRUE(reservation->trace.starts == 1 && !core->_renderEngine);
+        Log::Comment(fmt::format(L"TS5c native app={} viewers={}/{} ACK-A ACK-B focus=8 SGR=6 commits=4 grid=120x40->80x25 stale=refused exit={}", GetProcessId(root.get()), first, second, code).c_str());
+    }
+
+    void ControlCoreTests::ShowScreenPowerShell()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:16:00")
+        END_TEST_METHOD_PROPERTIES()
+        _screenPowerShell(false);
+    }
+
+    void ControlCoreTests::StopScreenPowerShell()
+    {
+        BEGIN_TEST_METHOD_PROPERTIES()
+            TEST_METHOD_PROPERTY(L"Ignore", L"true")
+            TEST_METHOD_PROPERTY(L"IsolationLevel", L"Method")
+            TEST_METHOD_PROPERTY(L"TestTimeout", L"0:1:30")
+        END_TEST_METHOD_PROPERTIES()
+        _screenPowerShell(true);
+    }
+
+    void ControlCoreTests::_screenPowerShell(const bool stopOnly)
+    {
+        const auto directory = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(wil::GetModuleInstanceHandle()) }.parent_path();
+        ScreenLab::ShellOwner owner{ directory, stopOnly };
+        if (!owner.claim())
+        {
+            return;
+        }
+        const TerminalConnection::ConptyConnection connection;
+        const winrt::Windows::Foundation::Collections::ValueSet recipe;
+        recipe.Insert(L"applicationOutputOnly", winrt::box_value(true));
+        recipe.Insert(L"coldBindPowerShell", winrt::box_value(true));
+        connection.Initialize(recipe);
+        const auto budget = winrt::make_self<RecordingBudget>();
+        budget->limit = 512 * 1024;
+        budget->cells = budget->peak = 88 * (1024 + 2 * 24);
+        const auto reservation = winrt::make_self<ScreenLab::ShellReservation>(budget.as<::Microsoft::Terminal::IHeadlessBudget>());
+        const auto token = reservation.as<::IUnknown>();
+        VERIFY_SUCCEEDED(connection.as<::Microsoft::Terminal::IHeadlessLifetime>()->RetainReservation(token.get()));
+        const auto settings = winrt::make_self<MockControlSettings>();
+        settings->HistorySize(1024);
+        const auto core = winrt::make_self<Control::implementation::ControlCore>(*settings, *settings, connection);
+        VERIFY_SUCCEEDED(core->RetainReservation(token.get()));
+        VERIFY_IS_TRUE(core->InitializeHeadless({ 88, 24 }));
+        owner.run(*core, *core->_terminal, connection, reservation->trace, [&](const bool focused) { core->_focusChanged(focused); });
+        VERIFY_IS_FALSE(static_cast<bool>(core->_renderEngine));
+    }
+#endif
 
     void ControlCoreTests::ShowScreenReplica()
     {

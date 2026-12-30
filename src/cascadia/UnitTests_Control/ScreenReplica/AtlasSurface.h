@@ -15,7 +15,7 @@ namespace ControlUnitTests::ScreenLab
     class AtlasSurface final : public Render::IRenderData
     {
     public:
-        explicit AtlasSurface(const HWND parent, const int banner) :
+        explicit AtlasSurface(const HWND parent, const int banner, const int dpi = 96) :
             _composition{ LoadLibraryExW(L"dcomp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32) }
         {
             THROW_LAST_ERROR_IF(!_composition);
@@ -30,18 +30,18 @@ namespace ControlUnitTests::ScreenLab
                 _child = CreateWindowExW(0, wc.lpszClassName, L"", WS_CHILD | WS_VISIBLE, 0, banner, 1, 1, parent, nullptr, wc.hInstance, nullptr);
                 THROW_LAST_ERROR_IF_NULL(_child);
             }
-            _cell = Render::ScreenReplicaDraw::Configure(_atlas, _child, _font);
-            if (parent)
-            {
-                // The fixed demo is 96 x 24. Do not fit a different grid by
-                // stretching a bitmap or sending a resize back to the owner.
-                RECT r{ 0, 0, 96 * _cell.width, 24 * _cell.height + banner };
-                THROW_IF_WIN32_BOOL_FALSE(AdjustWindowRect(&r, static_cast<DWORD>(GetWindowLongPtrW(parent, GWL_STYLE)), FALSE));
-                THROW_IF_WIN32_BOOL_FALSE(SetWindowPos(parent, nullptr, 0, 0, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER));
-            }
+            _cell = Render::ScreenReplicaDraw::Configure(_atlas, _child, _font, std::clamp(dpi, 96, 192));
             _settings.SetRenderMode(Render::RenderSettings::Mode::IntenseIsBold, true);
             _renderer.AddRenderEngine(&_atlas);
             _draw.receipt.enabled = 1;
+        }
+
+        // Only the HWND changes DPI. Redraw the same accepted replica even
+        // when the terminal is idle and there is no new model revision.
+        void rescale(const int dpi)
+        {
+            _cell = Render::ScreenReplicaDraw::Measure(_atlas, _font, std::clamp(dpi, 96, 192));
+            _fontChanged = true;
         }
 
         void update(const Sync::Replica& replica, const bool readback)
@@ -50,10 +50,10 @@ namespace ControlUnitTests::ScreenLab
             const auto begin = Clock::now();
             const auto& image = replica.current();
             const auto& view = image.view;
-            const auto fresh = !_buffer || !_view.sameGrid(view);
+            const auto fresh = std::exchange(_fontChanged, false) || !_buffer || !_view.sameGrid(view);
             const auto all = fresh || replica.lastWasSnapshot() || _draw.receipt.revision + 1 != replica.revision();
             const til::size pixels{ view.columns * _cell.width, view.rows * _cell.height };
-            THROW_HR_IF(E_BOUNDS, !view.valid() || pixels.width > 4096 || pixels.height > 2160);
+            THROW_HR_IF(E_BOUNDS, !view.valid() || pixels.width > 4096 || pixels.height > (_child ? 3072 : 2160));
             if (fresh)
             {
                 _buffer = std::make_unique<TextBuffer>(til::size{ view.columns, view.rows }, TextAttribute{}, 25, false, nullptr);
@@ -130,6 +130,7 @@ namespace ControlUnitTests::ScreenLab
             _draw.receipt.recoverySubmission = _draw.receipt.submission;
         }
 
+        til::size cell() const noexcept { return _cell; }
         const AtlasReceipt& receipt() const noexcept { return _draw.receipt; }
         const std::vector<uint32_t>& pixels() const noexcept { return _draw.pixels; }
 
@@ -224,6 +225,7 @@ namespace ControlUnitTests::ScreenLab
         wil::unique_hmodule _composition;
         HWND _child{}; // The display window owns this child.
         til::size _cell{};
+        bool _fontChanged{};
         Sync::View _view{};
         FontInfo _font{ L"Consolas", 0, FW_NORMAL, { 0, 16 }, CP_UTF8 };
         std::vector<til::point_span> _selection;

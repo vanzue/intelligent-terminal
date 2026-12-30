@@ -74,6 +74,12 @@ function global:Wait-U2($phase) {
 $global:u2Ready = [Threading.EventWaitHandle]::new($true, 'ManualReset', ('Local\WT.U2.' + ([guid]$env:WT_SESSION).ToString('D') + '.started'))
 )ps";
         }
+#ifdef WT_TEST_SCREEN_SHELL
+        if (!smoke)
+        {
+            startup += L"\nfunction global:prompt { 'PS> ' }\n";
+        }
+#endif
         return { L"-NoLogo", L"-NoProfile", L"-NoExit", L"-Command", winrt::hstring{ startup } };
     }
 
@@ -82,9 +88,17 @@ $global:u2Ready = [Threading.EventWaitHandle]::new($true, 'ManualReset', ('Local
         const auto host = std::filesystem::path{ wil::GetModuleFileNameW<std::wstring>(nullptr) };
         const auto layout = host.parent_path();
         const auto marker = [&](const wchar_t* name) { return std::filesystem::is_regular_file(layout / name); };
+#ifdef WT_TEST_SCREEN_SHELL
+        // A distinct Debug DLL for the isolated screen test host. This
+        // variant cannot act as a Windows Terminal cold-bind connection.
+        THROW_HR_IF(E_ILLEGAL_METHOD_CALL, CompareStringOrdinal(host.filename().c_str(), -1, L"TE.ProcessHost.exe", -1, TRUE) != CSTR_EQUAL);
+        THROW_HR_IF(E_ILLEGAL_METHOD_CALL, !marker(L".screen-replica-shell") || !marker(L"AtlasViewer.exe") || marker(L".cold-bind-test") || marker(L".screen-replica-smoke"));
+        const auto smoke = marker(L".screen-shell-smoke");
+#else
         THROW_HR_IF(E_ILLEGAL_METHOD_CALL, host.filename() != L"WindowsTerminal.exe" || !marker(L".portable") || !marker(L".headless-preview") || !marker(L".cold-bind-test") || !marker(L".cold-bind-background") || !marker(L".cold-bind-powershell"));
         const auto smoke = marker(L".cold-bind-powershell-smoke");
         THROW_HR_IF(E_INVALIDARG, smoke != marker(L".cold-bind-background-smoke") || marker(L".cold-bind-split-smoke"));
+#endif
         const auto image = Image();
         const auto workspace = layout / L"Workspace";
         THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), !std::filesystem::is_regular_file(image));

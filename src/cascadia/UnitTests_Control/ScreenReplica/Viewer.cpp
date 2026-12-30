@@ -8,6 +8,7 @@
 #define USE_INTERVAL_TREE_NAMESPACE
 #include <IntervalTree.h>
 #include "AtlasSurface.h"
+#include "ShellWindow.h"
 #else
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
@@ -175,6 +176,7 @@ namespace
         HWND window{};
 #ifdef WT_TEST_SCREEN_REPLICA
         std::unique_ptr<AtlasSurface> surface;
+        ShellWindow shell;
         bool resetPending{};
 
         void recoverIfRequested()
@@ -272,7 +274,16 @@ namespace
             }
             if (const auto self = reinterpret_cast<Display*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA)))
             {
-                if (message == WM_KEYDOWN && !(param & (1ll << 30)))
+#ifdef WT_TEST_SCREEN_REPLICA
+                if (const auto result = self->shell.message(message, key, param))
+                {
+                    return *result;
+                }
+                const auto counter = !self->shell.active();
+#else
+                constexpr bool counter = true;
+#endif
+                if (counter && message == WM_KEYDOWN && !(param & (1ll << 30)))
                 {
                     self->action(key);
                     return 0;
@@ -292,11 +303,11 @@ namespace
                     TextOutW(dc, 14, 10, status, lstrlenW(status));
                     SetTextColor(dc, RGB(217, 225, 240));
 #ifdef WT_TEST_SCREEN_REPLICA
-                    constexpr wchar_t hint[] = L"SPACE   freeze / resume      D   drop one frame      F5   rebuild Atlas      R   replace viewer      ESC   close      |      Read only";
+                    const auto hint = self->shell.active() ? self->shell.hint() : L"SPACE   freeze / resume      D   drop one frame      F5   rebuild Atlas      R   replace viewer      ESC   close      |      Read only";
 #else
-                    constexpr wchar_t hint[] = L"SPACE   freeze / resume         D   drop one frame         R   replace viewer process         ESC   close         |         Read only";
+                    const auto hint = L"SPACE   freeze / resume         D   drop one frame         R   replace viewer process         ESC   close         |         Read only";
 #endif
-                    TextOutW(dc, 14, 33, hint, ARRAYSIZE(hint) - 1);
+                    TextOutW(dc, 14, 33, hint, lstrlenW(hint));
 #ifndef WT_TEST_SCREEN_REPLICA
                     const auto& s = self->surface;
                     if (s && r.right > 0 && r.bottom > Banner && StretchBlt(dc, 0, Banner, r.right, r.bottom - Banner, s->dc, 0, 0, s->width, s->height, SRCCOPY))
@@ -318,7 +329,17 @@ namespace
 
         bool open(const Slot& slot)
         {
-            SetProcessDPIAware();
+            if (slot.presentation == Presentation::Shell)
+            {
+                if (!SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2))
+                {
+                    return false;
+                }
+            }
+            else
+            {
+                SetProcessDPIAware();
+            }
             WNDCLASSW wc{};
             wc.lpfnWndProc = &proc;
             wc.hInstance = GetModuleHandleW(nullptr);
@@ -329,27 +350,44 @@ namespace
                 return false;
             }
 #ifdef WT_TEST_SCREEN_REPLICA
-            constexpr auto name = L"TS5b  /  Atlas";
-            constexpr DWORD style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
+            const auto name = slot.presentation == Presentation::InputSmoke ? L"TS5c  /  Native input test" : (interactive(slot.presentation) ? L"TS5c  /  PowerShell 7 + Atlas" : L"TS5b  /  Atlas");
+            const DWORD style = WS_CLIPCHILDREN | (interactive(slot.presentation) ? WS_OVERLAPPEDWINDOW : (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX));
 #else
             constexpr auto name = L"TS5a  /  GDI";
             constexpr DWORD style = WS_OVERLAPPEDWINDOW;
 #endif
-            const auto title = std::wstring{ name } + L"     Owner PID " + std::to_wstring(slot.ownerPid) + L"     Viewer PID " + std::to_wstring(GetCurrentProcessId()) + L"     Binding " + std::to_wstring(slot.stream.generation);
+            const auto app = slot.applicationPid ? L"     App PID " + std::to_wstring(slot.applicationPid) : std::wstring{};
+            const auto title = std::wstring{ name } + app + L"     Owner PID " + std::to_wstring(slot.ownerPid) + L"     Viewer PID " + std::to_wstring(GetCurrentProcessId()) + L"     Binding " + std::to_wstring(slot.stream.generation);
             RECT r{ 0, 0, 96 * CellWidth, 24 * CellHeight + Banner };
             AdjustWindowRect(&r, style, FALSE);
             window = CreateWindowExW(0, wc.lpszClassName, title.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance, this);
             if (window)
             {
 #ifdef WT_TEST_SCREEN_REPLICA
-                surface = std::make_unique<AtlasSurface>(window, Banner);
+                if (interactive(slot.presentation))
+                {
+                    const auto dpi = slot.presentation == Presentation::Shell ? static_cast<int>(GetDpiForWindow(window)) : 96;
+                    surface = std::make_unique<AtlasSurface>(slot.offscreen ? nullptr : window, Banner, dpi);
+                    shell.initialize(window, surface->cell(), Banner, slot);
+                }
+                else
+                {
+                    surface = std::make_unique<AtlasSurface>(window, Banner);
+                    const auto cell = surface->cell();
+                    RECT fixed{ 0, 0, 96 * cell.width, 24 * cell.height + Banner };
+                    THROW_IF_WIN32_BOOL_FALSE(AdjustWindowRect(&fixed, style, FALSE));
+                    THROW_IF_WIN32_BOOL_FALSE(SetWindowPos(window, nullptr, 0, 0, fixed.right - fixed.left, fixed.bottom - fixed.top, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER));
+                }
 #endif
-                ShowWindow(window, slot.presentation == Presentation::Smoke ? SW_SHOWNOACTIVATE : SW_SHOW);
+                if (!slot.offscreen)
+                {
+                    ShowWindow(window, slot.presentation == Presentation::Smoke || simulatedInput(slot.presentation) ? SW_SHOWNOACTIVATE : SW_SHOW);
+                }
             }
             return window != nullptr;
         }
 
-        bool show(const Sync::Replica& replica, const uint32_t size)
+        bool show(const Sync::Replica& replica, const Slot& slot)
         {
             const auto full = replica.lastWasSnapshot();
 #ifdef WT_TEST_SCREEN_REPLICA
@@ -366,9 +404,18 @@ namespace
             }
 #endif
             snapshots += full;
-            caption = L"REV " + std::to_wstring(replica.revision()) + (full ? L"    FULL    " : L"    DELTA    ") + std::to_wstring(size) + L" bytes      |      snapshots " + std::to_wstring(snapshots) + L"      gaps " + std::to_wstring(repairs);
+            caption = L"REV " + std::to_wstring(replica.revision()) + (full ? L"    FULL    " : L"    DELTA    ") + std::to_wstring(slot.size) + L" bytes      |      snapshots " + std::to_wstring(snapshots) + L"      gaps " + std::to_wstring(repairs);
 #ifdef WT_TEST_SCREEN_REPLICA
-            caption += L"      Atlas rows " + std::to_wstring(surface->receipt().projectedRows) + L"      rebuilds " + std::to_wstring(surface->receipt().recoveries);
+            if (shell.active())
+            {
+                const auto& v = replica.current().view;
+                caption = std::to_wstring(v.columns) + L" x " + std::to_wstring(v.rows) + L"    " + std::to_wstring(surface->receipt().dpi) + L" dpi    |    " + caption;
+                shell.displayed(replica, inputReady(surface->receipt(), slot.offscreen != 0));
+            }
+            else
+            {
+                caption += L"      Atlas rows " + std::to_wstring(surface->receipt().projectedRows) + L"      rebuilds " + std::to_wstring(surface->receipt().recoveries);
+            }
             if (surface->receipt().submission == DXGI_STATUS_OCCLUDED)
             {
                 caption += L"      OCCLUDED";
@@ -383,12 +430,17 @@ namespace
     {
         Sync::Replica replica{ slot.stream };
         Display display;
-        if (!slot.stream.valid() || (slot.presentation != Presentation::None && !display.open(slot)))
+        if (!slot.stream.valid() || (slot.offscreen && !simulatedInput(slot.presentation)) || (slot.presentation != Presentation::None && !display.open(slot)))
         {
             return 3;
         }
 #ifdef WT_TEST_SCREEN_REPLICA
         slot.atlas.enabled = 1;
+#else
+        if (interactive(slot.presentation))
+        {
+            return 3;
+        }
 #endif
         slot.viewerPid = GetCurrentProcessId();
         HANDLE signals[]{ stop, parent, request };
@@ -418,6 +470,12 @@ namespace
                     {
                         return display.replacing ? ReplaceViewer : 0;
                     }
+#ifdef WT_TEST_SCREEN_REPLICA
+                    if (display.shell.pretranslate(msg))
+                    {
+                        continue;
+                    }
+#endif
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
 #ifdef WT_TEST_SCREEN_REPLICA
@@ -425,6 +483,32 @@ namespace
 #endif
                 }
             }
+#ifdef WT_TEST_SCREEN_REPLICA
+            if (const auto dpi = display.shell.takeDpi())
+            {
+                display.surface->rescale(dpi);
+                display.shell.rescaled(display.surface->cell());
+                if (slot.request == Request::Poll && replica.revision())
+                {
+                    display.surface->update(replica, slot.offscreen != 0);
+                    slot.atlas = display.surface->receipt();
+                    display.shell.displayed(replica, inputReady(slot.atlas, slot.offscreen != 0));
+                    const auto& v = replica.current().view;
+                    display.caption = std::to_wstring(v.columns) + L" x " + std::to_wstring(v.rows) + L"    " + std::to_wstring(slot.atlas.dpi) + L" dpi    |    REV " + std::to_wstring(replica.revision()) + L"    Local redraw";
+                    InvalidateRect(display.window, nullptr, FALSE);
+                }
+            }
+            if (display.shell.active() && slot.request == Request::Poll && !slot.size)
+            {
+                display.shell.publish(slot, replica);
+                slot.result = Sync::Result::Applied;
+                continue;
+            }
+            if (display.shell.active() && slot.request != Request::Present)
+            {
+                return 6;
+            }
+#endif
             if (slot.request == Request::Park)
             {
                 if (!SetEvent(response) || WaitForMultipleObjects(ARRAYSIZE(signals), signals, FALSE, 10000) != WAIT_OBJECT_0 + 2)
@@ -494,18 +578,19 @@ namespace
                 }
 #ifdef WT_TEST_SCREEN_REPLICA
                 // The maximum packet is a wire-only test. Verify/Park copy
-                // pre-submit pixels; Present always renders without readback.
+                // pre-submit pixels. Only fixed offscreen input tests also
+                // require a complete WARP readback on every Present.
                 if (slot.result == Sync::Result::Applied && slot.request != Request::VerifyWire)
                 {
                     if (!display.surface)
                     {
                         display.surface = std::make_unique<AtlasSurface>(nullptr, 0);
                     }
-                    display.surface->update(replica, !display.window && slot.request != Request::Present);
+                    display.surface->update(replica, slot.offscreen || (!display.window && slot.request != Request::Present));
                     slot.atlas = display.surface->receipt();
                 }
 #endif
-                if (display.window && slot.result == Sync::Result::Applied && !display.show(replica, slot.size))
+                if (display.window && slot.result == Sync::Result::Applied && !display.show(replica, slot))
                 {
                     return 8;
                 }
@@ -519,6 +604,12 @@ namespace
                 slot.atlas = display.surface->receipt();
 #endif
             }
+#ifdef WT_TEST_SCREEN_REPLICA
+            if (display.shell.active())
+            {
+                display.shell.publish(slot, replica);
+            }
+#endif
             slot.revision = replica.revision();
             slot.size = 0;
             if (slot.request != Request::Present)

@@ -87,10 +87,49 @@ verify per-tab delivery and distinguish live from kept notifications.
 separate read-only **viewer process**, not a separate production server.
 [TS5b](17-terminal-server.md#ts5b-native-atlas-viewer) uses the real Atlas
 renderer in that process and compares its pixels with a local terminal.
+[TS5c](17-terminal-server.md#ts5c-interactive-atlas-viewer) runs a real
+PowerShell behind a replaceable, interactive Atlas window.
 
 Start with [the terminal and its view](attachable-terminals.md) and
 [agent interaction and scheduling](00-agent-interaction.md). A user showing
 or hiding a worker must not change who receives its result or wake the model.
+
+## Try the TS5c PowerShell viewer
+
+**A real local PowerShell 7, not a sandbox.** Use this for short experiments,
+not important work. This separate Debug layout hosts one shell for up to
+15 minutes **including detached time**. It does not adopt an existing shell,
+use the installed Terminal or connect to the U5 preview. PowerShell 7 with
+its bundled PSReadLine must be installed under Program Files.
+
+In a native ARM64 or x64 VS developer PowerShell 7 at the repository root:
+
+```powershell
+$lab = '.\src\cascadia\UnitTests_Control\Run-ScreenReplica.ps1'
+$launch = & $lab -Atlas -PowerShell -StageOnly
+& $launch  # keep this path: staging again creates a different owner
+```
+
+1. Compare the application, owner and viewer PIDs in the title with `$PID`
+   and `$env:WT_SESSION` in the shell. Run `$x = 40` and, optionally, create
+   and enter a subdirectory under the lab's `Workspace`.
+2. Type `$word = '中文'` but **do not press Enter**. Finish choosing any IME
+   candidate first. Press **Ctrl+Shift+R**. Only the viewer PID and binding
+   should change. Press Enter in the new window, then try `$word; $x; $PWD`.
+3. Resize the window. Check `[Console]::WindowWidth` and
+   `[Console]::WindowHeight` against the header. Try scrolling the history
+   and dragging a selection. Clipboard integration is not part of this lab.
+4. Run `Start-Sleep 10; $x += 2; $x` and close the viewer with **X**. After
+   ten seconds, launch **the very same** `ScreenPowerShell.cmd` again. The
+   output should include `42`. Check `$PID; $env:WT_SESSION; $word; $x`
+   again. A second launch while already attached does not start another shell.
+5. Type `exit` to finish, or press **Ctrl+Shift+Q** twice within five seconds
+   to request termination. A subsequent launch starts a new shell. The hidden
+   test host must stay alive for reattachment to work.
+
+The [test results](12-validation-and-proof.md#ts5c-interactive-powershell)
+distinguish an actual window submission, offscreen rendering and application
+input receipts. The counter shortcuts below do **not** apply in this viewer.
 
 ## Try the TS5 screen replica
 

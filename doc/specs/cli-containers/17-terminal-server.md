@@ -14,8 +14,9 @@ The server is not a separate process. B9 demonstrates a living `WindowsTerminal.
 with zero windows, not a surviving server after that process exits.
 [TS5a](#ts5a-a-cross-process-screen-replica) replaces a test viewer across a
 real process boundary while its test owner remains alive. [TS5b](#ts5b-native-atlas-viewer)
-adds native Atlas in the independent viewer, not another parser. The
-[existing release gates](12-validation-and-proof.md#evidence-required-to-advance)
+adds native Atlas in the independent viewer, not another parser.
+[TS5c](#ts5c-interactive-atlas-viewer) adds a return path for input from that
+viewer to one fixed PowerShell session. The [existing release gates](12-validation-and-proof.md#evidence-required-to-advance)
 still apply. TS numbers distinguish this work from the S1–S10 scenarios.
 
 ```text
@@ -519,3 +520,77 @@ font-setting changes, transparent surfaces, soft fonts or graphics support.
 Tests of physical device loss, real cross-monitor DPI, sustained workloads
 and multi-view resource usage remain open. Do not select an IPC mechanism
 or move the registration to `TerminalServer.exe` on this evidence alone.
+
+### TS5c: interactive Atlas viewer
+
+[Try the shell](README.md#try-the-ts5c-powershell-viewer) ·
+[Evidence](12-validation-and-proof.md#ts5c-interactive-powershell)
+
+The viewer is now replaceable **while editing a command**. The owner and
+PowerShell have different jobs: the grid remembers how the prompt looks;
+PSReadLine remembers what the user can edit. Transferring only the displayed
+text to a new shell would reproduce neither the editor nor the runspace.
+
+```text
+pwsh.exe ↔ OpenConsole / ConPTY ↔ ControlCore + Terminal (test owner)
+                                     │                      ↑
+                    snapshot / delta │                      │ ordered input
+                                     ↓                      │
+                                screen replica → Atlas + Win32 HWND
+                                            (one viewer process)
+```
+
+**One owner, one stream at a time.** [ShellOwner](../../../src/cascadia/UnitTests_Control/ScreenReplica/ShellOwner.h)
+starts the fixed U2 workload in a separate `TE.ProcessHost.exe` layout. A
+private Debug connection build, not the ordinary DLL or the U5 layout,
+selects this host. Each binding creates its own viewer, anonymous mapping,
+requests, replies and stop event. The viewer has no ConPTY handle, parser,
+command execution API or access to the owner's text buffer. Its first screen
+is a snapshot. Replacing it discards the display cache, not the session.
+
+**Input is not screen damage.** The [return channel](../../../src/cascadia/UnitTests_Control/ScreenReplica/Interaction.h)
+contains at most 512 typed observations, copied out before dispatch. A poll
+is permitted even when no pixels have changed. Every batch names a session,
+binding and first sequence number. Acknowledgement means the owner accepted
+that prefix, not that the application read it. Consecutive drag samples or
+sizes for one frame can collapse; keys, committed Unicode scalars, focus
+transitions and lifecycle actions cannot. On overflow the viewer fails rather
+than evicting a key or publishing a partial batch. Never replay an uncertain
+input to a replacement.
+
+The owner checks the **whole** batch before dispatch. Events must refer to
+the preceding or newly presented frame, in order: the user can type while
+the next frame is being prepared. The frame includes viewport origin, grid
+and primary/alternate identity. Pointer coordinates are checked again against
+the live viewport. Focus is required for input, replacement and termination;
+a window may detach before its first frame. The last action closes the gate.
+The real window requires `Present1 == S_OK`; an occluded frame is not a new
+input target. A different, explicit test mode uses WARP readbacks with no
+visible window and no desktop input. It is never a fallback for manual use.
+
+**Interpret once.** [ShellWindow](../../../src/cascadia/UnitTests_Control/ScreenReplica/ShellWindow.h)
+handles local Win32 messages, IME result strings, pointer positions, focus
+and display measurements. In-progress composition stays in that HWND and
+blocks replacement and detach. Only committed text crosses the boundary.
+The owner applies keyboard and mouse modes, selection, scrollback, VT
+responses and resize using the existing core. A Win32 character represents
+a key-down: the matching key-up matters even for adjacent identical letters.
+There is no clipboard path. A viewport change does not change the binding.
+The viewer measures full cells at the Atlas font DPI (96–192 in this lab),
+with a 40 × 10 to 200 × 72 grid. Only the owner changes the actual terminal.
+When detached it retains the most recent size. A replacement requests that
+size, reduced if necessary to fit the monitor's work area.
+
+**Lifetimes.** Ctrl+Shift+R retires the viewer and requests a fresh generation;
+X retires it and parks the owner instead. The same staged launcher signals a
+payload-free, layout-specific wake event. The owner waits on both the wake
+and connection end, bounded by the original 15-minute deadline. `exit`, a
+confirmed stop or expiry ends the experiment. A new launch after that is a
+new session. Neither restoring a prompt from an image nor replaying its input
+is a recovery strategy.
+
+This remains a test owner, not a second `ContentManager`, a GUI transfer of
+U5, a new `wtcli` endpoint or the production `TerminalServer.exe`. The pump
+is serialized and polls even on a quiet grid. The next questions are latency
+under sustained output, slow and lost viewers, real IME and multi-monitor
+experience, and integration with the existing owner and GUI adapter.

@@ -43,7 +43,11 @@ traverses the GUI. [TS5a](17-terminal-server.md#ts5a-a-cross-process-screen-repl
 tests full and incremental visible grids in a replaceable diagnostic process.
 [TS5b](17-terminal-server.md#ts5b-native-atlas-viewer) renders the replica
 with native Atlas, compares text frames pixel for pixel, and exercises local
-device recovery. A complete GUI, sustained contention and a measured choice
+device recovery. [TS5c](17-terminal-server.md#ts5c-interactive-atlas-viewer)
+returns ordered interaction to the owning core. A PowerShell runspace and an
+unsubmitted line survive viewer replacement. Closing the viewer can leave
+that shell working without a window until the same lab is reopened. A complete
+GUI, physical input and IME checks, sustained contention and a measured choice
 of transport remain open before TS6. A separate executable is neither required
 for M1 nor a substitute for the M2/M3 gates.
 

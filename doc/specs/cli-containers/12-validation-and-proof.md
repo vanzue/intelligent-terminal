@@ -2482,3 +2482,121 @@ layouts were reclaimed, separately from the manual GDI and Atlas layouts.
 | Native adapter and target | `AtlasDraw.h` `074f7a601`, `AtlasSurface.h` `d9613b1ba`, `AtlasViewer.vcxproj` `aee9003ef` |
 | Test channel and viewer | `Channel.h` `756ccb14d`, `Transport.h` `092c6ebc3`, `Viewer.cpp` `779f329d7` |
 | Oracles and driver | `ControlCoreTests.cpp` `bde4518cd`, `ScreenReplicaTests.cpp` `2c06eac8d`, `Run-ScreenReplica.ps1` `61fc30b97` |
+
+### TS5c interactive PowerShell
+
+[Ownership and channel](17-terminal-server.md#ts5c-interactive-atlas-viewer) ·
+[Manual exercise](README.md#try-the-ts5c-powershell-viewer)
+
+From a restored native ARM64 or x64 VS developer PowerShell 7 at the root:
+
+```powershell
+$lab = '.\src\cascadia\UnitTests_Control\Run-ScreenReplica.ps1'
+& $lab -Atlas -PowerShell -DemoSmoke -Offscreen # explicit WARP readbacks
+& $lab -Atlas -PowerShell -SkipBuild -DemoSmoke -Offscreen -Repeat 3
+& $lab -Atlas -PowerShell -SkipBuild -DemoSmoke -Repeat 3 # requires a visible desktop
+```
+
+The [driver](../../../src/cascadia/UnitTests_Control/Run-ScreenReplica.ps1)
+stages a new directory per invocation. It builds a [distinct test connection](../../../src/cascadia/UnitTests_Control/ScreenReplica/ScreenShell.props)
+for the fixed PowerShell 7 recipe. The [viewer script](../../../src/cascadia/UnitTests_Control/ScreenReplica/ShellExercise.h)
+reacts to its own decoded rows, not control messages containing command text.
+Only smoke presentations run it. No global keystrokes, pointer movement,
+input-method changes or clipboard contents are needed. Fifteen conflicting
+combinations were rejected before staging. Manual staging is separate and
+does not start a shell.
+
+**Admission.** Four additional [in-memory tests](../../../src/cascadia/UnitTests_Control/ScreenReplicaTests.cpp)
+check the presentation fence, queue pressure, binding/focus and invalid
+batches. They cover 512 records plus overflow, wrong acknowledgement, gaps,
+replays, wrong session and generation, skipped and out-of-order display
+revisions, invalid coordinates, non-scalar text and a suffix after a stop.
+An invalid tail does not admit the leading focus gain. An occluded or
+unpresented HWND does not enable real input, even with a valid readback.
+
+**Bytes at the client.** `ScreenInputConpty` uses the existing B7
+[console client](../../../src/cascadia/UnitTests_Control/HeadlessConptyClient.cpp)
+with `focus reflow`. It reads the precise input stream across arbitrary read
+boundaries: gain, loss, gain; `a` and Up or `b` and Down; press, release,
+wheel and committed `中文`; a separate cursor reply, then loss after the
+viewer exits. An extra key while unfocused must send nothing. The client
+reports `ACK-A` and `ACK-B`, confirms the actual 120 × 40 → 80 × 25 resize
+and cursor reply with no viewer, and exits 0. The replacement rejects the
+first viewer's recorded input before receiving any input of its own.
+
+**Real editor and windowless progress.** `ShowScreenPowerShell` checks the
+application's printed PID, `WT_SESSION`, initial directory and UTF-8 code
+page. An arrow inserts `4` to the left of `0`, producing `40`. An early
+failure exposed `:::` instead of `::` and `1...555` instead of `1..55` in
+PSReadLine. Pairing `SendCharEvent` with key-up separates adjacent equal
+Win32 key records. The test now requires the unmodified repeated characters.
+
+1. The first viewer observes a new random runspace value, selects part of
+   the output, scrolls back three lines and returns. Three successive client
+   sizes issue one live resize. PowerShell reports `104x28`. The viewer
+   requests replacement with `U2> $word='中文'` still at cursor column 16,
+   before Enter. The viewer never sends those characters a second time.
+2. The next viewer must first see that partial line. **Only on an idle poll**,
+   with no new screen to acknowledge, it appends a suffix and executes it.
+   Require `中文`, the original PID, counter `41` and runspace value. It closes
+   its own HWND while a barrier holds the next increment.
+3. The owner waits for that process to exit, releases the application and
+   requires `42` with the same runspace value in the core before signalling
+   the driver. Another invocation of the same test layout must wake the
+   existing owner without launching. The third viewer continues the session,
+   verifies the runspace, text and `nested` working directory, and executes
+   `exit 37`. Require the actual process code, parser completion and one more
+   rendering of the final grid, not just the last input acknowledgement.
+
+**Sizing and termination.** An early small-desktop run constrained the
+120 × 40 native probe to 120 × 30 at startup. Its unrequested resize hit the
+existing quota. Only the fixed smoke HWND now allows its prescribed larger
+tracking size. The manual window fits its monitor's work area; neither the
+budget nor the native 120 × 40 assertion was relaxed. `StopScreenPowerShell`
+uses a synthetic DPI notification for its own HWND, holds the outer rectangle
+fixed, and checks Atlas DPI, frame dimensions, the measured 88 × 24 → 60 × 16
+→ 88 × 24 grids and exactly two live resize calls at 96 → 144 → 96 DPI. It
+checks that held-key repeat, an intervening focus loss and a simulated
+composition guard cannot accidentally confirm stop. Two deliberate presses
+retire the session and the duplicate root handle must signal.
+
+**Separate results (ARM64 Debug).** Before the DPI and stop extension, three
+visible native pairs and three visible PowerShell sequences passed with
+actual HWND submissions. For example, owner `76812`, PowerShell `63532`,
+viewers `29264` → `86844` → `4164`, generations `2` → `4` → `6`. The desktop
+then stopped returning successful window presentations; the independent
+TS5b counter also reported `DXGI_STATUS_OCCLUDED` (`087A0001`). The final
+visible rerun stopped in `ScreenInputConpty` after ten occluded submissions,
+before admitting input. It failed the visibility check and is not included
+in the passes below.
+
+The explicit offscreen run and three repeats passed all 16 TAEF invocations
+(native, confirmed stop, wake-only and interactive per round). There were 24
+viewer processes, 127 complete software back-buffer readbacks and **zero**
+visible frames. All 127 submissions reported occlusion. A fixed script can
+advance after a non-solid WARP image, never after an unverified draw. The
+last round kept owner `37288` and PowerShell `48180` while viewers `2520`
+→ `71576` → `81648` changed. All eight PowerShell roots exited and no
+`pwsh.exe` child remained for those owners. The four TS5b Atlas tests and
+three GDI controls also passed, including 13 pixel comparisons (685,368
+pixels, zero differences). No occluded timing is a display benchmark.
+
+The normal and instrumented Debug targets built separately. The regular
+regression group passed 254 TAEF executions, including the four new admission
+cases. Together with the 23 isolated checks above that is 277 passes, not
+counting repeated Control runs. The separate COM callback suite passed 33
+checks. The three connection binaries (ordinary, U5 and screen lab) were
+verified distinct. The viewer imports DirectWrite, D3D11, DXGI and IMM32,
+not TerminalConnection, TerminalApp or the WT Protocol proxy.
+
+The physical keyboard, candidate window, real monitor change, sustained
+workloads and final visible recheck remain separate tasks. Neither the
+legacy protocol nor production ownership changes in this experiment.
+
+| TS5c component | Source blobs over the TS5b snapshot |
+| --- | --- |
+| Input and transport | `Interaction.h` `ec2b856ce`, `Channel.h` `2ce8eae3c`, `Transport.h` `e1870f7a5` |
+| Viewer | `ShellWindow.h` `e4acaf9b8`, `ShellExercise.h` `da9c9671f`, `Viewer.cpp` `4ec54ea96`, `AtlasViewer.vcxproj` `dfba64084` |
+| Rendering | `AtlasDraw.h` `820a6a332`, `AtlasSurface.h` `c6c46d4ca` |
+| Test owner and workload | `ShellOwner.h` `ad296c63f`, `ScreenShell.props` `a2da6d1dc`, `ColdBindPowerShell.h` `202b3f49f`, `ColdBindTrace.h` `0eb3e9947` |
+| Tests and driver | `ControlCoreTests.cpp` `ad223b7a2`, `ScreenReplicaTests.cpp` `328712e64`, `Run-ScreenReplica.ps1` `4a3e5b698` |

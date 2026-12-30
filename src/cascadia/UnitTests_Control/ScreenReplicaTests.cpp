@@ -118,12 +118,167 @@ namespace ControlUnitTests
         TEST_METHOD(CumulativeLimit);
         TEST_METHOD(CoalesceBeforeRevision);
         TEST_METHOD(SynchronizedAndUnsupported);
+        TEST_METHOD(InputPresentationFence);
+        TEST_METHOD(InputQueueAndBackPressure);
+        TEST_METHOD(InputBindingAndFocus);
+        TEST_METHOD(InputInvalidBatches);
         TEST_METHOD(ScreenStreamTransport);
         TEST_METHOD(ScreenStreamCost);
 #ifdef _DEBUG
         TEST_METHOD(AtlasPixelParity);
 #endif
     };
+
+    void ScreenReplicaTests::InputPresentationFence()
+    {
+        ScreenLab::AtlasReceipt r{};
+        VERIFY_IS_FALSE(ScreenLab::inputReady(r, false));
+        r.frames = r.visible = 1;
+        VERIFY_IS_TRUE(ScreenLab::inputReady(r, false));
+        r.submission = DXGI_STATUS_OCCLUDED;
+        ++r.frames;
+        VERIFY_IS_FALSE(ScreenLab::inputReady(r, false)); // Previous success cannot cover a failed presentation.
+        r.software = r.hasInk = 1;
+        r.readbacks = r.frames;
+        r.visible = 0;
+        VERIFY_IS_FALSE(ScreenLab::inputReady(r, false)); // No WARP fallback for a real window.
+        VERIFY_IS_TRUE(ScreenLab::inputReady(r, true));
+        --r.readbacks;
+        VERIFY_IS_FALSE(ScreenLab::inputReady(r, true));
+        r.readbacks = r.frames;
+        r.hasInk = 0;
+        VERIFY_IS_FALSE(ScreenLab::inputReady(r, true));
+        r.hasInk = 1;
+        r.submission = E_FAIL;
+        VERIFY_IS_FALSE(ScreenLab::inputReady(r, true));
+    }
+
+    void ScreenReplicaTests::InputQueueAndBackPressure()
+    {
+        namespace I = ScreenLab::Interaction;
+        using K = I::Kind;
+        I::Queue queue;
+        I::Batch batch;
+        const I::Frame frame{ 1, { 88, 24 }, 0 };
+        VERIFY_IS_FALSE(queue.push({ K::Focus })); // No visible Present1 yet.
+        queue.presented(frame);
+        VERIFY_IS_TRUE(queue.push({ K::Focus }));
+        for (uint16_t x = 90; x <= 120; ++x)
+        {
+            THROW_HR_IF(E_FAIL, !queue.push({ K::Resize, 0, 0, 0, x, 25 }));
+        }
+        VERIFY_IS_TRUE(queue.push({ K::Character, 0, ':' }) && queue.push({ K::Character, 0, ':' }));
+        VERIFY_IS_TRUE(queue.push({ K::Resize, 0, 0, 0, 104, 28 }));
+        VERIFY_IS_TRUE(queue.push({ K::Press, 0, 0, 0, 0, 4 }));
+        for (uint16_t x = 1; x < 88; ++x)
+        {
+            THROW_HR_IF(E_FAIL, !queue.push({ K::Drag, 0, 0, 0, x, 4 }));
+        }
+        VERIFY_IS_TRUE(queue.push({ K::Release, 0, 0, 0, 87, 4 }));
+        VERIFY_IS_TRUE(queue.publish(batch, testStream, 0));
+        VERIFY_IS_TRUE(batch.count == 8 && batch.first == 1 && batch.events[1].x == 120 && batch.events[4].x == 104 && batch.events[6].x == 87);
+        VERIFY_IS_TRUE(batch.events[2].code == ':' && batch.events[3].code == ':');
+        I::Gate gate{ testStream };
+        VERIFY_IS_TRUE(gate.accept(batch, frame));
+        VERIFY_IS_TRUE(queue.push({ K::Commit, 0, 0x1f600 }));
+        VERIFY_IS_FALSE(queue.publish(batch, testStream, 7));
+        VERIFY_IS_TRUE(queue.publish(batch, testStream, 8) && batch.first == 9 && batch.count == 1 && gate.accept(batch, frame));
+        VERIFY_IS_TRUE(queue.publish(batch, testStream, 9) && !batch.count && gate.accept(batch, frame));
+        for (unsigned i = 0; i < batch.events.size(); ++i)
+        {
+            THROW_HR_IF(E_FAIL, !queue.push({ K::Character, 0, 'x' }));
+        }
+        VERIFY_IS_FALSE(queue.push({ K::Character, 0, 'z' }));
+        VERIFY_IS_TRUE(queue.overflowed() && !queue.publish(batch, testStream, 9)); // Never silently evict a key or send a prefix.
+    }
+
+    void ScreenReplicaTests::InputBindingAndFocus()
+    {
+        namespace I = ScreenLab::Interaction;
+        using K = I::Kind;
+        const I::Frame first{ 3, { 88, 24 }, 10 };
+        const I::Frame next{ 5, { 88, 24 }, 11 }; // Revision 4 was occluded.
+        I::Gate gate{ testStream };
+        I::Queue queue;
+        I::Batch batch;
+        queue.presented(first);
+        VERIFY_IS_TRUE(queue.push({ K::Focus }) && queue.publish(batch, testStream, 0));
+        I::Gate other{ { { 42 }, 4 } };
+        I::Gate foreign{ { { 41 }, 2 } };
+        VERIFY_IS_TRUE(!other.accept(batch, first) && !foreign.accept(batch, first));
+        VERIFY_IS_TRUE(gate.accept(batch, first) && gate.focused() && gate.accepted() == 1);
+        VERIFY_IS_FALSE(gate.accept(batch, first)); // Replay.
+        VERIFY_IS_TRUE(queue.push({ K::Character, 0, 'r' }));
+        queue.presented(next);
+        VERIFY_IS_TRUE(queue.push({ K::Blur }) && queue.publish(batch, testStream, 1));
+        std::swap(batch.events[0], batch.events[1]);
+        VERIFY_IS_FALSE(gate.accept(batch, next));
+        std::swap(batch.events[0], batch.events[1]);
+        batch.events[0].frame.revision = 4;
+        VERIFY_IS_FALSE(gate.accept(batch, next));
+        batch.events[0].frame = first;
+        ++batch.first;
+        VERIFY_IS_FALSE(gate.accept(batch, next)); // No gaps in input.
+        --batch.first;
+        VERIFY_IS_TRUE(gate.accept(batch, next) && !gate.focused() && gate.accepted() == 3);
+        batch.first = 4;
+        batch.count = 1;
+        for (const auto event : { I::Event{ K::Key, 0, VK_UP }, I::Event{ K::Character, 0, 'x' }, I::Event{ K::Commit, 0, 0x4e2d }, I::Event{ K::Press }, I::Event{ K::Stop }, I::Event{ K::Replace } })
+        {
+            batch.events[0] = event;
+            batch.events[0].frame = next;
+            VERIFY_IS_FALSE(gate.accept(batch, next));
+        }
+        VERIFY_IS_TRUE(queue.push({ K::Detach }) && queue.closed() && !queue.push({ K::Focus }));
+        VERIFY_IS_TRUE(queue.publish(batch, testStream, 3) && gate.accept(batch, next) && gate.closed());
+        VERIFY_IS_TRUE(queue.publish(batch, testStream, 4) && !gate.accept(batch, next));
+        I::Queue closing;
+        VERIFY_IS_TRUE(closing.push({ K::Detach }) && closing.publish(batch, testStream, 0));
+        VERIFY_IS_TRUE(I::Gate{ testStream }.accept(batch, {})); // X before first presentation.
+    }
+
+    void ScreenReplicaTests::InputInvalidBatches()
+    {
+        namespace I = ScreenLab::Interaction;
+        using K = I::Kind;
+        I::Gate gate{ testStream };
+        const I::Frame shown{ 1, { 80, 25 }, 0 };
+        I::Batch batch{ testStream, 1, 2 };
+        batch.events[0] = { K::Focus };
+        batch.events[0].frame = shown;
+        const I::Event bad[]{
+            { K::Commit, 0, 0xd800 },
+            { K::Commit, 0, '\r' },
+            { K::Character, 0, 0x110000 },
+            { K::Character, 0xffff, 'a' },
+            { K::Key, 0, VK_LEFT, 256 },
+            { K::Key, 0, 'X' },
+            { K::Press, 0, 0, 0, 80, 0 },
+            { K::Release, 0, 0, 0, 1, 25 },
+            { K::Wheel },
+            { K::Resize, 0, 0, 0, 39, 10 },
+            { K::Resize, 0, 0, 0, 200, 73 },
+            { static_cast<K>(0xffff) },
+        };
+        for (const auto& invalid : bad)
+        {
+            batch.events[1] = invalid;
+            batch.events[1].frame = shown;
+            VERIFY_IS_TRUE(!gate.accept(batch, shown) && !gate.accepted() && !gate.focused());
+        }
+        batch.events[1] = { K::Stop };
+        batch.events[1].frame = shown;
+        batch.events[2] = batch.events[0];
+        batch.count = 513;
+        VERIFY_IS_FALSE(gate.accept(batch, shown));
+        batch.count = 3;
+        VERIFY_IS_FALSE(gate.accept(batch, shown)); // A stop cannot have a suffix.
+        batch.count = 2;
+        batch.events[1].frame.alternate = true;
+        VERIFY_IS_FALSE(gate.accept(batch, shown));
+        batch.events[1].frame = shown;
+        VERIFY_IS_TRUE(gate.accept(batch, shown) && gate.closed() && gate.accepted() == 2);
+    }
 
     void ScreenReplicaTests::ClustersAndRenditions()
     {
