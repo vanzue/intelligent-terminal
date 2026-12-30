@@ -86,7 +86,7 @@ namespace ControlUnitTests::ScreenLab
         uint8_t data[Sync::MaxBytes];
         AtlasReceipt atlas;
         Interaction::Grid initial;
-        uint32_t applicationPid, offscreen;
+        uint32_t applicationPid, offscreen, promptGlyphs;
         uint64_t accepted;
         Interaction::Batch input;
     };

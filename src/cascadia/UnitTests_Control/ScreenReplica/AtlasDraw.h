@@ -96,7 +96,9 @@ namespace Microsoft::Console::Render
                 pixels.clear();
                 return S_OK;
             }
-            RETURN_HR_IF(E_UNEXPECTED, (frame.dxgi.adapterFlags & DXGI_ADAPTER_FLAG_SOFTWARE) == 0);
+            // Offscreen comparisons require WARP. The fixed PSReadLine
+            // smoke case also checks its own HWND back buffer before Present1.
+            RETURN_HR_IF(E_UNEXPECTED, !frame.s->target->hwnd && !receipt.software);
             const auto count = static_cast<size_t>(size.x) * size.y;
             RETURN_HR_IF(E_BOUNDS, !count || count > ::Microsoft::Terminal::ScreenSync::MaxBytes / sizeof(uint32_t));
             wil::com_ptr<ID3D11Texture2D> buffer;

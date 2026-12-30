@@ -71,6 +71,7 @@ namespace ControlUnitTests::ScreenLab
         uint64_t applyNs() const noexcept { return _slot->applyNs; }
         AtlasReceipt atlas() const noexcept { return _slot->atlas; }
         const wchar_t* target() const noexcept { return _offscreen ? L"WARP" : L"HWND"; }
+        uint32_t promptGlyphs() const noexcept { return _slot->promptGlyphs; }
 
         bool offscreen() const noexcept { return _offscreen; }
         bool ready() const noexcept { return inputReady(_slot->atlas, _offscreen); }

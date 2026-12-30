@@ -29,6 +29,7 @@ namespace ControlUnitTests::ScreenLab
         bool active() const noexcept { return _window != nullptr; }
         bool closed() const noexcept { return _queue.closed(); }
         int takeDpi() noexcept { return _composing || closed() ? 0 : std::exchange(_pendingDpi, 0); }
+        bool takeRedraw() noexcept { return !closed() && std::exchange(_redraw, false); }
         void rescaled(til::size cell) noexcept
         {
             _cell = cell;
@@ -52,7 +53,15 @@ namespace ControlUnitTests::ScreenLab
             {
                 return L"Press Ctrl+Shift+Q again within 5 seconds to end this PowerShell session.";
             }
-            return L"Ctrl+Shift+R   replace viewer     X   detach     Launch again to resume     exit   finish     |     15 min lab";
+            if (!_ready)
+            {
+                return L"Waiting for a visible Atlas frame. Input paused. Click the window or press Ctrl+Shift+F5 to redraw.";
+            }
+            if (!_focused)
+            {
+                return L"Click inside the terminal to type.     Ctrl+Shift+F5   redraw     X   detach     |     15 min lab";
+            }
+            return L"Ctrl+Shift+R   replace viewer     Ctrl+Shift+F5   redraw     X   detach     exit   finish     |     15 min lab";
         }
 
         void displayed(const Sync::Replica& replica, const bool submitted)
@@ -109,6 +118,10 @@ namespace ControlUnitTests::ScreenLab
             }
             if (msg.message == WM_LBUTTONDOWN || msg.message == WM_LBUTTONUP || msg.message == WM_MOUSEMOVE || msg.message == WM_MOUSEWHEEL)
             {
+                if (msg.message == WM_LBUTTONDOWN && !_smoke && !closed() && !_composing)
+                {
+                    _redraw = true;
+                }
                 if (_smoke || closed() || !_ready || _composing || _pendingDpi)
                 {
                     return true;
@@ -146,7 +159,9 @@ namespace ControlUnitTests::ScreenLab
             case WM_KILLFOCUS:
                 if (!_smoke)
                 {
+                    _redraw |= message == WM_SETFOCUS;
                     focus(message == WM_SETFOCUS);
+                    InvalidateRect(_window, nullptr, FALSE);
                 }
                 break;
             case WM_CAPTURECHANGED:
@@ -162,9 +177,14 @@ namespace ControlUnitTests::ScreenLab
                 SetWindowPos(_window, nullptr, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOZORDER);
                 return 0;
             }
+            case WM_DISPLAYCHANGE:
+            case WM_SHOWWINDOW:
+                _redraw = !_smoke;
+                break;
             case WM_SIZE:
                 if (value != SIZE_MINIMIZED)
                 {
+                    _redraw = !_smoke;
                     sizeChanged();
                 }
                 break;
@@ -349,8 +369,13 @@ namespace ControlUnitTests::ScreenLab
 
         bool keyDown(uint16_t vk, uint16_t scan, uint16_t flags, bool repeated = false) noexcept
         {
-            if ((flags & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) && (flags & SHIFT_PRESSED) && !(flags & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) && (vk == 'R' || vk == 'Q'))
+            if ((flags & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) && (flags & SHIFT_PRESSED) && !(flags & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) && (vk == 'R' || vk == 'Q' || vk == VK_F5))
             {
+                if (vk == VK_F5)
+                {
+                    _redraw = true;
+                    return true;
+                }
                 if (!repeated && _focused)
                 {
                     if (vk == 'R')
@@ -475,7 +500,7 @@ namespace ControlUnitTests::ScreenLab
         unsigned _step{};
         wchar_t _high{};
         Presentation _workload{};
-        bool _smoke{}, _focused{}, _ready{}, _dragging{}, _composing{};
+        bool _smoke{}, _focused{}, _ready{}, _dragging{}, _composing{}, _redraw{};
     };
 }
 

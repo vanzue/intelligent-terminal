@@ -303,7 +303,7 @@ namespace ControlUnitTests::ScreenLab
             }
             if (_smoke && !_stopOnly)
             {
-                THROW_HR_IF(E_FAIL, generation != 6 || !ended.wait(0) || trace.starts != 1 || !_matchedSession);
+                THROW_HR_IF(E_FAIL, generation != 6 || !ended.wait(0) || trace.starts != 1 || !_matchedSession || !_contrast);
                 THROW_HR_IF(E_FAIL, _stats.resizes != 1 || trace.resizes != initialResizes + 1 || _stats.commits != 2 || _stats.keys != 2 || _stats.selections != 1 || _stats.wheels != 2);
                 THROW_HR_IF(E_FAIL, core.HeadlessDrainStatus() != Connection::DrainStatus::Complete || !core.FinalizedAtMs());
                 Sync::Image result;
@@ -337,6 +337,35 @@ namespace ControlUnitTests::ScreenLab
         {
             const auto& v = image.view;
             THROW_HR_IF(E_FAIL, receipt.width != receipt.cellWidth * v.columns || receipt.height != receipt.cellHeight * v.rows);
+            // This is a fixed PSReadLine sample, not an arbitrary application:
+            // both the prompt and the indexed syntax highlighting must be legible.
+            if (!_contrast)
+            {
+                for (const auto& line : image.lines)
+                {
+                    if (line.text.starts_with(L"U2> $word='\u4e2d\u6587'") && v.cursor.x == 16)
+                    {
+                        size_t run{};
+                        for (uint16_t x = 0; x < 16; ++x)
+                        {
+                            if (x >= line.runs[run].end)
+                            {
+                                ++run;
+                            }
+                            const auto& style = line.runs[run];
+                            const auto fg = style.foreground;
+                            const auto bg = style.background;
+                            const auto contrast = std::max({ std::abs(GetRValue(fg) - GetRValue(bg)), std::abs(GetGValue(fg) - GetGValue(bg)), std::abs(GetBValue(fg) - GetBValue(bg)) });
+                            if (line.glyph(x) != L" " && !line.glyph(x).empty() && contrast < 64)
+                            {
+                                WEX::Logging::Log::Comment(fmt::format(L"TS5c invisible PSReadLine cell={} fg={:08X} bg={:08X}", x, style.foreground, style.background).c_str());
+                                THROW_HR(E_FAIL);
+                            }
+                        }
+                        _contrast = true;
+                    }
+                }
+            }
             if (!_matchedSession)
             {
                 _matchedSession = contains(image, L"U2-READY-" + std::to_wstring(_pid) + L"-" + _session + L"-Workspace-65001");
@@ -489,14 +518,15 @@ namespace ControlUnitTests::ScreenLab
                 if (stream.generation == 4)
                 {
                     THROW_HR_IF(E_FAIL, result != Kind::Detach || !idleEdit || !contains(publisher.current(), L"BACK:\u4e2d\u6587:41:" + std::to_wstring(_pid) + L":" + _nonce));
-                    WEX::Logging::Log::Comment(L"TS5c idle edit delivered without a new frame");
+                    WEX::Logging::Log::Comment(fmt::format(L"TS5c idle edit delivered without a new frame; PSReadLine glyphs with ink={}/13", viewer.promptGlyphs()).c_str());
+                    THROW_HR_IF(E_FAIL, viewer.promptGlyphs() != 13);
                 }
             }
             return result;
         }
 
         std::filesystem::path _directory;
-        bool _smoke{}, _stopOnly{}, _matchedSession{};
+        bool _smoke{}, _stopOnly{}, _matchedSession{}, _contrast{};
         std::optional<Interaction::Grid> _scaled;
         DWORD _pid{};
         std::wstring _prefix, _session, _nonce;

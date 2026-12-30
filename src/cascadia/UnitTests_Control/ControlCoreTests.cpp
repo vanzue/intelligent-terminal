@@ -14,6 +14,7 @@
 #include "ScreenReplica/Transport.h"
 #ifdef _DEBUG
 #include "ScreenReplica/ShellOwner.h"
+#include "../../types/inc/colorTable.hpp"
 #endif
 #include "MockControlSettings.h"
 #include "MockConnection.h"
@@ -2631,6 +2632,18 @@ namespace ControlUnitTests
         VERIFY_SUCCEEDED(connection.as<::Microsoft::Terminal::IHeadlessLifetime>()->RetainReservation(token.get()));
         const auto settings = winrt::make_self<MockControlSettings>();
         settings->HistorySize(1024);
+        // Unlike TerminalSettings, the mock has no fallback ANSI palette.
+        // PSReadLine selects indexed colors for commands, strings and variables.
+        // Install the normal Campbell palette before the first parser write.
+        using Color = winrt::Microsoft::Terminal::Core::Color;
+        std::array<Color, 16> palette{};
+        const auto campbell = Utils::CampbellColorTable();
+        VERIFY_ARE_EQUAL(palette.size(), campbell.size());
+        std::ranges::transform(campbell, palette.begin(), [](const auto color) { return static_cast<Color>(color); });
+        settings->SetColorTable(palette);
+        settings->DefaultForeground(til::color{ 0xee, 0xf3, 0xff });
+        settings->DefaultBackground(til::color{ 0x0c, 0x13, 0x20 });
+        settings->SelectionBackground(til::color{ 0x34, 0x56, 0x76 });
         const auto core = winrt::make_self<Control::implementation::ControlCore>(*settings, *settings, connection);
         VERIFY_SUCCEEDED(core->RetainReservation(token.get()));
         VERIFY_IS_TRUE(core->InitializeHeadless({ 88, 24 }));

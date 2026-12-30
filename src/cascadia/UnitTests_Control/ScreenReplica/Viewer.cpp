@@ -179,6 +179,40 @@ namespace
         ShellWindow shell;
         bool resetPending{};
 
+        // Fixed automation only. A visible cursor somewhere on a black
+        // buffer cannot prove the prompt or a colored token was rendered.
+        uint32_t promptInk(const Sync::Image& image) const
+        {
+            const auto& pixels = surface->pixels();
+            const auto a = surface->receipt();
+            const auto y = image.view.cursor.y - image.view.top;
+            THROW_HR_IF(E_UNEXPECTED, y < 0 || y >= image.view.rows || pixels.size() != static_cast<size_t>(a.width) * a.height);
+            const auto& row = image.lines[y];
+            THROW_HR_IF(E_UNEXPECTED, !row.text.starts_with(L"U2> $word='\u4e2d\u6587'") || image.view.cursor.x != 16);
+            uint32_t count{};
+            for (uint32_t x = 0; x < 16; ++x)
+            {
+                if (row.glyph(x).empty() || row.glyph(x) == L" ")
+                {
+                    continue;
+                }
+                const auto end = (x + 1 < 16 && row.glyph(x + 1).empty() ? x + 2 : x + 1) * a.cellWidth;
+                const auto top = y * a.cellHeight;
+                bool ink{};
+                for (auto py = top; py < top + a.cellHeight && !ink; ++py)
+                {
+                    for (auto px = x * a.cellWidth; px < end; ++px)
+                    {
+                        const auto pixel = pixels[py * a.width + px];
+                        // The fixed dark background is below 64 on all channels.
+                        ink |= std::max({ GetBValue(pixel), GetGValue(pixel), GetRValue(pixel) }) >= 64;
+                    }
+                }
+                count += ink;
+            }
+            return count;
+        }
+
         void recoverIfRequested()
         {
             // Run outside WndProc. A quiet terminal needs no new publication
@@ -350,7 +384,7 @@ namespace
                 return false;
             }
 #ifdef WT_TEST_SCREEN_REPLICA
-            const auto name = slot.presentation == Presentation::InputSmoke ? L"TS5c  /  Native input test" : (interactive(slot.presentation) ? L"TS5c  /  PowerShell 7 + Atlas" : L"TS5b  /  Atlas");
+            const auto name = slot.presentation == Presentation::InputSmoke ? L"TS5c  /  Native input test" : (interactive(slot.presentation) ? L"TS5c.1  /  PowerShell 7 + Atlas" : L"TS5b  /  Atlas");
             const DWORD style = WS_CLIPCHILDREN | (interactive(slot.presentation) ? WS_OVERLAPPEDWINDOW : (WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX));
 #else
             constexpr auto name = L"TS5a  /  GDI";
@@ -484,19 +518,23 @@ namespace
                 }
             }
 #ifdef WT_TEST_SCREEN_REPLICA
-            if (const auto dpi = display.shell.takeDpi())
+            const auto redraw = display.shell.takeRedraw();
+            const auto dpi = display.shell.takeDpi();
+            if (dpi)
             {
                 display.surface->rescale(dpi);
                 display.shell.rescaled(display.surface->cell());
-                if (slot.request == Request::Poll && replica.revision())
-                {
-                    display.surface->update(replica, slot.offscreen != 0);
-                    slot.atlas = display.surface->receipt();
-                    display.shell.displayed(replica, inputReady(slot.atlas, slot.offscreen != 0));
-                    const auto& v = replica.current().view;
-                    display.caption = std::to_wstring(v.columns) + L" x " + std::to_wstring(v.rows) + L"    " + std::to_wstring(slot.atlas.dpi) + L" dpi    |    REV " + std::to_wstring(replica.revision()) + L"    Local redraw";
-                    InvalidateRect(display.window, nullptr, FALSE);
-                }
+            }
+            // A quiet shell may not send another frame after a focus or
+            // display transition. Restore the current replica, not its input.
+            if ((dpi || redraw) && slot.request == Request::Poll && replica.revision())
+            {
+                display.surface->update(replica, slot.offscreen != 0);
+                slot.atlas = display.surface->receipt();
+                display.shell.displayed(replica, inputReady(slot.atlas, slot.offscreen != 0));
+                const auto& v = replica.current().view;
+                display.caption = std::to_wstring(v.columns) + L" x " + std::to_wstring(v.rows) + L"    " + std::to_wstring(slot.atlas.dpi) + L" dpi    |    REV " + std::to_wstring(replica.revision()) + L"    Local redraw";
+                InvalidateRect(display.window, nullptr, FALSE);
             }
             if (display.shell.active() && slot.request == Request::Poll && !slot.size)
             {
@@ -577,17 +615,21 @@ namespace
                     ++display.repairs;
                 }
 #ifdef WT_TEST_SCREEN_REPLICA
-                // The maximum packet is a wire-only test. Verify/Park copy
-                // pre-submit pixels. Only fixed offscreen input tests also
-                // require a complete WARP readback on every Present.
+                // Verify/Park and fixed automation only. Never read pixels
+                // from the manual PowerShell or the interactive counter.
                 if (slot.result == Sync::Result::Applied && slot.request != Request::VerifyWire)
                 {
                     if (!display.surface)
                     {
                         display.surface = std::make_unique<AtlasSurface>(nullptr, 0);
                     }
-                    display.surface->update(replica, slot.offscreen || (!display.window && slot.request != Request::Present));
+                    const auto checkPrompt = slot.presentation == Presentation::ShellSmoke && slot.stream.generation == 4 && replica.revision() == 1;
+                    display.surface->update(replica, checkPrompt || slot.offscreen || (!display.window && slot.request != Request::Present), redraw);
                     slot.atlas = display.surface->receipt();
+                    if (checkPrompt)
+                    {
+                        slot.promptGlyphs = display.promptInk(replica.current());
+                    }
                 }
 #endif
                 if (display.window && slot.result == Sync::Result::Applied && !display.show(replica, slot))

@@ -44,14 +44,14 @@ namespace ControlUnitTests::ScreenLab
             _fontChanged = true;
         }
 
-        void update(const Sync::Replica& replica, const bool readback)
+        void update(const Sync::Replica& replica, const bool readback, const bool redraw = false)
         {
             using Clock = std::chrono::steady_clock;
             const auto begin = Clock::now();
             const auto& image = replica.current();
             const auto& view = image.view;
             const auto fresh = std::exchange(_fontChanged, false) || !_buffer || !_view.sameGrid(view);
-            const auto all = fresh || replica.lastWasSnapshot() || _draw.receipt.revision + 1 != replica.revision();
+            const auto all = redraw || fresh || replica.lastWasSnapshot() || _draw.receipt.revision + 1 != replica.revision();
             const til::size pixels{ view.columns * _cell.width, view.rows * _cell.height };
             THROW_HR_IF(E_BOUNDS, !view.valid() || pixels.width > 4096 || pixels.height > (_child ? 3072 : 2160));
             if (fresh)

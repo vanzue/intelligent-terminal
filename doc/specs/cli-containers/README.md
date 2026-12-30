@@ -127,9 +127,16 @@ $launch = & $lab -Atlas -PowerShell -StageOnly
    to request termination. A subsequent launch starts a new shell. The hidden
    test host must stay alive for reattachment to work.
 
+The updated **TS5c.1** window uses Terminal's Campbell ANSI palette. Wait
+for the `PS>` prompt before typing. A click, restored focus or a display
+change asks Atlas to redraw even on a quiet shell. **Ctrl+Shift+F5** requests
+that same local redraw; it does not send a command or restart PowerShell.
+If the header says input is paused, wait for a visible frame before typing.
+
 The [test results](12-validation-and-proof.md#ts5c-interactive-powershell)
-distinguish an actual window submission, offscreen rendering and application
-input receipts. The counter shortcuts below do **not** apply in this viewer.
+distinguish an actual window submission, [readable command text](12-validation-and-proof.md#ts5c1-powershell-text-visibility),
+offscreen rendering and application input receipts. The counter shortcuts
+below do **not** apply in this viewer.
 
 ## Try the TS5 screen replica
 

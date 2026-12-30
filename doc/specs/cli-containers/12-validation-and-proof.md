@@ -2600,3 +2600,30 @@ legacy protocol nor production ownership changes in this experiment.
 | Rendering | `AtlasDraw.h` `820a6a332`, `AtlasSurface.h` `c6c46d4ca` |
 | Test owner and workload | `ShellOwner.h` `ad296c63f`, `ScreenShell.props` `a2da6d1dc`, `ColdBindPowerShell.h` `202b3f49f`, `ColdBindTrace.h` `0eb3e9947` |
 | Tests and driver | `ControlCoreTests.cpp` `ad223b7a2`, `ScreenReplicaTests.cpp` `328712e64`, `Run-ScreenReplica.ps1` `4a3e5b698` |
+
+### TS5c.1 PowerShell text visibility
+
+A successful `Present1` and a correct decoded command line did not guarantee
+that the user could read it. The screen lab's `MockControlSettings` lacked the
+normal settings adapter's ANSI palette fallback. On a fixed PSReadLine line
+the first `$` (cell 4) was `fg=FF000000 bg=00000000`: the alpha bytes differ,
+but both RGB values are black. The initial uncolored banner could still be
+white. This reproduced one cause of invisible command text, not every possible
+blank-window condition.
+
+The PowerShell fixture now supplies the existing Campbell table before grid
+creation, with explicit default text, background and selection colors. The
+viewer requests a full local redraw on focus, click, restore and display
+changes, or Ctrl+Shift+F5, even without new application output. Input still
+requires a successful window presentation. The header distinguishes a paused
+presentation from a window that needs keyboard focus.
+
+The fixed test first checks the resolved foreground/background contrast for
+each non-space glyph of `U2> $word='中文'`. On generation 4 it then examines
+that row in the actual Atlas back buffer before the first submission. Every
+one of the 13 glyphs must contain ink, including the colored token and the two
+wide characters. A visible cursor elsewhere is insufficient. This extra HWND
+readback is confined to the synthetic smoke workload; manual sessions do not
+read back user pixels. The old configuration failed at cell 4. Both the WARP
+and visible HWND runs passed with 13/13 glyphs after the fix. This tests the
+rendered buffer, not physical scan-out or the user's keyboard or IME.
