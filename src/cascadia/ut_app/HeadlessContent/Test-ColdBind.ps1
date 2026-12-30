@@ -14,6 +14,8 @@
 # printed executable to find the original owner, not a second staged layout.
 # -PowerShell explicitly opts a fresh layout into real local PowerShell 7 sessions.
 # -PowerShellSmoke is separate and runs only the built-in state/exit checks.
+# -Workspace is U6: boot directly into a managed PowerShell, no guide process.
+# -WorkspaceSmoke drives only a new marked U6 layout using fixed test actions.
 # -SplitSmoke mounts one fixed pad beside the real guide and drives pane chrome.
 # Add -Mismatch for rollback in a deliberately too-short tab. -StageOnly creates
 # a fresh manual layout without opening it; reuse the printed executable.
@@ -38,6 +40,8 @@ param(
     [switch] $SplitSmoke,
     [switch] $PowerShell,
     [switch] $PowerShellSmoke,
+    [switch] $Workspace,
+    [switch] $WorkspaceSmoke,
     [switch] $SessionSmoke,
     [switch] $CloseAtLaunch,
     [switch] $LifetimeOnly,
@@ -48,15 +52,16 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($CloseAtLaunch -and !$SessionSmoke) { throw 'Use -CloseAtLaunch only with -SessionSmoke.' }
 if ($LifetimeOnly -and !$BackgroundSmoke) { throw 'Use -LifetimeOnly only with -BackgroundSmoke.' }
-$shellLab = $PowerShell -or $PowerShellSmoke
+$workspaceLab = $Workspace -or $WorkspaceSmoke
+$shellLab = $PowerShell -or $PowerShellSmoke -or $workspaceLab
 $shelf = $Background -or $BackgroundSmoke -or $SplitSmoke -or $shellLab
 $pad = $Manual -or $ManualSmoke -or $shelf
-$handsOn = $Manual -or $Background -or $PowerShell
-if ($StageOnly -and !$handsOn) { throw 'Use -StageOnly with -Manual, -Background or -PowerShell.' }
+$handsOn = $Manual -or $Background -or $PowerShell -or $Workspace
+if ($StageOnly -and !$handsOn) { throw 'Use -StageOnly with -Manual, -Background, -PowerShell or -Workspace.' }
 if ($SessionSmoke -and ($pad -or $Focus -or $Interaction -or $Lifecycle -or $Reflow -or $Rebind -or $Mismatch)) {
     throw 'Run -SessionSmoke on its own portable layout.'
 }
-if ($pad -and ((@($Manual, $ManualSmoke, $Background, $BackgroundSmoke, $SplitSmoke, $PowerShell, $PowerShellSmoke | Where-Object { $_ }).Count -ne 1) -or
+if ($pad -and ((@($Manual, $ManualSmoke, $Background, $BackgroundSmoke, $SplitSmoke, $PowerShell, $PowerShellSmoke, $Workspace, $WorkspaceSmoke | Where-Object { $_ }).Count -ne 1) -or
     $Focus -or $Interaction -or $Lifecycle -or $Reflow -or $Rebind -or ($Mismatch -and !$SplitSmoke) -or ($handsOn -and $Repeat -ne 1))) {
     throw 'Choose one manual or smoke workload. Only smoke modes support -Repeat.'
 }
@@ -106,11 +111,12 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
         if ($SessionSmoke) { New-Item -ItemType File "$layout\.cold-bind-session-smoke" | Out-Null }
         if ($CloseAtLaunch) { New-Item -ItemType File "$layout\.cold-bind-startup-close" | Out-Null }
         if ($shelf) { New-Item -ItemType File "$layout\.cold-bind-background" | Out-Null }
-        if ($BackgroundSmoke -or $SplitSmoke -or $PowerShellSmoke) { New-Item -ItemType File "$layout\.cold-bind-background-smoke" | Out-Null }
+        if ($BackgroundSmoke -or $SplitSmoke -or $PowerShellSmoke -or $WorkspaceSmoke) { New-Item -ItemType File "$layout\.cold-bind-background-smoke" | Out-Null }
+        if ($workspaceLab) { New-Item -ItemType File "$layout\.cold-bind-workspace" | Out-Null }
         if ($shellLab) {
             New-Item -ItemType Directory "$layout\Workspace" | Out-Null
             New-Item -ItemType File "$layout\.cold-bind-powershell" | Out-Null
-            if ($PowerShellSmoke) {
+            if ($PowerShellSmoke -or $WorkspaceSmoke) {
                 New-Item -ItemType Directory "$layout\Workspace\nested" | Out-Null
                 New-Item -ItemType File "$layout\.cold-bind-powershell-smoke" | Out-Null
             }
@@ -159,7 +165,8 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
             $config.sidebarSessionAutoDiscoveryEnabled = $false
         }
         if ($pad) {
-            # The ordinary first tab in each window is a static guide, not cmd.
+            # Keep the ordinary profile a fixed, non-shell guide even in U6.
+            # A plain U6 window uses a process-free landing surface instead.
             $null = $config.Remove('firstWindowPreference')
             $config.initialCols = if ($shelf) { 160 } else { 106 }
             $config.initialRows = if ($SplitSmoke -and $Mismatch) { 22 } elseif ($shelf) { 48 } else { 34 }
@@ -174,7 +181,10 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
                 $config.profiles.list[0].shellIntegrationEnabled = $false
                 $config.profiles.list[0].historySize = 1024
             }
-            $config.profiles.list[0].name = if ($shellLab) { 'U5 · PowerShell 使用说明' } elseif ($shelf) { 'B9 · 后台终端' } else { 'B8 · 使用说明' }
+            if ($workspaceLab) {
+                $config.windowingBehavior = 'useNew'
+            }
+            $config.profiles.list[0].name = if ($workspaceLab) { 'U6 · 使用说明' } elseif ($shellLab) { 'U5 · PowerShell 使用说明' } elseif ($shelf) { 'B9 · 后台终端' } else { 'B8 · 使用说明' }
             $guide = if ($shellLab) { 'powershell-guide' } elseif ($shelf) { 'background-guide' } else { 'guide' }
             $config.profiles.list[0].commandline = '"{0}\ColdBindPad.exe" {1}' -f $layout, $guide
             $config.profiles.list[0].startingDirectory = $layout
@@ -184,8 +194,8 @@ for ($i = 0; $i -lt $Repeat; ++$i) {
         if ($handsOn) {
             if (!$StageOnly) { Start-Process -FilePath $exe -WorkingDirectory $layout }
             $keep = $true
-            if ($PowerShell) {
-                Write-Host "U5: $exe"
+            if ($PowerShell -or $Workspace) {
+                Write-Host "$(if ($Workspace) { 'U6 workspace' } else { 'U5' }): $exe"
                 Write-Host 'This is a real local PowerShell. Reopen this exact executable to resume. Sessions have a 15-minute limit.'
             } elseif ($Background) {
                 Write-Host "B9: $exe"

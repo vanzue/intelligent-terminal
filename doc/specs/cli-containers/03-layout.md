@@ -81,6 +81,33 @@ owns the other. An original root can become a branch and a split child can
 be promoted to the root. Resolve the layout content key and original
 `IPaneContent` again for focus, detach and close.
 
+### U6 workspace destinations
+
+[The workspace](README.md#try-the-u6-workspace) is a separate instrumented
+layout. The unqualified first new-tab request gets a synchronous XAML-only
+landing tab. It has no terminal, process, binding or entry in the session
+registry. Once the page has an HWND and a stable layout, the first launch
+uses the same `StartIndependent` and binding path as **+**. Remove only the
+landing tab, by identity, after the real presentation succeeds. On an
+explicit last detach or natural exit install the landing surface before
+removing the leaf. Never do that during window shutdown.
+
+Reopening from zero windows may capture exactly one live unbound record.
+Pin its GUID and generation, wait for any outstanding resize and consume the
+request only once. Missing, changed, sealed, ambiguous or already mounted
+work does not authorize launching a replacement. A separate window starts
+as a chooser when there is another live window. A collapsed list has no
+bearing on binding or visibility of the underlying terminals.
+
+A U6 request captures **right** or **below** with the original anchor. Check
+both the selected leaf's actual rectangle and native split eligibility before
+launch. Account for two sets of headers and borders even on the first split.
+A geometry change need not change the tree identity, so check again at
+delivery. Placement still validates the actual new leaf after XAML layout.
+The original child stays first; the branch is vertical for right, horizontal
+for below. An unforeseen failure after a successful start leaves the one
+record available to open, not an automatic second launch.
+
 ## Proposed operations
 
 | Operation | Contract |

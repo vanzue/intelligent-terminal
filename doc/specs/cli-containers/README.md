@@ -48,8 +48,10 @@ uses the same runtime and presentation path with a real local PowerShell 7.
 to the available panel. [U4](12-validation-and-proof.md#u4-native-entry-and-detach)
 starts a managed shell directly from the tab bar. [U5](#try-the-u5-powershell-sessions)
 lets distinct shells occupy adjacent panes, separate tabs or different windows
-of the same owner. These tests do not enable a public Attach button, general
-launch or external input.
+of the same owner. [U6](#try-the-u6-workspace) starts directly in a managed
+shell, with a collapsible session list, two split directions and a process-free
+chooser for remaining work. These tests do not enable a public Attach button,
+general launch or external input.
 Production resource limits remain open.
 
 **A terminal is independent of its presentation.** Start a shell, a build or
@@ -171,6 +173,50 @@ The [Atlas tests](12-validation-and-proof.md#ts5b-native-atlas-viewer) distingui
 actual HWND submissions from offscreen pixel comparisons. F5 simulates a
 device-removed result for this one renderer; it does not reset a system GPU.
 This lab does not attach to U5 or any existing shell.
+
+## Try the U6 workspace
+
+This is the multi-pane Windows Terminal experiment, **not** the standalone
+Atlas viewer. Use it for short tests only. It starts a **real local PowerShell
+7** in the layout's `Workspace` directory. The three-record and 15-minute
+limits from U5 still apply, including time in the background. No existing
+shell, installed Terminal or other lab is adopted.
+
+From a native ARM64 or x64 VS developer PowerShell 7 at the repository root:
+
+```powershell
+$probe = '.\src\cascadia\ut_app\HeadlessContent\Test-ColdBind.ps1'
+$exe = & $probe -Workspace -StageOnly # add -SkipBuild if binaries are current
+& $exe
+```
+
+1. The first terminal is already PowerShell. Run `$x = 40; $PID` and type
+   `$word = '中文'` without pressing Enter. Finish choosing any IME candidate.
+   Close the **window**, then run `& $exe` again. With one live detached
+   record and no other window it opens that same session. Press Enter and
+   check `$word; $x; $PID`. Repeating `-StageOnly` creates a different owner.
+2. Choose **右分屏** (right) then **下分屏** (below) to split the selected
+   leaf, or use **Alt+Shift+Plus** and **Alt+Shift+Minus**. The **+** button
+   and **Ctrl+Shift+T** start a managed tab. The fixed profile is the same;
+   variables and current directories are independent. The per-session
+   timer does not restart on reattachment.
+3. **展开会话** shows the list, **收起会话** hides just the list. **新建后台**
+   starts a shell without a view. For an existing background record use
+   **打开**, **右侧打开** or **下方打开**. A split requires a selected live
+   terminal and room for both panes. **回到后台** withdraws only the requested
+   view. Detaching the last one shows **会话中心**, not another console.
+4. Close the window with several sessions, then run `& $exe` again. Choose
+   which one to open first. A second window (`& $exe -w new`) is also a
+   chooser: it never takes over a view already in another window. Use the
+   list to attach the other sessions where you want them. This does not yet
+   recreate an entire tab tree automatically.
+5. Closing a pane or tab ends its shell(s). A natural `exit 37` leaves a
+   record for explicit final-screen review and removal. The window's **X**
+   is different: it detaches its views and lets the sessions keep running.
+
+See [placement](03-layout.md#u6-workspace-destinations) and
+[automated evidence](12-validation-and-proof.md#u6-managed-workspace).
+The earlier `-PowerShell` lab below still uses a guide and a fixed list.
 
 ## Try the U5 PowerShell sessions
 

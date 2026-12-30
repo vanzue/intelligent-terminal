@@ -40,6 +40,7 @@ namespace winrt::TerminalApp::implementation
         static constexpr unsigned retryCycles = 6;
 
         struct Manual;
+        struct Workspace;
         struct Background;
         static bool installManual(TerminalPage& page);
         static winrt::fire_and_forget testSessions(com_ptr<TerminalPage> page);
@@ -308,6 +309,12 @@ namespace winrt::TerminalApp::implementation
             {
                 if (layoutId)
                 {
+                    // A deliberate last-view detach must not look like the
+                    // user closing the final tab. Window X skips this branch.
+                    if (beforeLastDetach && page._tabs.Size() == 1 && installedLeaf() == tab->GetRootPane())
+                    {
+                        beforeLastDetach(page);
+                    }
                     IndependentSplit::Remove(page, tab, layoutId, leaf);
                 }
                 else
@@ -1041,6 +1048,7 @@ namespace winrt::TerminalApp::implementation
         com_ptr<Tab> shell, tab;
         std::shared_ptr<Pane> pane;
         com_ptr<Leaf> leaf;
+        std::function<void(TerminalPage&)> beforeLastDetach;
         Content original{ nullptr };
         Microsoft::Terminal::TerminalConnection::ITerminalConnection connection{ nullptr };
         Control view{ nullptr }, previousView{ nullptr };
@@ -1049,5 +1057,6 @@ namespace winrt::TerminalApp::implementation
 }
 
 #include "ColdBindManual.h"
+#include "ColdBindWorkspace.h"
 #include "ColdBindBackground.h"
 #include "ColdBindSessions.h"

@@ -29,6 +29,8 @@ if ($LifetimeOnly -and (!$ColdBind -or !(Test-Path "$layout\.cold-bind-backgroun
     throw 'Lifetime-only checks require the isolated B9 smoke layout.'
 }
 $shellLab = Test-Path -LiteralPath "$layout\.cold-bind-powershell"
+$workspaceLab = Test-Path -LiteralPath "$layout\.cold-bind-workspace"
+if ($workspaceLab -and !$shellLab) { throw 'A U6 layout requires the fixed PowerShell workload.' }
 if ($shellLab) {
     if (!$ColdBind -or $LifetimeOnly -or $WaitForExpiry -or !(Test-Path "$layout\.cold-bind-powershell-smoke") -or
         !(Test-Path "$layout\.cold-bind-background-smoke") -or !(Test-Path "$layout\.cold-bind-background") -or
@@ -37,6 +39,7 @@ if ($shellLab) {
     }
     . "$PSScriptRoot\ColdBindShellSmoke.ps1"
     . "$PSScriptRoot\ColdBindConcurrentSmoke.ps1"
+    if ($workspaceLab) { . "$PSScriptRoot\ColdBindWorkspaceSmoke.ps1" }
 }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 if (!('PreviewWindows' -as [type])) {
@@ -726,7 +729,7 @@ function Wait-BackgroundList([int]$Count, [string]$Visible = '', [switch]$Hidden
         $heading = (Find-Preview 'B9Status').Current.Name
         if (!$heading) { return }
         if ($heading -match '失败|终端未就绪') { throw $heading }
-        if ($shellLab -and !$heading.StartsWith('U5')) { throw 'Expected the isolated PowerShell controller.' }
+        if ($shellLab -and !$heading.StartsWith($(if ($workspaceLab) { 'U6' } else { 'U5' }))) { throw 'Expected the isolated PowerShell controller.' }
         if (!$heading.Contains("$Count/3")) { return }
         $windows = [PreviewWindows]::Hosts($owner.Id)
         if ($windows.Count -ne 1) { return }
@@ -844,7 +847,7 @@ function Assert-BackgroundBinding($List, [string]$Id) {
 }
 
 function Invoke-SplitHeader([ValidateSet('Hide','Close','Detach','Activate')][string]$Action, [IntPtr]$Window, [switch]$Guide, [int]$Number = 1) {
-    $title = if ($Guide) { 'B9 · 后台终端' } elseif ($shellLab) { "U5 · PowerShell $Number" } else { 'B9 · 练习 1' }
+    $title = if ($Guide) { 'B9 · 后台终端' } elseif ($workspaceLab) { "PowerShell $Number" } elseif ($shellLab) { "U5 · PowerShell $Number" } else { 'B9 · 练习 1' }
     $button = Wait-Preview "$title $Action button" {
         if ($Window -notin [PreviewWindows]::Hosts($owner.Id)) { throw 'Lost split window.' }
         $root = [Windows.Automation.AutomationElement]::FromHandle($Window)
@@ -1043,7 +1046,9 @@ if ($ColdBind -and (Test-Path "$layout\.cold-bind-background")) {
 if ($ColdBind -and (Test-Path "$layout\.cold-bind-split-smoke")) {
     $scenarios = if (Test-Path "$layout\.cold-bind-mismatch") { 'SplitRollback' } else { 'SplitRoundTrip', 'SplitPromotion' }
 }
-if ($shellLab) {
+if ($workspaceLab) {
+    $scenarios = 'WorkspaceAdmission', 'WorkspaceResume', 'WorkspaceLayout', 'WorkspaceWindows'
+} elseif ($shellLab) {
     $scenarios = 'PowerShellReflow', 'PowerShellPeerSplit', 'PowerShellParallelTabs', 'PowerShellParallelWindows',
         'PowerShellForeground', 'PowerShellResizeClose', 'PowerShellResizeStop', 'PowerShellMultiTab',
         'PowerShellRoundTrip', 'PowerShellWindowlessExit', 'PowerShellStop'
@@ -1102,6 +1107,10 @@ foreach ($scenario in $scenarios) {
                     $passed.Dispose()
                 }
             }
+            elseif ($scenario -eq 'WorkspaceAdmission') { Test-WorkspaceAdmission }
+            elseif ($scenario -eq 'WorkspaceResume') { Test-WorkspaceResume }
+            elseif ($scenario -eq 'WorkspaceLayout') { Test-WorkspaceLayout }
+            elseif ($scenario -eq 'WorkspaceWindows') { Test-WorkspaceWindows }
             elseif ($scenario -eq 'PowerShellPeerSplit') { Test-PeerShellSplit }
             elseif ($scenario -eq 'PowerShellParallelTabs') { Test-ParallelShellTabs }
             elseif ($scenario -eq 'PowerShellParallelWindows') { Test-ParallelShellWindows }

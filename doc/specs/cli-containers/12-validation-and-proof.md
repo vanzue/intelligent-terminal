@@ -2044,6 +2044,95 @@ changing B's binding or restarting either shell.
 | Shell | `ColdBindBackground.h` `68e5175ad`, `ColdBindHost.h` `a470bed5b`, `ColdBindManual.h` `8a70afa04`, `ColdBindPad.cpp` `b048b4c8f`, `ColdBindShellView.h` `058a13b29` |
 | Tests | `ColdBindConcurrentSmoke.ps1` `0791ffb55`, `ColdBindForegroundSmoke.ps1` `5f725d833`, `ColdBindShellSmoke.ps1` `2792f843e`, `Test-ColdBind.ps1` `7bb0f9a6c`, `Test-HeadlessPreview.ps1` `1515d91e6` |
 
+### U6 managed workspace
+
+[Hands-on steps](README.md#try-the-u6-workspace) ·
+[Destination rules](03-layout.md#u6-workspace-destinations)
+
+The [driver](../../../src/cascadia/ut_app/HeadlessContent/Test-ColdBind.ps1)
+creates a separate portable Debug layout with the fixed U5 PowerShell recipe.
+`-Workspace` is manual. Only `-WorkspaceSmoke` has the fixed input buttons
+and action barriers. The ordinary U5 and B9 layouts do not opt into U6.
+From a restored native ARM64 or x64 VS developer PowerShell 7:
+
+```powershell
+$probe = '.\src\cascadia\ut_app\HeadlessContent\Test-ColdBind.ps1'
+& $probe -WorkspaceSmoke -Repeat 3
+& $probe -PowerShellSmoke -SkipBuild # earlier U5 cases, including the guide
+```
+
+**Ownership from the first real tab.** [Workspace](../../../src/cascadia/ut_app/HeadlessContent/ColdBindWorkspace.h)
+provides a process-free destination and per-view key bindings, not an input
+relay. The first application must be a PowerShell 7 child of that isolated
+owner with content ID 1, one grid and one launch. Check the active PID and
+remaining time in the compact bar, window-specific UIA view, real post-panel
+submission, settled grid and `WT_SESSION` reported by the application. There
+must be no `ColdBindPad.exe` in the layout. The first new-tab test rejects
+non-terminal content, a profile index, session ID, content ID and command text
+without dispatching any of them.
+
+The [workspace cases](../../../src/cascadia/ut_app/HeadlessContent/ColdBindWorkspaceSmoke.ps1)
+use separate owners and only their exact HWNDs and session IDs:
+
+- `WorkspaceAdmission` holds a new down split between capture and delivery
+  and shrinks the unchanged target to about ten rows. Initially this created
+  a second background shell before refusing the 60-DIP child (86.4 required).
+  The corrected path must stay at `1/3` with one live PowerShell, explain the
+  constraint, and next create **number 2**, not 3. A second held request
+  changes focus through the real pane header and must not split the new
+  selection. Hiding the session drawer clears pending stop confirmation.
+- `WorkspaceResume` keeps an unfinished Chinese PSReadLine assignment on
+  the first windowless round trip. On the second, the application increments
+  to 42 with no HWND. No row action may select the sole session. Check the
+  same PID, content, directory and random runspace value with generations
+  2 → 4 → 6. Exit 37 must produce a reviewable result. Opening another window
+  with only the sealed record must not start a replacement.
+- `WorkspaceLayout` exercises a new right neighbor and a lower neighbor of
+  that neighbor. Check the actual control rectangles and exact anchors.
+  Collapse the list without hiding any view. Reopening with three detached
+  records requires a choice. Reattach one below a peer, detach the original
+  root, then detach the promoted sibling into the same window's chooser.
+- `WorkspaceWindows` distinguishes a managed new tab, a second window and
+  another foreground **+**. Check that closing the first does not end the
+  other binding. A singleton deliberately left in the background while a
+  window remains must not be claimed by a second launcher.
+
+**Observation lifetime.** One early repeat reported a name mismatch without
+identifying the view. The added diagnostics did not reproduce a stable name
+mismatch in three rounds. A label and its control are separate UIA reads;
+a detach can retire the control between them. The final driver validates
+names only on the expected settled set, brackets each read with the same
+presentation cookie and compares the live UIA element. A wrong name on a
+stable view still fails. `WorkspaceAdmission` also retains an observation,
+detaches and rebinds the **same** GUID, then explicitly rejects the old
+cookie. This does not establish a cause for the earlier unidentified sample.
+
+The keyboard tests call the same `IKeyBindings` object installed on the
+focused `TermControl` with fixed chords. They are not physical key presses.
+Manual keyboard layouts, IME, monitor switching, general profiles and full
+layout recovery remain outside this result. No public startup command,
+production session policy or protocol surface is changed.
+
+**ARM64 Debug results.** Normal and instrumented builds succeeded. The
+workspace marker, toolbar and observation export were absent from the normal
+`TerminalApp.dll`. Seventeen incompatible staging combinations were refused.
+The final three fresh layout runs passed all 12 U6 cases. In the singleton
+cases PIDs 33256, 31340 and 28692 each survived both rebindings. All three
+admission probes rejected an old UIA observation after the presentation
+cookie changed from 2 to 3. All 11 earlier U5 PowerShell scenarios passed;
+no `pwsh.exe` child remained for those 23 owners. The two-window session
+case, three fixed split checks (including rollback) and four B9 cases also
+passed, for 31 portable cases total. Another 91 TAEF checks passed (26 owners,
+10 native ConPTY, 25 pane services, 20 parsing and ten queue tests). The five
+primary modules in the separately staged manual layout matched the tested
+binaries.
+
+| U6 component | Source blobs over the TS5c.1 snapshot |
+| --- | --- |
+| Layout and startup | `IndependentSplit.h` `e9e2f8b52`, `TerminalPage.cpp` `b1be38ac6` |
+| Workspace | `ColdBindWorkspace.h` `ad435124f`, `ColdBindBackground.h` `fe1ae5210`, `ColdBindHost.h` `f2b05349e`, `ColdBindManual.h` `ece6e2f07`, `ColdBindShellView.h` `cd2b07ece` |
+| Driver and observations | `ColdBindWorkspaceSmoke.ps1` `f15ff09c8`, `ColdBindConcurrentSmoke.ps1` `9bbe09aee`, `Test-ColdBind.ps1` `1288b048f`, `Test-HeadlessPreview.ps1` `4f0ba53f2` |
+
 ### TS4b window and context reads
 
 The [presentation directory](17-terminal-server.md#ts4b-live-hosts-and-context)

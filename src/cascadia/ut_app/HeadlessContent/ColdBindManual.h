@@ -177,7 +177,7 @@ namespace winrt::TerminalApp::implementation
                    !page._mutatingTabCollections && !page._removing && !page._rearranging && !page._receivingContentTransfer;
         }
 
-        void attach(TerminalPage& page, const hstring& title = L"B8 · 输入练习", const hstring& automationId = L"B8Pad", const std::optional<IndependentSplit>& split = std::nullopt, std::function<void()> requestDetach = {})
+        void attach(TerminalPage& page, const hstring& title = L"B8 · 输入练习", const hstring& automationId = L"B8Pad", const std::optional<IndependentSplit>& split = std::nullopt, std::function<void()> requestDetach = {}, const bool workspace = false)
         {
             THROW_HR_IF(E_UNEXPECTED, host.binding.generation || host.view || host.trace.atlas.load() || !canAttach(page));
             host.hwnd = *page._hostingHwnd;
@@ -202,6 +202,9 @@ namespace winrt::TerminalApp::implementation
             {
                 THROW_HR_IF(HRESULT_FROM_WIN32(ERROR_RETRY), !split->Matches(page));
                 host.target.anchor = split->anchor;
+            }
+            if (split || workspace)
+            {
                 host.leaf->minimum = { pixels.Width * 96.0f / dpi, pixels.Height * 96.0f / dpi };
             }
             THROW_IF_FAILED(owner->ClaimIndependent(host.receipt.launch.sessionId, host.target, host.claim));

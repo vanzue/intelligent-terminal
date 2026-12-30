@@ -3,6 +3,21 @@
 
 # One freshly staged owner. Every lookup below carries both the owning HWND
 # and the requested session GUID. No desktop input or clipboard operations.
+function Test-ShellViewLabel([IntPtr]$Window, [string]$Session, $View, [string]$Cookie, [string]$Title) {
+    # UIA enumerates a label and its TermControl in separate calls. Bracket
+    # the name read with the same binding and element, not just the GUID
+    # (a replacement view deliberately reuses the same automation ID).
+    $row = Find-Preview "B9Row-$Session" -Window $Window
+    if (!$row -or !$row.Current.HelpText.EndsWith(" cookie=$Cookie")) { return $false }
+    $name = $View.Current.Name
+    $current = Find-ShellControl $Session $Window
+    if (!$current -or ![Windows.Automation.Automation]::Compare($View,$current)) { return $false }
+    $row = Find-Preview "B9Row-$Session" -Window $Window
+    if (!$row -or !$row.Current.HelpText.EndsWith(" cookie=$Cookie")) { return $false }
+    if ($name -ne $Title) { throw "Incorrect accessible shell name. window=$Window session=$Session cookie=$Cookie expected='$Title' seen='$name'" }
+    return $true
+}
+
 function Wait-ShellSet([IntPtr]$Window, [int]$Count, [int]$Local, [int]$OnScreen,
                        [string]$Focus = '', [string]$Hidden = '', [int]$Remote = 0) {
     Wait-Preview "U5 sessions=$Count bound=$Local on-screen=$OnScreen remote=$Remote focus=$Focus" {
@@ -13,6 +28,7 @@ function Wait-ShellSet([IntPtr]$Window, [int]$Count, [int]$Local, [int]$OnScreen
         if (!$root -or $root.Current.ProcessId -ne $owner.Id) { return }
         $condition = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty, [Windows.Automation.ControlType]::Text)
         $rows = @{}
+        $peers = @{}
         $bound = $visible = $away = 0
         $cookies = [Collections.Generic.HashSet[string]]::new()
         foreach ($label in $root.FindAll([Windows.Automation.TreeScope]::Descendants, $condition)) {
@@ -24,7 +40,6 @@ function Wait-ShellSet([IntPtr]$Window, [int]$Count, [int]$Local, [int]$OnScreen
             if ($item.Name -notmatch '^PowerShell (\d+)\s+·\s+(后台运行|已连接|另一窗口已打开|已隐藏)\s+·\s+PID (\d+)') { return }
             $number = [int]$Matches[1]; $state = $Matches[2]; $client = [int]$Matches[3]
             $view = Find-ShellControl $key $Window
-            if ($view -and $view.Current.Name -ne "U5 · PowerShell $number") { throw 'Incorrect accessible shell name.' }
             if ($state -eq '另一窗口已打开') {
                 ++$away
                 if ($view -or (Find-Preview "B9Detach-$key" -Window $Window) -or (Find-Preview "B9Stop-$key" -Window $Window).Current.IsEnabled) { return }
@@ -34,10 +49,13 @@ function Wait-ShellSet([IntPtr]$Window, [int]$Count, [int]$Local, [int]$OnScreen
                 ++$bound
                 if (($state -eq '已隐藏') -ne ($key -eq $Hidden)) { return }
                 if ($item.HelpText -notmatch 'visible=00000000 .+starts=1 grids=1 .+cookie=(\d+)$') { return }
-                if (!$cookies.Add($Matches[1])) { throw 'Two presentations share a callback cookie.' }
+                $cookie = $Matches[1]
+                if (!$cookies.Add($cookie)) { throw 'Two presentations share a callback cookie.' }
                 if ($view) {
                     ++$visible
                     if ($state -eq '已隐藏' -or $item.HelpText -notmatch 'settled=true') { return }
+                    $title = if ($workspaceLab) { "PowerShell $number" } else { "U5 · PowerShell $number" }
+                    $peers[$key] = [pscustomobject]@{ View=$view; Cookie=$cookie; Title=$title }
                 }
                 if ($Focus -and (($key -eq $Focus) -ne $item.HelpText.Contains('focused=true'))) { return }
             }
@@ -46,6 +64,10 @@ function Wait-ShellSet([IntPtr]$Window, [int]$Count, [int]$Local, [int]$OnScreen
         }
         if ($rows.Count -ne $Count -or $bound -ne $Local -or $visible -ne $OnScreen -or $away -ne $Remote) { return }
         if ($Focus -and (!$rows[$Focus].Visible -or !(Find-Preview "B9Sample-$Focus" -Window $Window).Current.IsEnabled)) { return }
+        foreach ($key in $peers.Keys) {
+            $peer = $peers[$key]
+            if (!(Test-ShellViewLabel $Window $key $peer.View $peer.Cookie $peer.Title)) { return }
+        }
         [pscustomobject]@{ Window=$Window; Rows=$rows; Ids=@($rows.Keys | Sort-Object { $rows[$_].Number }) }
     }
 }
@@ -54,7 +76,7 @@ function Confirm-ShellIdentity($List, [string]$Session, $Child) {
     if ($List.Rows[$Session].Client -ne $Child.Id -or $Child.HasExited) { throw 'Shell process changed.' }
     $identity = 'U2-READY-' + $Child.Id + '-' + ([guid]$Session).ToString('D') + '-Workspace-65001'
     $null = Wait-ShellText $identity -Prompt -Session $Session -Window $List.Window
-    Write-Host "U5 owner=$($owner.Id) window=$($List.Window) session=$Session PID=$($Child.Id)"
+    Write-Host "$(if ($workspaceLab) { 'U6' } else { 'U5' }) owner=$($owner.Id) window=$($List.Window) session=$Session PID=$($Child.Id)"
 }
 
 function Assert-SeparateInput([string]$Session, [string]$OtherStamp) {

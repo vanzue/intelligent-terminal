@@ -8692,6 +8692,14 @@ namespace winrt::TerminalApp::implementation
                 co_await wil::resume_foreground(Dispatcher(), CoreDispatcherPriority::Low);
             }
 
+#ifdef WT_TEST_COLD_BIND
+            // U6 only: the empty first tab is a local session destination,
+            // not a second console process running the older guide profile.
+            if (_startupState == StartupState::InStartup && actions.size() == 1 && ColdBindHost::Background::workspaceStartup(*this, actions[i]))
+            {
+                break;
+            }
+#endif
             _actionDispatch->DoAction(actions[i]);
             suspend = true;
         }
